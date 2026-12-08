@@ -7,6 +7,7 @@ import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import dev.telegrammcp.server.client.TelegramClientService
 import dev.telegrammcp.server.exception.FileSecurityException
 import dev.telegrammcp.server.exception.ReadOnlyModeException
+import dev.telegrammcp.server.model.AlbumItemType
 import dev.telegrammcp.server.model.TelegramMessage
 import dev.telegrammcp.server.service.AuditService
 import dev.telegrammcp.server.service.EntityResolverService
@@ -84,6 +85,48 @@ class SendFileToolTest {
         assertFalse(result.isError)
         verify { operationGuardService.checkPermission("send_file", any()) }
         verify { guardrailService.validateChatAccess(42L) }
+    }
+
+    @Test
+    fun `sends an image as a photo to the selected forum topic`() {
+        val photo = TelegramMessage(
+            messageId = 100, chatId = 42, chatTitle = "Test",
+            senderName = "Bot", text = "Example", date = Instant.now(),
+            mediaType = "photo",
+        )
+        every { entityResolver.resolve(42 as Any) } returns 42L
+        every { fileSecurityService.withStagedUpload<Any?>("/data/example.jpg", any()) } answers {
+            @Suppress("UNCHECKED_CAST")
+            (secondArg<Any>() as (Path) -> Any?).invoke(Path.of("/data/example.jpg"))
+        }
+        every {
+            telegramClient.sendFile(42L, "/data/example.jpg", "Example", 123L, AlbumItemType.PHOTO)
+        } returns photo
+
+        val result = tool.executeChecked(
+            exchange,
+            mapOf("chat_id" to 42, "file_path" to "/data/example.jpg", "caption" to "Example",
+                "media_type" to "photo", "message_thread_id" to "123"),
+        )
+
+        assertFalse(result.isError)
+        assertTrue(result.content.filterIsInstance<McpSchema.TextContent>().any {
+            it.text().contains("photo")
+        })
+    }
+
+    @Test
+    fun `rejects an invalid topic or media type before opening the file`() {
+        every { entityResolver.resolve(42 as Any) } returns 42L
+        val base = mapOf("chat_id" to 42, "file_path" to "/data/example.jpg")
+        for (invalid in listOf(
+            mapOf("message_thread_id" to 0),
+            mapOf("message_thread_id" to "2147483648"),
+            mapOf("media_type" to "video"),
+        )) {
+            assertTrue(tool.executeChecked(exchange, base + invalid).isError)
+        }
+        verify(exactly = 0) { fileSecurityService.validateForUpload(any()) }
     }
 
     @Test

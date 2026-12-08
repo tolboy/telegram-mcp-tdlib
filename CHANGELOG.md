@@ -5,6 +5,9 @@ Notable changes to Telegram MCP Server are documented here. The project follows
 
 ## Unreleased
 
+- `send_file` accepts `message_thread_id` for forum topics and `media_type: photo`
+  for image attachments. The default remains a document.
+
 - Dependency upgrade: tdlight=3.5.9+td.1.8.68 mcp-sdk=2.2.0. The server stays on
   the legacy (2025-era) MCP server API, which 2.2.0 leaves unchanged; the new
   2026-07-28 stateless API is not used. The compile produces no new deprecation
