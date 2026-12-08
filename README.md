@@ -906,7 +906,7 @@ all-administrator, chat, chat-administrator, and chat-member scopes.
 |------|-------------|
 | `get_media_info` | Get metadata for media in a message |
 | `download_media` | Download media to the account cache (read-only requires `MCP_READ_ONLY_ALLOW_DOWNLOADS=true`) |
-| `send_file` | Upload and send a file |
+| `send_file` | Upload a document or photo with an optional caption and forum topic (`media_type` defaults to `document`; use `message_thread_id` to select the topic) |
 | `send_voice` | Send a voice note (OGG/Opus) to a chat (write, file security) |
 | `transcribe_voice_note` | Request Telegram's native transcript on a voice message (Premium/trial quota; no new message is sent) |
 | `send_sticker` | Send a sticker (WEBP/TGS/WEBM) to a chat (write, file security) |

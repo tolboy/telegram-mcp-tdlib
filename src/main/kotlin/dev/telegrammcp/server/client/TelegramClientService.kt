@@ -186,9 +186,17 @@ interface TelegramClientService {
      * @param chatId   numeric chat ID
      * @param filePath local file path to upload
      * @param caption  optional caption for the file
+     * @param messageThreadId optional forum topic message thread ID
+     * @param mediaType how Telegram should render the attachment
      * @return the sent message
      */
-    fun sendFile(chatId: Long, filePath: String, caption: String? = null): TelegramMessage
+    fun sendFile(
+        chatId: Long,
+        filePath: String,
+        caption: String? = null,
+        messageThreadId: Long? = null,
+        mediaType: AlbumItemType = AlbumItemType.DOCUMENT,
+    ): TelegramMessage
 
     // ── Extended message operations ────────────────────────────────────────
 

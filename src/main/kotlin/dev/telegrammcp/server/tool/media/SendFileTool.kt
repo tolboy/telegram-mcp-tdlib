@@ -3,6 +3,7 @@ package dev.telegrammcp.server.tool.media
 import com.fasterxml.jackson.databind.ObjectMapper
 import dev.telegrammcp.server.client.TelegramClientService
 import dev.telegrammcp.server.exception.InvalidToolInputException
+import dev.telegrammcp.server.model.AlbumItemType
 import dev.telegrammcp.server.service.AuditService
 import dev.telegrammcp.server.service.EntityResolverService
 import dev.telegrammcp.server.service.FileSecurityService
@@ -10,6 +11,7 @@ import dev.telegrammcp.server.service.GuardrailService
 import dev.telegrammcp.server.service.OperationGuardService
 import dev.telegrammcp.server.tool.McpToolHandler
 import dev.telegrammcp.server.tool.ToolSupport
+import dev.telegrammcp.server.tool.ToolNumbers
 import dev.telegrammcp.server.util.StructuredLogger
 import io.micrometer.core.instrument.MeterRegistry
 import io.modelcontextprotocol.server.McpSyncServerExchange
@@ -58,6 +60,15 @@ class SendFileTool(
             "caption": {
               "type": "string",
               "description": "Optional caption for the file"
+            },
+            "message_thread_id": {
+              "type": ["string", "integer"],
+              "description": "Optional forum topic message thread ID"
+            },
+            "media_type": {
+              "type": "string",
+              "enum": ["document", "photo"],
+              "description": "Send as a document (default) or as a photo"
             }
           },
           "required": ["chat_id", "file_path"]
@@ -91,6 +102,15 @@ class SendFileTool(
             val rawFilePath = arguments["file_path"]?.toString()
                 ?: throw InvalidToolInputException("file_path is required")
             val caption = arguments["caption"]?.toString()
+            val messageThreadId = ToolNumbers.specifiedInt(arguments, "message_thread_id")?.toLong()
+            if (messageThreadId != null && messageThreadId <= 0) {
+                throw InvalidToolInputException("message_thread_id must be positive")
+            }
+            val mediaType = when (arguments.getOrDefault("media_type", "document")) {
+                "photo" -> AlbumItemType.PHOTO
+                "document" -> AlbumItemType.DOCUMENT
+                else -> throw InvalidToolInputException("media_type must be document or photo")
+            }
 
             log.withTool(TOOL_NAME).info("Sending file '{}' to chat {}", rawFilePath, chatId)
 
@@ -101,10 +121,14 @@ class SendFileTool(
 
             val sourcePath = fileSecurityService.validateForUpload(rawFilePath)
             fileSecurityService.withStagedUpload(rawFilePath) { staged ->
+                val upload = listOf(sourcePath.toString(), caption,
+                    dev.telegrammcp.server.tool.RecoverableSend.fileFingerprint(arguments, staged))
+                // Keep the original parameters for existing keyed document sends.
+                val parameters = if (messageThreadId == null && mediaType == AlbumItemType.DOCUMENT) upload
+                    else upload + listOf(messageThreadId, mediaType.name)
                 dev.telegrammcp.server.tool.RecoverableSend.execute(sendOperations, operationGuardService, TOOL_NAME,
-                    arguments, chatId, listOf(sourcePath.toString(), caption,
-                        dev.telegrammcp.server.tool.RecoverableSend.fileFingerprint(arguments, staged))) {
-                    telegramClient.sendFile(chatId, staged.toString(), caption)
+                    arguments, chatId, parameters) {
+                    telegramClient.sendFile(chatId, staged.toString(), caption, messageThreadId, mediaType)
                 }
             }
     }

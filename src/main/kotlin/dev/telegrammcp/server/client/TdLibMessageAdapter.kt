@@ -115,20 +115,19 @@ internal class TdLibMessageAdapter(
     }
 
 
-    fun sendFile(chatId: Long, filePath: String, caption: String?): TelegramMessage = with(support) {
+    fun sendFile(
+        chatId: Long,
+        filePath: String,
+        caption: String?,
+        messageThreadId: Long?,
+        mediaType: AlbumItemType,
+    ): TelegramMessage = with(support) {
                 log.info("Sending file '{}' to chat {}", filePath, chatId)
-
-                val inputFile = TdApi.InputFileLocal(filePath)
-                val captionText = caption?.let { TdApi.FormattedText(it, emptyArray()) }
-
-                val content = TdApi.InputMessageDocument().apply {
-                    this.document = TdApi.InputDocument(inputFile, null, false)
-                    this.caption = captionText
-                }
 
                 val request = TdApi.SendMessage().apply {
                     this.chatId = chatId
-                    this.inputMessageContent = content
+                    this.topicId = messageThreadId?.let(::forumThreadTopic)
+                    this.inputMessageContent = TdLibRequestBuilders.albumItemContent(AlbumItem(filePath, mediaType, caption))
                 }
 
                 val message = sendAndAwaitFinal("sendMessage", request)

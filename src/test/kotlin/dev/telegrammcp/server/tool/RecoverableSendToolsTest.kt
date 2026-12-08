@@ -85,6 +85,12 @@ class RecoverableSendToolsTest {
         assertFalse(cases.last().first.executeChecked(exchange, past).isError)
         verify(exactly = 1) { client.scheduleMessage(any(), any(), any(), any(), any(), any()) }
 
+        val (sendFile, fileArguments) = cases.first()
+        val keyedFile = fileArguments + ("idempotency_key" to "send_file")
+        assertTrue(sendFile.executeChecked(exchange, keyedFile + ("message_thread_id" to 123)).isError)
+        assertTrue(sendFile.executeChecked(exchange, keyedFile + ("media_type" to "photo")).isError)
+        verify(exactly = 1) { client.sendFile(any(), any(), any(), any(), any()) }
+
         Files.writeString(file, "changed content")
         val changed = cases.first().first.executeChecked(exchange, cases.first().second + ("idempotency_key" to "send_file"))
         assertTrue(changed.isError)

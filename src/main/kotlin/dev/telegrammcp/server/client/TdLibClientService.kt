@@ -118,7 +118,8 @@ class TdLibClientService(
     override fun sendMessage(chatId: Long, text: String, parseMode: ParseMode, replyMarkup: ReplyMarkupSpec?, messageThreadId: Long?): TelegramMessage = messages.sendMessage(chatId, text, parseMode, replyMarkup, messageThreadId)
     override fun replyToMessage(chatId: Long, replyToMessageId: Long, text: String, parseMode: ParseMode): TelegramMessage = messages.replyToMessage(chatId, replyToMessageId, text, parseMode)
     override fun editMessage(chatId: Long, messageId: Long, text: String, parseMode: ParseMode): TelegramMessage = messages.editMessage(chatId, messageId, text, parseMode)
-    override fun sendFile(chatId: Long, filePath: String, caption: String?): TelegramMessage = messages.sendFile(chatId, filePath, caption)
+    override fun sendFile(chatId: Long, filePath: String, caption: String?, messageThreadId: Long?, mediaType: AlbumItemType): TelegramMessage =
+        messages.sendFile(chatId, filePath, caption, messageThreadId, mediaType)
     override fun deleteMessages(chatId: Long, messageIds: List<Long>, revoke: Boolean): Boolean = messages.deleteMessages(chatId, messageIds, revoke)
     override fun forwardMessages(fromChatId: Long, toChatId: Long, messageIds: List<Long>): List<TelegramMessage> = messages.forwardMessages(fromChatId, toChatId, messageIds)
     override fun pinMessage(chatId: Long, messageId: Long, disableNotification: Boolean): Boolean = messages.pinMessage(chatId, messageId, disableNotification)
