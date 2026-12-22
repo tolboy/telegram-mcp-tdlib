@@ -12,7 +12,9 @@ import org.springframework.stereotype.Service
 import java.nio.file.Files
 import java.nio.file.LinkOption
 
-class PermissionDeniedException : RuntimeException("The client is not permitted to perform this operation in the selected scope")
+class PermissionDeniedException(
+    message: String = "The client is not permitted to perform this operation in the selected scope",
+) : RuntimeException(message)
 
 data class PermissionDocument(val version: Int, val grants: List<PermissionGrant>)
 data class PermissionGrant(
@@ -20,11 +22,18 @@ data class PermissionGrant(
     val account: String,
     val actions: Set<String>,
     @param:JsonProperty("chat_ids") @get:JsonProperty("chat_ids") val chatIds: Set<Long>? = null,
+    /**
+     * Lifts the default block on [SensitiveChats] for this grant. Optional and
+     * false by default; `chat_ids: null` alone never reaches those chats.
+     */
+    @param:JsonProperty("allow_sensitive_chats") @get:JsonProperty("allow_sensitive_chats")
+    val allowSensitiveChats: Boolean = false,
 )
 
 /** Immutable, invocation-scoped authority; explicitly propagated into coroutine workers. */
 object AccessPermissionContext {
-    data class Scope(val chatIds: Set<Long>?)
+    /** In each set, null grants access to every chat of that kind. */
+    data class Scope(val chatIds: Set<Long>?, val sensitiveChatIds: Set<Long>? = chatIds.orEmpty())
     private val selected = ThreadLocal<Scope?>()
     fun current(): Scope? = selected.get()
     fun coroutineContext() = selected.asContextElement()
@@ -51,6 +60,9 @@ class AccessPermissionService(props: McpSecurityProperties, paths: PlatformPaths
         val strictMapper = mapper.copy().enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
         val tree = strictMapper.readTree(Files.readAllBytes(path))
         require(tree.path("grants").all { it.has("chat_ids") }) { "Each grant must explicitly specify chat_ids (null means all chats)" }
+        require(tree.path("grants").all { it.get("allow_sensitive_chats")?.isBoolean != false }) {
+            "allow_sensitive_chats must be a JSON boolean when present"
+        }
         strictMapper.treeToValue(tree, PermissionDocument::class.java).also(::validate)
     }
     val enabled: Boolean get() = document != null
@@ -91,15 +103,24 @@ class AccessPermissionService(props: McpSecurityProperties, paths: PlatformPaths
         if (!enabled) return action()
         val grants = matching(account).filter { actionFor(tool) in it.actions }
         if (grants.isEmpty()) throw PermissionDeniedException()
-        val chats = if (grants.any { it.chatIds == null }) null else grants.flatMap { it.chatIds.orEmpty() }.toSet()
+        val explicitlyNamedChats = grants.flatMap { it.chatIds.orEmpty() }.toSet()
+        val chats = if (grants.any { it.chatIds == null }) null else explicitlyNamedChats
         // Account-wide tools cannot be made safe by pretending that their user IDs are chat scopes.
         if (chats != null && (chats.isEmpty() || tool !in CHAT_SCOPED_TOOLS)) throw PermissionDeniedException()
-        return AccessPermissionContext.withScope(AccessPermissionContext.Scope(chats), action)
+        val sensitiveChats = if (grants.any { it.chatIds == null && it.allowSensitiveChats }) null else explicitlyNamedChats
+        return AccessPermissionContext.withScope(AccessPermissionContext.Scope(chats, sensitiveChats), action)
     }
 
     /** Missing invocation authority fails closed even for a direct handler call. */
     fun requestChatIds(): Set<Long>? = if (!enabled) null else AccessPermissionContext.current()?.chatIds
         ?: if (AccessPermissionContext.current() == null) emptySet() else null
+
+    /** Whether any matching grant explicitly admits this sensitive chat. */
+    fun requestAllowsSensitiveChat(chatId: Long): Boolean {
+        if (!enabled) return false
+        val scope = AccessPermissionContext.current() ?: return false
+        return scope.sensitiveChatIds?.contains(chatId) ?: true
+    }
 
     companion object {
         val ACTIONS = setOf("read", "download", "mutate", "quota", "policy")
@@ -128,7 +149,7 @@ class AccessPermissionService(props: McpSecurityProperties, paths: PlatformPaths
 
         // These handlers validate target IDs or filter all returned chat-bearing records.
         // New tools fail closed for chat-scoped grants until explicitly reviewed here.
-        val CHAT_SCOPED_TOOLS = setOf("inbox_snapshot", "conversation_bundle", "changes_since", "wait_for_changes", "export_job",
+        val CHAT_SCOPED_TOOLS = setOf("inbox_snapshot", "conversation_bundle", "changes_since", "wait_for_changes", "wait_for_settled_messages", "export_job",
             "translate_message", "prepare_reply", "summarize_message", "get_rich_message",
             // Style names, account type and build support only; no chats, messages or contacts.
             "list_text_styles", "get_telegram_capabilities",

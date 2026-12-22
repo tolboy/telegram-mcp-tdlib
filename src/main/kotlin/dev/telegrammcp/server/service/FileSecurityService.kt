@@ -54,17 +54,24 @@ class FileSecurityService(
             .toSet()
 
     /**
-     * TDLib session directories stay out of file operations even when an
-     * operator points [allowedRoots] at a parent of those directories.
-     * Upload and download must not read `td.binlog` or the media cache.
+     * TDLib sessions and internal MCP stores remain private even when an
+     * operator includes an ancestor of those directories in [allowedRoots].
      */
     private val protectedDirectories: List<Path> =
         // Path is Iterable<Path>; adding it directly would append its segments
         // instead of the absolute protected directory.
-        sessionDirectories(tdLibProperties, telegramProperties) + listOf(
-            canonicalizeForComparison(uploadSnapshotDirectory),
-            canonicalizeForComparison(platformPaths.applicationDataDirectory.resolve("tdlib-backups")),
-        )
+        sessionDirectories(tdLibProperties, telegramProperties) + listOfNotNull(
+            // One file rather than a directory; the overlap check treats both alike.
+            props.audit.file.trim().takeIf { it.isNotEmpty() }
+                ?.let { platformPaths.resolveApplicationPath(it, "server-mode.audit.file") },
+            uploadSnapshotDirectory,
+            platformPaths.applicationDataDirectory.resolve("tdlib-backups"),
+            platformPaths.applicationDataDirectory.resolve("changes"),
+            platformPaths.applicationDataDirectory.resolve("exports"),
+            platformPaths.applicationDataDirectory.resolve("send-operations"),
+            platformPaths.applicationDataDirectory.resolve("account-artifact-owners"),
+            platformPaths.applicationDataDirectory.resolve("daemon"),
+        ).map(::canonicalizeForComparison)
 
     companion object {
         /** Characters forbidden in file paths. */
@@ -298,13 +305,13 @@ class FileSecurityService(
                 "Path is outside allowed file system roots",
             )
         }
-        val overlapsSession = protectedDirectories.any { protected ->
+        val overlapsProtected = protectedDirectories.any { protected ->
             canonicalPath.startsWith(protected) || protected.startsWith(canonicalPath)
         }
-        if (overlapsSession) {
-            log.warn("Refused a path that overlaps a TDLib session directory")
+        if (overlapsProtected) {
+            log.warn("Refused a path that overlaps a protected server directory")
             throw FileSecurityException(
-                "Path overlaps a TDLib session directory and is not available for file operations",
+                "Path overlaps protected server state (TDLib session data or internal MCP storage)",
             )
         }
     }

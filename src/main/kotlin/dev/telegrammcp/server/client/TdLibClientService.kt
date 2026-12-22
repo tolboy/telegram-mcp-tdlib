@@ -125,6 +125,7 @@ class TdLibClientService(
     override fun getGroupsInCommon(userId: Long, limit: Int): List<ChatInfo> = reads.getGroupsInCommon(userId, limit)
     override fun getChatJoinRequests(chatId: Long, query: String, inviteLink: String, limit: Int): ChatJoinRequestList = reads.getChatJoinRequests(chatId, query, inviteLink, limit)
     override fun getChatStatistics(chatId: Long): ChatStatisticsSummary = reads.getChatStatistics(chatId)
+    override fun getMessageAddressing(chatId: Long, messageIds: List<Long>): List<MessageAddressing> = reads.getMessageAddressing(chatId, messageIds)
     override fun sendMessage(chatId: Long, text: String, parseMode: ParseMode, replyMarkup: ReplyMarkupSpec?, messageThreadId: Long?): TelegramMessage = messages.sendMessage(chatId, text, parseMode, replyMarkup, messageThreadId)
     override fun replyToMessage(chatId: Long, replyToMessageId: Long, text: String, parseMode: ParseMode): TelegramMessage = messages.replyToMessage(chatId, replyToMessageId, text, parseMode)
     override fun editMessage(chatId: Long, messageId: Long, text: String, parseMode: ParseMode): TelegramMessage = messages.editMessage(chatId, messageId, text, parseMode)
@@ -141,7 +142,8 @@ class TdLibClientService(
     override fun sendPoll(chatId: Long, question: String, options: List<String>, isAnonymous: Boolean, allowMultipleAnswers: Boolean): TelegramMessage = messages.sendPoll(chatId, question, options, isAnonymous, allowMultipleAnswers)
     override fun setPollAnswer(chatId: Long, messageId: Long, optionIds: List<Int>): Boolean = messages.setPollAnswer(chatId, messageId, optionIds)
     override fun stopPoll(chatId: Long, messageId: Long): Boolean = messages.stopPoll(chatId, messageId)
-    override fun pressInlineButton(chatId: Long, messageId: Long, buttonIndex: Int?, buttonText: String?): String = messages.pressInlineButton(chatId, messageId, buttonIndex, buttonText)
+    override fun pressInlineButton(chatId: Long, messageId: Long, buttonIndex: Int?, buttonText: String?, expected: InlineButtonInfo?): String =
+        messages.pressInlineButton(chatId, messageId, buttonIndex, buttonText, expected)
     override fun sendVoice(chatId: Long, filePath: String, duration: Int, caption: String?): TelegramMessage = messages.sendVoice(chatId, filePath, duration, caption)
     override fun sendSticker(chatId: Long, filePath: String, emoji: String?): TelegramMessage = messages.sendSticker(chatId, filePath, emoji)
     override fun sendAlbum(chatId: Long, items: List<AlbumItem>): List<TelegramMessage> = messages.sendAlbum(chatId, items)

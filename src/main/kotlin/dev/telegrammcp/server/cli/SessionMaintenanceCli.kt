@@ -1,5 +1,6 @@
 package dev.telegrammcp.server.cli
 
+import dev.telegrammcp.server.client.AccountCheckRecord
 import kotlin.system.exitProcess
 
 /** Command-line entry point for offline-safe TDLib session inspection. */
@@ -62,13 +63,28 @@ object SessionMaintenanceCli {
             println("  exists=${account.exists}")
             println("  tdlib_lock=${account.lock}")
             println("  lock_owner=${account.lockOwner}")
+            println("  account_check=${describeAccountCheck(account.accountCheck)}")
             account.stagedDirectories.forEach { staged ->
                 println("  staged_directory=$staged (requires manual recovery; stop the owner first)")
             }
         }
-        println("login=not checked; this offline command cannot tell a completed login from an abandoned one")
+        println("login=not checked with Telegram; account_check shows the last sign-in this server recorded, if any")
         println("logout=${report.logoutInstruction}")
         println("clear=${report.clearInstruction}")
+    }
+
+    /** One line for the last expected-account check; masked phones only. */
+    internal fun describeAccountCheck(record: AccountCheckRecord?): String {
+        if (record == null) return "NOT_RUN (no check recorded; it runs each time the server signs in)"
+        val details = buildList {
+            add("checked_at=${record.checkedAt}")
+            record.expectedUserId?.let { add("expected_user_id=$it") }
+            record.expectedPhone?.let { add("expected_phone=$it") }
+            record.actualUserId?.let { add("actual_user_id=$it") }
+            record.actualPhone?.let { add("actual_phone=$it") }
+        }
+        val summary = "${record.result} (${details.joinToString(", ")})"
+        return if (record.accepted) summary else "$summary: ${record.message}"
     }
 
     private fun printUsage() {

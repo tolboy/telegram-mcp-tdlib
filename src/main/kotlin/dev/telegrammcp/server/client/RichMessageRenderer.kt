@@ -22,10 +22,19 @@ internal class RichMessageRenderer private constructor(private val limit: Int) {
             }
             return RichMessageText(text, message?.isFull != true || renderer.incomplete, entities)
         }
+
+        /** Whether the loaded part of [message] mentions the user by ID or by one of the lower-case [usernames]. */
+        fun mentions(message: TdApi.RichMessage?, userId: Long, usernames: Set<String>): Boolean {
+            val renderer = RichMessageRenderer(FULL_LIMIT)
+            renderer.blocks(message?.blocks, 0)
+            return userId in renderer.mentionedIds || renderer.mentionedNames.any { it in usernames }
+        }
     }
 
     private val out = StringBuilder()
     private val spans = mutableListOf<TextSpan>()
+    private val mentionedIds = mutableSetOf<Long>()
+    private val mentionedNames = mutableSetOf<String>()
     private var spanValueBudget = limit
     private var budget = 4096
     private var incomplete = false
@@ -193,14 +202,20 @@ internal class RichMessageRenderer private constructor(private val limit: Int) {
             is TdApi.RichTextSuperscript -> inline(value.text, depth + 1)
             is TdApi.RichTextMarked -> inline(value.text, depth + 1)
             is TdApi.RichTextDateTime -> span(value.text, depth, "DateTime", value.unixTime.toString())
-            is TdApi.RichTextMention -> inline(value.text, depth + 1)
+            is TdApi.RichTextMention -> {
+                value.username?.let { mentionedNames += it.removePrefix("@").lowercase() }
+                inline(value.text, depth + 1)
+            }
             is TdApi.RichTextHashtag -> inline(value.text, depth + 1)
             is TdApi.RichTextCashtag -> inline(value.text, depth + 1)
             is TdApi.RichTextBankCardNumber -> inline(value.text, depth + 1)
             is TdApi.RichTextTonAddress -> inline(value.text, depth + 1)
             is TdApi.RichTextBotCommand -> inline(value.text, depth + 1)
             is TdApi.RichTextFixed -> inline(value.text, depth + 1)
-            is TdApi.RichTextMentionName -> span(value.text, depth, "MentionName", value.userId.toString())
+            is TdApi.RichTextMentionName -> {
+                mentionedIds += value.userId
+                span(value.text, depth, "MentionName", value.userId.toString())
+            }
             is TdApi.RichTextUrl -> span(value.text, depth, "TextUrl", value.url)
             is TdApi.RichTextEmailAddress -> inline(value.text, depth + 1)
             is TdApi.RichTextPhoneNumber -> inline(value.text, depth + 1)

@@ -15,7 +15,10 @@ import it.tdlight.jni.TdApi
 import org.springframework.stereotype.Service
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.time.Instant
 import java.time.Duration
 import java.util.UUID
@@ -39,6 +42,23 @@ data class ChangeWaitResult(val entries: List<ChangeEntry>, val nextCursor: Stri
 internal data class ChangeJournalHeader(val format: Int, val epoch: String)
 
 /**
+ * One scan of the journal with the reasons its coverage broke.
+ *
+ * [gapReasons] names every loss this scan crossed or that is still pending:
+ * `restart` (a client session started), `session_accepted` (recording began
+ * after the expected-account check), `reconnect`, `overflow`, `write_failed`,
+ * `retention` (the cursor is older than the retained window), `journal_replaced`
+ * (the cursor belongs to a deleted or recreated journal) and `unknown` (a marker
+ * written by another process or an earlier run, whose cause this process cannot see).
+ */
+data class JournalScan(val entries: List<ChangeEntry>, val nextCursor: String, val hasMore: Boolean,
+    val gapReasons: List<String>, val writerCaughtUp: Boolean) {
+    val gap: Boolean get() = gapReasons.isNotEmpty()
+    /** The session or journal started over, so anything in flight before it may be missing. */
+    val reset: Boolean get() = gapReasons.any { it in ChangeJournal.RESET_REASONS }
+}
+
+/**
  * Bounded metadata journal of locally observed TDLib updates.
  *
  * TDLib calls update handlers on the thread that also delivers every request
@@ -58,10 +78,26 @@ class ChangeJournal(private val paths: PlatformPaths, private val mapper: Object
         const val MAX_WAITERS_PER_ACCOUNT = 25
         private const val MAX_BATCH = 4_096
         const val GAP = "coverage_gap"
+        const val REASON_RESTART = "restart"
+        const val REASON_SESSION_ACCEPTED = "session_accepted"
+        const val REASON_RECONNECT = "reconnect"
+        const val REASON_OVERFLOW = "overflow"
+        const val REASON_WRITE_FAILED = "write_failed"
+        const val REASON_RETENTION = "retention"
+        const val REASON_JOURNAL_REPLACED = "journal_replaced"
+        const val REASON_UNKNOWN = "unknown"
+        val RESET_REASONS = setOf(REASON_RESTART, REASON_SESSION_ACCEPTED, REASON_JOURNAL_REPLACED)
+        private const val MAX_MARKER_REASONS = 1_024
     }
 
-    private class Observed(val account: String, val kind: String, val chatId: Long?, val messageId: Long?, val at: Instant)
-    private class AccountLog(val file: Path, val epoch: String, val entries: ArrayDeque<ChangeEntry>, var lines: Int, var size: Long) {
+    private class Observed(val account: String, val kind: String, val chatId: Long?, val messageId: Long?, val at: Instant,
+        val reason: String? = null)
+    /** Causes of the markers this process wrote, by sequence; kept in memory so the file format is unchanged. */
+    private class MarkerReasons(val epoch: String, val bySequence: java.util.TreeMap<Long, String> = java.util.TreeMap())
+    private data class LogVersion(val size: Long, val modified: FileTime, val created: FileTime, val fileKey: Any?)
+
+    private class AccountLog(val file: Path, val epoch: String, val entries: ArrayDeque<ChangeEntry>,
+        var lines: Int, var version: LogVersion) {
         val sequence get() = entries.lastOrNull()?.sequence ?: 0L
     }
 
@@ -76,6 +112,8 @@ class ChangeJournal(private val paths: PlatformPaths, private val mapper: Object
     private val lineWriter = mapper.writer().without(SerializationFeature.INDENT_OUTPUT)
     private val queue = ArrayBlockingQueue<Observed>(queueCapacity)
     private val enqueued = AtomicLong()
+    // Reserve before offering so a scan can see updates even while the writer drains the queue.
+    private val pendingByAccount = ConcurrentHashMap<String, AtomicLong>()
     private val overflowed: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val writerStarted = AtomicBoolean()
     @Volatile private var writer: Thread? = null
@@ -86,15 +124,29 @@ class ChangeJournal(private val paths: PlatformPaths, private val mapper: Object
     private val logs = HashMap<String, AccountLog>()
     private val waiters = ConcurrentHashMap<String, Semaphore>()
     private val failed = HashSet<String>()
+    private val markerReasons = HashMap<String, MarkerReasons>()
     private var handled = 0L
     private var prepared = false
 
     /** Never blocks or touches the disk: safe on TDLib's update thread. */
-    fun append(account: String, kind: String, chatId: Long? = null, messageId: Long? = null) {
+    fun append(account: String, kind: String, chatId: Long? = null, messageId: Long? = null) =
+        enqueue(account, kind, chatId, messageId, null)
+
+    /** Appends a [GAP] marker whose cause [scan] reports while this process runs. */
+    internal fun appendGap(account: String, reason: String) = enqueue(account, GAP, null, null, reason)
+
+    private fun enqueue(account: String, kind: String, chatId: Long?, messageId: Long?, reason: String?) {
         if (closed) return
         val label = TelegramAccountRegistry.normalizeLabel(account)
-        if (queue.offer(Observed(label, kind, chatId, messageId, Instant.now()))) enqueued.incrementAndGet()
-        else { overflowed += label; if (listeners.isNotEmpty()) listenerGaps += label }
+        val update = Observed(label, kind, chatId, messageId, Instant.now(), reason)
+        val pending = pendingByAccount.computeIfAbsent(label) { AtomicLong() }
+        pending.incrementAndGet()
+        if (queue.offer(update)) enqueued.incrementAndGet()
+        else {
+            overflowed += label
+            if (listeners.isNotEmpty()) listenerGaps += label
+            pending.decrementAndGet()
+        }
         if (writerStarted.compareAndSet(false, true)) {
             writer = Thread(::drain, "telegram-change-journal").apply { isDaemon = true; start() }
         }
@@ -110,6 +162,54 @@ class ChangeJournal(private val paths: PlatformPaths, private val mapper: Object
         awaitWriter()
         if (!acquireReadLock(TimeUnit.SECONDS.toNanos(2))) throw journalBusy(label)
         return try { readPage(label, cursor, limit, allowed) } finally { lock.unlock() }
+    }
+
+    /** A cursor at the durable journal tail. */
+    fun tailCursor(account: String, budgetNanos: Long = TimeUnit.SECONDS.toNanos(2)): String =
+        readWithinBudget(account, budgetNanos) { _, journal -> "${journal.epoch}:${journal.sequence}" }
+            ?: throw journalBusy(TelegramAccountRegistry.normalizeLabel(account))
+
+    /**
+     * Like [page], but reports why coverage broke, and treats a cursor from a
+     * replaced journal as a reset at the current tail instead of an error.
+     * The reader returns null if the journal locks are busy at the deadline.
+     */
+    fun scan(account: String, cursor: String, limit: Int, allowed: (Long) -> Boolean,
+        budgetNanos: Long = TimeUnit.SECONDS.toNanos(2)): JournalScan? {
+        require(limit in 1..200)
+        return readWithinBudget(account, budgetNanos) { label, journal ->
+            readScan(label, journal, cursor, limit, allowed, replacedIsReset = true)
+        }
+    }
+
+    private fun <T : Any> readWithinBudget(account: String, budgetNanos: Long,
+        read: (String, AccountLog) -> T): T? {
+        val label = TelegramAccountRegistry.normalizeLabel(account)
+        val started = System.nanoTime()
+        fun remaining() = (budgetNanos - (System.nanoTime() - started)).coerceAtLeast(0)
+        if (!isWriterCaughtUp(label)) awaitWriter(remaining())
+        if (!acquireReadLock(remaining())) return null
+        return try {
+            if (closed) throw TelegramApiException(406, "Canceled change wait: journal closed", readOnlyRequest = true)
+            withLogDirectory { directory ->
+                DurableFiles.tryLockedPrepared(directory, ::remaining) {
+                    read(label, loadLog(directory, label))
+                }
+            }
+        } finally { lock.unlock() }
+    }
+
+    /** Runs [action] under the per-account waiter limit shared with [waitForChanges]. */
+    fun <T> withWaiterPermit(account: String, action: () -> T): T {
+        val label = TelegramAccountRegistry.normalizeLabel(account)
+        val permits = waiters.computeIfAbsent(label) { Semaphore(maxWaitersPerAccount) }
+        if (!permits.tryAcquire()) throw TelegramBusyException(label, maxWaitersPerAccount, retryable = true)
+        try { return action() } finally { permits.release() }
+    }
+
+    /** A bounded pause between scans that ends early on MCP cancellation. */
+    fun pause(nanos: Long) {
+        if (nanos > 0) pauseReader(nanos)
     }
 
     /**
@@ -162,29 +262,81 @@ class ChangeJournal(private val paths: PlatformPaths, private val mapper: Object
     /** Caller holds [lock]; file and cursor rules are shared by immediate and waiting reads. */
     private fun readPage(label: String, cursor: String?, limit: Int, allowed: (Long) -> Boolean): ChangePage =
         withLog(label) { journal ->
-            val parts = cursor?.split(":")
-            require(parts == null || (parts.size == 2 && parts[0] == journal.epoch)) { "Cursor belongs to a different journal; restart without cursor" }
-            val after = if (parts == null) 0L else requireNotNull(parts[1].toLongOrNull()) { "Invalid change cursor" }
-            require(after in 0..journal.sequence) { "Invalid change cursor" }
-            val scanned = journal.entries.asSequence().filter { it.sequence > after }.take(limit).toList()
-            ChangePage(scanned.filter { it.chatId == null || allowed(it.chatId) },
-                "${journal.epoch}:${scanned.lastOrNull()?.sequence ?: journal.sequence}",
-                scanned.lastOrNull()?.sequence?.let { it < journal.sequence } ?: false,
-                label in failed || label in overflowed || after < (journal.entries.firstOrNull()?.sequence ?: 1) - 1 ||
-                    scanned.any { it.kind == GAP })
+            val scan = readScan(label, journal, cursor, limit, allowed, replacedIsReset = false)
+            ChangePage(scan.entries, scan.nextCursor, scan.hasMore, scan.gap)
         }
 
-    fun attach(builder: SimpleTelegramClientBuilder, account: String) {
-        append(account, GAP)
-        builder.addUpdateHandler(TdApi.UpdateNewMessage::class.java) { recordNewMessage(account, it.message) }
-        builder.addUpdateHandler(TdApi.UpdateMessageSendSucceeded::class.java) { recordNewMessage(account, it.message) }
-        builder.addUpdateHandler(TdApi.UpdateMessageContent::class.java) { append(account, "content_changed", it.chatId, it.messageId) }
-        builder.addUpdateHandler(TdApi.UpdateMessageEdited::class.java) { append(account, "edited", it.chatId, it.messageId) }
+    /** Caller holds [lock]. */
+    private fun readScan(label: String, journal: AccountLog, cursor: String?, limit: Int, allowed: (Long) -> Boolean,
+        replacedIsReset: Boolean): JournalScan {
+        val parts = cursor?.split(":")
+        if (replacedIsReset && parts != null && parts.size == 2 && parts[0] != journal.epoch) {
+            val validEpoch = runCatching { UUID.fromString(parts[0]).toString().equals(parts[0], ignoreCase = true) }
+                .getOrDefault(false)
+            require(validEpoch && parts[1].toLongOrNull()?.let { it >= 0 } == true) { "Invalid change cursor" }
+            return JournalScan(emptyList(), "${journal.epoch}:${journal.sequence}", false,
+                listOf(REASON_JOURNAL_REPLACED), isWriterCaughtUp(label))
+        }
+        require(parts == null || (parts.size == 2 && parts[0] == journal.epoch)) { "Cursor belongs to a different journal; restart without cursor" }
+        val after = if (parts == null) 0L else requireNotNull(parts[1].toLongOrNull()) { "Invalid change cursor" }
+        require(after in 0..journal.sequence) { "Invalid change cursor" }
+        val scanned = journal.entries.asSequence().filter { it.sequence > after }.take(limit).toList()
+        val known = markerReasons[label]?.takeIf { it.epoch == journal.epoch }?.bySequence
+        val reasons = LinkedHashSet<String>()
+        if (after < (journal.entries.firstOrNull()?.sequence ?: 1) - 1) reasons += REASON_RETENTION
+        scanned.filter { it.kind == GAP }.forEach { reasons += known?.get(it.sequence) ?: REASON_UNKNOWN }
+        val visible = scanned.filter { it.chatId == null || allowed(it.chatId) }
+        val writerCaughtUp = isWriterCaughtUp(label)
+        // A loss that is not yet written as a marker; the marker follows and is reported again.
+        if (label in failed) reasons += REASON_WRITE_FAILED
+        if (label in overflowed) reasons += REASON_OVERFLOW
+        return JournalScan(visible,
+            "${journal.epoch}:${scanned.lastOrNull()?.sequence ?: journal.sequence}",
+            scanned.lastOrNull()?.sequence?.let { it < journal.sequence } ?: false,
+            reasons.toList(), writerCaughtUp)
+    }
+
+    private fun isWriterCaughtUp(label: String): Boolean = (pendingByAccount[label]?.get() ?: 0L) == 0L
+
+    /**
+     * Records [builder]'s message updates for [account].
+     *
+     * With [recording] false (an expected-account check is still pending) the
+     * handlers drop every update until [Attachment.activate] is called, so a
+     * refused session never reaches the journal. Activation appends a gap
+     * marker, so cursors from before cannot mix the two sessions.
+     */
+    fun attach(builder: SimpleTelegramClientBuilder, account: String, recording: Boolean = true): Attachment {
+        val attachment = Attachment(account, recording)
+        if (recording) appendGap(account, REASON_RESTART)
+        builder.addUpdateHandler(TdApi.UpdateNewMessage::class.java) { attachment.record { recordNewMessage(account, it.message) } }
+        builder.addUpdateHandler(TdApi.UpdateMessageSendSucceeded::class.java) { attachment.record { recordNewMessage(account, it.message) } }
+        builder.addUpdateHandler(TdApi.UpdateMessageContent::class.java) {
+            attachment.record { append(account, "content_changed", it.chatId, it.messageId) }
+        }
+        builder.addUpdateHandler(TdApi.UpdateMessageEdited::class.java) { attachment.record { append(account, "edited", it.chatId, it.messageId) } }
         builder.addUpdateHandler(TdApi.UpdateDeleteMessages::class.java) { update ->
-            if (update.isPermanent) update.messageIds.forEach { append(account, "deleted", update.chatId, it) }
+            attachment.record { if (update.isPermanent) update.messageIds.forEach { append(account, "deleted", update.chatId, it) } }
         }
         builder.addUpdateHandler(TdApi.UpdateConnectionState::class.java) {
-            if (it.state !is TdApi.ConnectionStateReady) append(account, GAP)
+            attachment.record { if (it.state !is TdApi.ConnectionStateReady) appendGap(account, REASON_RECONNECT) }
+        }
+        return attachment
+    }
+
+    /** One client's journal hook; see [attach]. */
+    inner class Attachment internal constructor(private val account: String, recording: Boolean) {
+        private val active = AtomicBoolean(recording)
+
+        val recording: Boolean get() = active.get()
+
+        /** Starts recording once the session is accepted; the first call appends a gap marker. */
+        fun activate() {
+            if (active.compareAndSet(false, true)) appendGap(account, REASON_SESSION_ACCEPTED)
+        }
+
+        internal fun record(action: () -> Unit) {
+            if (active.get()) action()
         }
     }
 
@@ -258,8 +410,12 @@ class ChangeJournal(private val paths: PlatformPaths, private val mapper: Object
             batch += first
             queue.drainTo(batch, MAX_BATCH - 1)
             lock.withLock {
-                try { batch.groupBy { it.account }.forEach { (account, items) -> persist(account, items) } }
-                finally { handled += batch.size }
+                try {
+                    batch.groupBy { it.account }.forEach { (account, items) ->
+                        try { persist(account, items) }
+                        finally { pendingByAccount.getValue(account).addAndGet(-items.size.toLong()) }
+                    }
+                } finally { handled += batch.size }
             }
             dispatch(batch)
             batch.clear()
@@ -282,14 +438,17 @@ class ChangeJournal(private val paths: PlatformPaths, private val mapper: Object
             withLog(account) { journal ->
                 var next = journal.sequence
                 val entries = ArrayList<ChangeEntry>(items.size + 2)
-                fun add(kind: String, chatId: Long?, messageId: Long?, at: Instant) {
+                val reasons = HashMap<Long, String>()
+                fun add(kind: String, chatId: Long?, messageId: Long?, at: Instant, reason: String? = null) {
                     entries += ChangeEntry(++next, kind, chatId, messageId, at.toString())
+                    if (kind == GAP && reason != null) reasons[next] = reason
                 }
                 // A failed batch was lost before these updates; overflowed ones arrived after them.
-                if (account in failed) add(GAP, null, null, items.first().at)
-                items.forEach { add(it.kind, it.chatId, it.messageId, it.at) }
-                if (overflowed.remove(account)) add(GAP, null, null, Instant.now())
+                if (account in failed) add(GAP, null, null, items.first().at, REASON_WRITE_FAILED)
+                items.forEach { add(it.kind, it.chatId, it.messageId, it.at, it.reason) }
+                if (overflowed.remove(account)) add(GAP, null, null, Instant.now(), REASON_OVERFLOW)
                 write(journal, entries)
+                rememberReasons(account, journal, reasons)
             }
             failed -= account
         } catch (failure: Exception) {
@@ -299,29 +458,50 @@ class ChangeJournal(private val paths: PlatformPaths, private val mapper: Object
         }
     }
 
+    /** Caller holds [lock]. Bounded to the retained window; a replaced journal starts a new map. */
+    private fun rememberReasons(account: String, journal: AccountLog, reasons: Map<Long, String>) {
+        if (reasons.isEmpty()) return
+        val known = markerReasons[account]?.takeIf { it.epoch == journal.epoch }
+            ?: MarkerReasons(journal.epoch).also { markerReasons[account] = it }
+        known.bySequence.putAll(reasons)
+        val oldest = journal.entries.firstOrNull()?.sequence ?: 0L
+        known.bySequence.headMap(oldest).clear()
+        while (known.bySequence.size > MAX_MARKER_REASONS) known.bySequence.pollFirstEntry()
+    }
+
     /** Caller holds [lock]. The store lock also serializes other processes sharing this data directory. */
-    private fun <T> withLog(account: String, action: (AccountLog) -> T): T {
+    private fun <T> withLog(account: String, action: (AccountLog) -> T): T = withLogDirectory { directory ->
+        DurableFiles.lockedPrepared(directory) { action(loadLog(directory, account)) }
+    }
+
+    private fun <T> withLogDirectory(action: (Path) -> T): T {
         val directory = paths.applicationDataDirectory.resolve("changes")
         if (!prepared) { DurableFiles.privateDirectory(directory); prepared = true }
-        return try {
-            DurableFiles.lockedPrepared(directory) {
-                val file = directory.resolve("$account.jsonl")
-                val cached = logs[account]
-                // Appends only grow the log and compaction rewrites it, so a size change reveals another writer.
-                val journal = if (cached != null && Files.exists(file) && Files.size(file) == cached.size) cached
-                    else { logs.remove(account); load(file).also { logs[account] = it } }
-                action(journal)
-            }
-        } catch (failure: IOException) {
+        return try { action(directory) } catch (failure: IOException) {
             prepared = false
             throw failure
         }
     }
 
+    /** Caller holds the journal and file locks. */
+    private fun loadLog(directory: Path, account: String): AccountLog {
+        val file = directory.resolve("$account.jsonl")
+        val cached = logs[account]
+        val version = try { logVersion(file) } catch (_: NoSuchFileException) { null }
+        if (cached != null && cached.version == version) return cached
+        logs.remove(account)
+        return load(file, version).also { logs[account] = it }
+    }
+
+    private fun logVersion(file: Path): LogVersion {
+        val attributes = Files.readAttributes(file, BasicFileAttributes::class.java)
+        return LogVersion(attributes.size(), attributes.lastModifiedTime(), attributes.creationTime(), attributes.fileKey())
+    }
+
     private fun write(journal: AccountLog, entries: List<ChangeEntry>) {
         val bytes = entries.joinToString("") { lineWriter.writeValueAsString(it) + "\n" }.toByteArray(Charsets.UTF_8)
         DurableFiles.append(journal.file, bytes)
-        journal.size += bytes.size
+        journal.version = logVersion(journal.file)
         journal.lines += entries.size
         journal.entries.addAll(entries)
         while (journal.entries.size > RETAINED) journal.entries.removeFirst()
@@ -331,7 +511,7 @@ class ChangeJournal(private val paths: PlatformPaths, private val mapper: Object
     private fun compact(journal: AccountLog) {
         val bytes = render(journal.epoch, journal.entries)
         DurableFiles.write(journal.file, bytes)
-        journal.size = bytes.size.toLong()
+        journal.version = logVersion(journal.file)
         journal.lines = journal.entries.size + 1
     }
 
@@ -339,12 +519,12 @@ class ChangeJournal(private val paths: PlatformPaths, private val mapper: Object
         (sequenceOf<Any>(ChangeJournalHeader(FORMAT, epoch)) + entries.asSequence())
             .joinToString("") { lineWriter.writeValueAsString(it) + "\n" }.toByteArray(Charsets.UTF_8)
 
-    private fun load(file: Path): AccountLog {
-        if (!Files.exists(file)) {
+    private fun load(file: Path, version: LogVersion?): AccountLog {
+        if (version == null) {
             val epoch = UUID.randomUUID().toString()
             val bytes = render(epoch, emptyList())
             DurableFiles.write(file, bytes)
-            return AccountLog(file, epoch, ArrayDeque(), 1, bytes.size.toLong())
+            return AccountLog(file, epoch, ArrayDeque(), 1, logVersion(file))
         }
         val bytes = Files.readAllBytes(file)
         val text = String(bytes, Charsets.UTF_8)
@@ -364,7 +544,7 @@ class ChangeJournal(private val paths: PlatformPaths, private val mapper: Object
             entries += entry
         }
         while (entries.size > RETAINED) entries.removeFirst()
-        return AccountLog(file, header.epoch, entries, records.size, bytes.size.toLong())
+        return AccountLog(file, header.epoch, entries, records.size, version)
             .also { if (!complete) compact(it) }
     }
 }

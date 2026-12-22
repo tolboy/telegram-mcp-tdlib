@@ -20,7 +20,7 @@ import kotlin.test.assertTrue
  * supplies a no-op `TelegramClientService`. Tools return a clear unavailable
  * error if invoked without a real Telegram client.
  */
-@SpringBootTest
+@SpringBootTest(properties = ["TELEGRAM_BLOCKED_CHAT_IDS=-10024680,13579"])
 @ActiveProfiles("test")
 class TelegramMcpApplicationTests {
 
@@ -39,21 +39,40 @@ class TelegramMcpApplicationTests {
     }
 
     @Test
+    fun `list and press inline button tools share one token signer`() {
+        val signer = applicationContext.getBean(dev.telegrammcp.server.tool.message.InlineButtonTokens::class.java)
+        fun field(bean: Any) = bean.javaClass.getDeclaredField("buttonTokens").apply { isAccessible = true }.get(bean)
+        val list = applicationContext.getBean(dev.telegrammcp.server.tool.message.ListInlineButtonsTool::class.java)
+        val press = applicationContext.getBean(dev.telegrammcp.server.tool.message.PressInlineButtonTool::class.java)
+        assertTrue(field(org.springframework.aop.framework.AopProxyUtils.getSingletonTarget(list) ?: list) === signer)
+        assertTrue(field(org.springframework.aop.framework.AopProxyUtils.getSingletonTarget(press) ?: press) === signer)
+    }
+
+    @Test
     fun `raw HTTP binds to loopback by default`() {
         assertEquals("127.0.0.1", environment.getProperty("server.address"))
+    }
+
+    @Test
+    fun `binds the configured chat deny-list to the application guard`() {
+        val guard = applicationContext.getBean(dev.telegrammcp.server.service.GuardrailService::class.java)
+        assertFalse(guard.isChatAllowed(-10024680))
+        assertFalse(guard.isChatAllowed(13579))
+        assertTrue(guard.isChatAllowed(42))
     }
 
     @Test
     fun `registers the documented tool inventory on Streamable HTTP`() {
         val names = handlers.map { it.definition().name() }
 
-        assertEquals(133, names.size)
+        assertEquals(134, names.size)
         assertTrue(names.containsAll(listOf("translate_message", "summarize_message", "prepare_reply",
             "list_text_styles", "get_rich_message", "get_telegram_capabilities", "validate_widget")))
         assertEquals(names.toSet(), dev.telegrammcp.server.tool.ToolContractCatalog.schemas.keys,
             "Every registered tool must have an explicit output contract")
         assertTrue("get_send_operation" in names)
         assertTrue("wait_for_changes" in names)
+        assertTrue("wait_for_settled_messages" in names)
         assertEquals(names.size, names.toSet().size)
         assertTrue("search_public_messages" in names)
         assertFalse("get_chat_promotion_policy" in names)

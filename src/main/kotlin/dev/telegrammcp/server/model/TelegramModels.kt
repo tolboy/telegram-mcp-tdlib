@@ -1,6 +1,8 @@
 ﻿package dev.telegrammcp.server.model
 
+import com.fasterxml.jackson.annotation.JsonIgnore
 import java.time.Instant
+import java.util.Base64
 
 /**
  * Describes a reply-markup that can be attached to an outgoing message.
@@ -49,6 +51,22 @@ data class TelegramMessage(
     /** True when TDLib supplied only part of a rich message or the plain text projection omitted content. */
     val richTextIncomplete: Boolean? = null,
     val summaryLanguageCode: String? = null,
+)
+
+/**
+ * How one message relates to the signed-in account, from data TDLib already holds.
+ * [mentionsMe] covers an @username or text-mention of the account, or Telegram's own
+ * unread-mention flag when no reply to the account explains it; [repliesToMe] covers a
+ * reply to one of the account's messages in the same chat.
+ */
+data class MessageAddressing(
+    val chatId: Long,
+    val messageId: Long,
+    val senderId: Long?,
+    val isOutgoing: Boolean,
+    val privateChat: Boolean,
+    val mentionsMe: Boolean,
+    val repliesToMe: Boolean,
 )
 
 /** Origin already disclosed on a forwarded message; hidden senders remain name-only. */
@@ -291,15 +309,37 @@ data class ForumTopicInfoModel(
     val customEmojiId: Long? = null,
 )
 
+/** Why press_inline_button refused a `button_token` whose keyboard no longer matches. */
+const val STALE_INLINE_BUTTON_MESSAGE =
+    "The inline keyboard changed since it was listed (the message was edited, or the button moved or " +
+        "changed), so nothing was pressed. Call list_inline_buttons again and press with a fresh button_token."
+
 /** Single inline-keyboard button. */
 data class InlineButtonInfo(
     val row: Int,
+    /** Position within [row]. */
     val index: Int,
     val text: String,
     val type: String,
     val url: String? = null,
     val callbackData: String? = null,
-)
+    /** Zero-based position across all rows (the deprecated `button_index` of press_inline_button). */
+    val position: Int = 0,
+    /** The message's `edit_date` when the keyboard was read (0 = never edited). */
+    val messageEditDate: Int = 0,
+    /**
+     * Opaque, server-signed `button_token` for press_inline_button. It is
+     * bound to this account, chat, message, edit date, position and button
+     * content, so it stops working as soon as the keyboard changes.
+     */
+    val token: String? = null,
+    /** Byte-exact payload for token verification and TDLib. callbackData is the display form. */
+    @get:JsonIgnore
+    internal val callbackDataBase64: String? = null,
+) {
+    internal fun callbackPayload(): ByteArray? =
+        callbackDataBase64?.let { Base64.getDecoder().decode(it) } ?: callbackData?.toByteArray(Charsets.UTF_8)
+}
 
 /** Chat invite link details. */
 data class ChatInviteLinkInfo(

@@ -1,6 +1,9 @@
 ﻿package dev.telegrammcp.server.auth
 
 import dev.telegrammcp.server.client.DelegatingTelegramClientService
+import dev.telegrammcp.server.client.ExpectedAccountCheck
+import dev.telegrammcp.server.client.SensitiveChatDiscovery
+import dev.telegrammcp.server.client.TelegramAuthGate
 import dev.telegrammcp.server.client.MessageSendTracker
 import dev.telegrammcp.server.client.TdLibFactoryLifecycle
 import dev.telegrammcp.server.client.TdLibClientService
@@ -9,7 +12,9 @@ import dev.telegrammcp.server.client.TextStyleState
 import dev.telegrammcp.server.client.TelegramConnectionStates
 import dev.telegrammcp.server.config.TdLibProperties
 import dev.telegrammcp.server.config.TelegramProperties
+import dev.telegrammcp.server.exception.TdLibAuthException
 import dev.telegrammcp.server.security.LocalAccessChecks
+import dev.telegrammcp.server.service.AccountArtifactOwnership
 import dev.telegrammcp.server.service.PlatformPaths
 import dev.telegrammcp.server.util.StructuredLogger
 import io.github.resilience4j.circuitbreaker.CircuitBreaker
@@ -65,6 +70,7 @@ class TelegramAuthOrchestrator(
     /** Shared with the configured accounts, so the hot-swapped service gets the same breaker health. */
     private val clientServices: TdLibClientServiceFactory =
         TdLibClientServiceFactory(TelegramConnectionStates(), meterRegistry),
+    private val artifactOwnership: AccountArtifactOwnership = AccountArtifactOwnership(platformPaths),
 ) {
 
     private val log = StructuredLogger.forClass<TelegramAuthOrchestrator>()
@@ -97,6 +103,8 @@ class TelegramAuthOrchestrator(
 
     /** Incremented on every initAuth call; lets the background thread detect if it was superseded. */
     private val generation = AtomicInteger(0)
+    @Volatile
+    private var accountVerificationGate: TelegramAuthGate? = null
 
     /**
      * Number of buildTdlibClient() tasks currently in flight. Used together
@@ -391,7 +399,7 @@ class TelegramAuthOrchestrator(
         currentClient = built.client
         messageSendTracker = built.sendTracker
         textStyles = built.styles
-        if (authStateHolder.getState() is AuthState.Ready) registerClientServiceBean()
+        if (authStateHolder.getState() is AuthState.VerifyingAccount) registerClientServiceBean()
         log.info("TDLib interactive client created — waiting for auth state updates")
         true
     }
@@ -403,7 +411,10 @@ class TelegramAuthOrchestrator(
         phoneNumber: String,
         myGeneration: Int = generation.get(),
     ): TextStyleState {
-        changeJournal?.attach(builder, authWizard.accountLabel)
+        // With an expected account, hotSwap activates this only after the check accepts the session.
+        val expected = accountAuth().expectedAccount()
+        if (!expected.configured) artifactOwnership.requireUnbound(accountLabel)
+        journalAttachment = changeJournal?.attach(builder, accountLabel, recording = !expected.configured)
         // The circuit breaker of the hot-swapped service reads this state.
         val styles = clientServices.attach(builder, accountLabel)
         builder.addUpdateHandler(TdApi.UpdateAuthorizationState::class.java) { update ->
@@ -432,8 +443,10 @@ class TelegramAuthOrchestrator(
     ) {
         when (val state = update.authorizationState) {
             is TdApi.AuthorizationStateReady -> {
+                val current = authStateHolder.getState()
+                if (current is AuthState.VerifyingAccount || current is AuthState.Ready) return
                 log.info("TDLib auth: READY (interactive)")
-                authStateHolder.setState(AuthState.Ready())
+                authStateHolder.setState(AuthState.VerifyingAccount())
                 registerClientServiceBean()
             }
 
@@ -501,7 +514,13 @@ class TelegramAuthOrchestrator(
         hotSwap(currentClient ?: return)
     }
 
-    /** Swaps the proxy's delegate to a live service on [client], built by the shared factory. */
+    /**
+     * Swaps the proxy's delegate to a live service on [client], built by the shared factory.
+     *
+     * With an expected account configured, the delegate is gated until the
+     * check accepts the session; a different account leaves every tool call
+     * failing with the check's message and the wizard in its error state.
+     */
     internal fun hotSwap(client: SimpleTelegramClient): TdLibClientService {
         val service = clientServices.create(
             account = accountLabel,
@@ -513,9 +532,86 @@ class TelegramAuthOrchestrator(
             messageSendTracker = messageSendTracker,
             textStyles = textStyles,
         )
-        delegatingClient.swap(service)
+        val account = accountAuth()
+        val expected = account.expectedAccount()
+        if (!expected.configured) {
+            delegatingClient.swap(service)
+            authStateHolder.setState(AuthState.Ready())
+            log.info("Hot-swapped TelegramClientService delegate to live TDLib client")
+            SensitiveChatDiscovery.discover(accountLabel) { username -> client.send(TdApi.SearchPublicChat(username)) }
+            return service
+        }
+        val gate = TelegramAuthGate(accountLabel, account.readyTimeout)
+        val myGeneration = generation.get()
+        val journal = journalAttachment
+        accountVerificationGate = gate
+        delegatingClient.swap(gate.gate(service))
+        val accountCheck = ExpectedAccountCheck(
+            accountLabel, expected, databaseDirectory(),
+            budget = ExpectedAccountCheck.budgetFor(account.readyTimeout),
+        )
+        accountCheck.run(
+            getMe = { client.send(TdApi.GetMe()) },
+            onAccepted = { record ->
+                lock.withLock {
+                    if (generation.get() == myGeneration) {
+                        try {
+                            val useTestDc = (namedAccount()?.session ?: props.session).useTestDc
+                            artifactOwnership.bind(accountLabel, requireNotNull(record.actualUserId), useTestDc, account.legacyArtifactOwnerUserId)
+                        } catch (failure: TdLibAuthException) {
+                            gate.markFailed(failure.message)
+                            accountCheck.recordArtifactRefusal(record, failure.message)
+                            authStateHolder.setState(AuthState.Error(errorMessage = failure.message))
+                            return@withLock
+                        }
+                        journal?.activate()
+                        gate.markReady()
+                        authStateHolder.setState(AuthState.Ready())
+                        SensitiveChatDiscovery.discover(accountLabel) { username -> client.send(TdApi.SearchPublicChat(username)) }
+                    }
+                }
+            },
+            onDeadline = gate::markVerifying,
+            onRefused = { record ->
+                gate.markFailed(record.message)
+                lock.withLock {
+                    if (generation.get() == myGeneration) {
+                        authStateHolder.setState(AuthState.Error(errorMessage = record.message))
+                    }
+                }
+            },
+        )
         log.info("Hot-swapped TelegramClientService delegate to live TDLib client")
         return service
+    }
+
+    /** Journal hook of the newest wizard client; recording waits for the expected-account check. */
+    @Volatile internal var journalAttachment: dev.telegrammcp.server.service.ChangeJournal.Attachment? = null
+
+    /** The wizard account's auth settings: its `telegram.accounts` entry, else `tdlib.auth`. */
+    private fun accountAuth(): TdLibProperties.Auth = namedAccount()?.auth ?: props.auth
+
+    /** Resolve a fresh wizard gate on each call, including after logout or a replacement login. */
+    internal fun expectedAccountGateProvider(): (() -> TelegramAuthGate)? {
+        if (!accountAuth().expectedAccount().configured) return null
+        return {
+            accountVerificationGate ?: throw TdLibAuthException(
+                "Telegram account '$accountLabel' must complete login and expected-account verification",
+            )
+        }
+    }
+
+    private fun namedAccount(): TelegramProperties.AccountProperties? = telegramProperties.accounts.entries
+        .firstOrNull { (candidate, _) ->
+            dev.telegrammcp.server.client.TelegramAccountRegistry.normalizeLabel(candidate) == accountLabel
+        }
+        ?.value
+
+    private fun databaseDirectory(): java.nio.file.Path {
+        val database = namedAccount()?.database ?: props.database
+        return database.directory.takeIf { it.isNotBlank() }
+            ?.let { platformPaths.resolveApplicationPath(it, "Telegram account '$accountLabel' database directory") }
+            ?: platformPaths.tdLibDatabaseDirectory(accountLabel)
     }
 
     /** Must be called while holding [lock]. Detaches shared references before closing. */
@@ -528,6 +624,9 @@ class TelegramAuthOrchestrator(
         currentClient = null
         messageSendTracker = null
         textStyles = TextStyleState()
+        journalAttachment = null
+        accountVerificationGate?.markFailed("TDLib session for account '$accountLabel' closed")
+        accountVerificationGate = null
         oldTracker?.close()
         delegatingClient.reset()
         // The next client starts with no connection state, not the old client's last Ready.

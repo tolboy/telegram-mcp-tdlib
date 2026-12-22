@@ -248,7 +248,12 @@ class ChatAllowListCoverageTest {
             ),
             AllowListContract(
                 "ConfigureChatFolderTool",
-                listOf("ChatFolderInputs.definition(", "telegramClient.updateChatFolder("),
+                listOf(
+                    "ChatFolderInputs.definition(",
+                    "ChatFolderInputs.validateDerivedFolderChatAccess(",
+                    "telegramClient.getChatFolder(",
+                    "telegramClient.updateChatFolder(",
+                ),
             ),
             AllowListContract(
                 "DeleteChatFolderTool",
@@ -414,6 +419,9 @@ class ChatAllowListCoverageTest {
                 "getPrivacySettingRules",
                 "searchGlobal",
                 "searchPublicChats",
+                // Called only by SettledMessageWaiter, with chat IDs from journal entries that the
+                // caller's chat filter (GuardrailService.isChatAllowed) has already admitted.
+                "getMessageAddressing",
             ),
             ClientMethodPolicy.POST_RESULT_VALIDATE to setOf(
                 "getChatFolder",

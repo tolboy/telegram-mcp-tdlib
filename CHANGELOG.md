@@ -7,7 +7,7 @@ Notable changes to Telegram MCP Server are documented here. The project follows
 
 - Add the Dictator STDIO preset, Telegram translation, summary and reply
   previews, per-session styles and capability reporting, bounded Rich Message
-  reading, and local HTML widget validation. The full catalog has 133 tools.
+  reading, and local HTML widget validation. The full catalog has 134 tools.
   Remote text transformations require quota permission and write-enabled mode.
 
 - **Behaviour change:** the server reads only its packaged configuration.
@@ -34,6 +34,8 @@ Notable changes to Telegram MCP Server are documented here. The project follows
 - Telegram quota and Premium refusals of the text tools have their own error
   codes, and a timed-out preview is no longer described as a possible write.
   An unconfigured server answers `AUTH_REQUIRED`, not `TELEGRAM_UNAVAILABLE`.
+- `wait_for_settled_messages` recognises mentions inside Rich Messages. File
+  tools cannot read or overwrite the configured audit file.
 - Percent-encoded request paths get 400 before authentication. Forwarded headers
   are ignored. File tools refuse Windows network and device paths before
   touching them. Refusals do not reveal the ID an identifier resolved to, and
@@ -41,13 +43,114 @@ Notable changes to Telegram MCP Server are documented here. The project follows
 - A mistyped command, `auth` or `session` argument ends with a one-line error
   instead of starting the HTTP server or printing a stack trace. The login
   wizard listens on the port it prints. `session doctor` lists the default
-  account next to named ones and says that it does not check the login.
+  account next to named ones and says that it does not check the login with Telegram.
 - Secret files accept a UTF-8 byte order mark and refuse UTF-16 with a clear
   message.
 - `docker-compose.yml` passes every supported setting to the container, and
   Prometheus is published on 127.0.0.1 only. The release workflow pins the
   registry publisher by version and checksum.
+- Dependency upgrade: tdlight=3.5.9+td.1.8.68 mcp-sdk=2.2.0. The server stays on
+  the legacy (2025-era) MCP server API, which 2.2.0 leaves unchanged; the new
+  2026-07-28 stateless API is not used. The compile produces no new deprecation
+  warnings, and Reactor stays on the Spring Boot managed 3.8.x line.
 
+## 1.21.0 - 2026-11-20
+
+Adds a read-only wait for incoming message bursts and stronger account and chat
+isolation. Before upgrading, check the [chat access rules](docs/PERMISSIONS.md)
+and update inline-button clients to use signed tokens. If you use expected-account
+verification, review the [artifact ownership migration](docs/SESSION_MAINTENANCE.md#bind-or-migrate-local-mcp-artifacts).
+
+- **Media access checks.** Downloads refuse protected or self-destructing
+  messages and return a path only after TDLib confirms a complete download.
+  Generic file operations also exclude internal MCP stores and daemon state.
+- **Verified ownership of local MCP artifacts.** Expected-account verification
+  also binds the change journal, export jobs and send receipts to the user's
+  live Telegram ID and network. Existing artifacts require an explicit owner
+  assertion. The migration preserves cursors, job IDs and send idempotency keys.
+- **Windows session backups.** `session clear` briefly retries publication of
+  a complete backup after an access denial. Persistent errors preserve the
+  staged session or restore it to its original path.
+- **Operator chat deny-list.** `TELEGRAM_BLOCKED_CHAT_IDS` takes precedence
+  over allow-lists, client grants, and sensitive-chat opt-ins. The policy also
+  applies to existing exports, saved event cursors, and resource notifications.
+  Replacing a folder under a restricted chat scope checks its existing and
+  proposed membership.
+- **`wait_for_settled_messages`: a debounced wait for incoming bursts.** It
+  returns once new incoming messages have arrived and the watched chats have
+  been quiet for `settle_seconds` (default 5), with per-message `addressed` and
+  `addressedBy` (`private_chat`, `mention`, `reply`) and an optional
+  `addressed_only` filter. It uses the change-journal cursor, keeps no
+  server-side state, declares `settled` only after a complete fresh scan, never
+  splits a burst on timeout, bounds message lookups by the wait's budget, skips
+  messages of a chat whose lookup fails (counted in `skippedReasons`) instead of
+  failing the call, and reports explicit
+  `gap` and `reset` statuses with `gapReasons` so the caller knows to catch up
+  from history. Read-only, available in every profile, and subject to chat
+  scopes, the sensitive-chat block, tool deadlines and cancellation. The
+  journal file format is unchanged; marker causes are tracked in memory.
+- **`prefix*` patterns in `MCP_TOOL_ALLOW` and `MCP_TOOL_DENY`.** An entry may
+  end in a single `*` to match every tool with that prefix (`get_*`). Deny always
+  wins over allow. A bare `*` in the allow list keeps every profile tool and is
+  logged; a bare `*` in the deny list and any other `*` placement fail startup.
+  Every entry that matches no registered tool is logged as a warning. Unknown
+  exact names still fail startup, and so does a deny pattern that matches
+  nothing, since a typo there would leave tools visible; an allow pattern that
+  matches nothing only warns.
+- **The expected-account check fits the auth ready-timeout.** The first GetMe
+  waits up to 15 seconds (was 30) and each retry up to 5, and the whole check is
+  bounded by `TDLIB_AUTH_READY_TIMEOUT` minus a margin (40 seconds by default).
+  Retries that cannot fit are skipped, including a retry that a busy executor
+  starts too late, and each skip is logged. A tool call waiting for the session
+  shares the check's deadline: it gets the verdict even if it started mid-login,
+  or, if its own tool-call deadline comes first, a clear "expected-account check
+  has not finished" error. Nothing is passed through unverified.
+- **The permission editor supports `allow_sensitive_chats`.** It used to reject
+  files containing the field; it now imports, edits and exports it.
+- **Sensitive chats are blocked by default.** Telegram's service chat `777000`
+  (login codes and new-session alerts), Telegram Gateway's chat `489000`
+  (third-party verification codes), `@BotFather` (bot tokens) and
+  `@SpamBot` are refused by chat tools and resources and left out of multi-chat
+  results (`list_chats`, `search_global`, unread digests, `changes_since`,
+  `wait_for_changes`, resource lists and exports), even with an empty
+  `TELEGRAM_ALLOWED_CHAT_IDS` or a `chat_ids: null` grant. Lift the block by
+  naming the chat ID in `TELEGRAM_ALLOWED_CHAT_IDS` or a grant's `chat_ids`,
+  with `"allow_sensitive_chats": true` on a permission grant, or globally with
+  `TELEGRAM_ALLOW_SENSITIVE_CHATS=true`. Existing export jobs for those chats
+  stop resuming until one of these is set. When grants are combined, each
+  grant's sensitive-chat opt-in stays within its own chat scope.
+- **Optional expected-account guard.** Set `TDLIB_EXPECTED_USER_ID` and/or
+  `TDLIB_EXPECTED_PHONE_NUMBER` (named accounts:
+  `TELEGRAM_ACCOUNTS_<LABEL>_AUTH_EXPECTED_USER_ID` / `_PHONE_NUMBER`). Once
+  TDLib is ready the server checks who is signed in; a different account, or no
+  answer after three retries, is refused and tool calls fail with an
+  explanation. A mismatch on an account started from configuration also exits
+  with code 3; on the login-wizard path the server stays up with the wizard in
+  its error state. The change journal records nothing for the session until the
+  check accepts it, then adds a gap marker. `session doctor` shows the last result as
+  `account_check=`, with phone numbers masked. Keep the check enabled for every
+  account label with a saved artifact ownership record.
+- **Signed inline-button tokens.** `list_inline_buttons` returns a `token` per
+  button, an HMAC over the account, chat, message, the message's `edit_date`
+  and the button's position, type, text, URL and callback data.
+  `press_inline_button` takes it as `button_token`, re-reads the keyboard and
+  refuses without pressing if anything changed, so a bot cannot swap what a
+  button does between listing and pressing. Tokens use a per-process key and
+  expire on restart. When human approval applies, its prompt shows the resolved
+  chat, message and button. The server rechecks the keyboard after approval.
+  Older clients can temporarily enable deprecated `button_index` and `button_text`
+  selectors with `MCP_ALLOW_LEGACY_INLINE_BUTTON_SELECTORS=true`. Their responses
+  carry a warning in the nullable `warning` field.
+
+## 1.20.0 - 2026-11-09
+
+Adds MCP cancellation over Streamable HTTP and STDIO, and strengthens TDLib
+session recovery and send reliability. Before upgrading, review the
+[session path and backup changes](docs/RELEASE_READINESS_1.20.0.md#upgrade-notes).
+
+- Include TDLight, OpenSSL, and zlib license and attribution files with the JAR,
+  app-image archives, and container images. The notice index maps the bundled
+  versions to source revisions and documents replacing the TDLight library.
 - Optional numeric query arguments such as `limit` and `from_message_id` use
   the same default for JSON `null` and omission. Required integers and supplied
   mutation arguments remain strict.

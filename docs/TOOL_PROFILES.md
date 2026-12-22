@@ -5,10 +5,12 @@ tool inventory. Set `MCP_TOOL_PROFILE` before starting the server; changing it
 requires a restart so the MCP client receives a consistent `tools/list` result.
 The default is `reader`; selecting `all` is always explicit.
 
-`wait_for_changes` is available in every profile, including read-only mode.
-It waits on the local account journal, applies the caller's chat scope and
-does not send Telegram requests while waiting. See [cursor and timeout
-semantics](TASKS_AND_EXPORTS.md#wait-for-changes).
+`wait_for_changes` and `wait_for_settled_messages` are available in every
+profile, including read-only mode. Both wait on the local account journal and
+apply the caller's chat scope. The settled wait can make read-only TDLib
+requests to classify message addressing. See
+[cursor and timeout semantics](TASKS_AND_EXPORTS.md#wait-for-changes) and
+[settled bursts](TASKS_AND_EXPORTS.md#wait-for-a-settled-burst).
 
 | Profile | Intended use | Write tools advertised? |
 |---|---|---|
@@ -31,7 +33,7 @@ This exception also applies to those two profiles when global read-only is off.
 Downloads write into the selected account's TDLib cache; callers cannot choose
 an arbitrary destination. Telegram mutations and transcription remain blocked
 in read-only mode. Downloads retain `readOnlyHint=false` because they write
-local files. Exact-name allow/deny filters still apply; restart after changing
+local files. Tool-name allow/deny filters still apply; restart after changing
 the setting. This is a server-wide permission, not a per-client grant.
 Chat allow-lists, account scopes, confirmation requirements, audit logging,
 and anti-spam checks still run when an advertised tool is invoked.
@@ -62,9 +64,14 @@ Approval covers high-risk tools too unless `MCP_APPROVAL_SCOPE=destructive`:
 `configure_chat_folder`, `unban_user`, `unblock_user`, and
 `press_inline_button`. `MCP_APPROVAL_SCOPE=all-writes` extends it to every write.
 
-For a custom surface, apply exact-name `MCP_TOOL_ALLOW` and `MCP_TOOL_DENY`
-filters. They run after the profile and before read-only filtering. Unknown
-names stop startup, and deny always wins over allow.
+For a custom surface, apply `MCP_TOOL_ALLOW` and `MCP_TOOL_DENY` filters with
+exact names or `prefix*` patterns (a single trailing `*`). They run after the
+profile and before read-only filtering, and deny always wins over allow. Unknown
+exact names and deny patterns that match nothing stop startup; an allow pattern
+that matches nothing logs a warning. A tool added in a future release can match
+an existing allow pattern, subject to the same profile and access checks. Use
+exact names when the allowed set needs to stay fixed across upgrades. See
+[CLI and STDIO](CLI_AND_STDIO.md#surface-policy).
 
 Use `reader` for a first connection, `inbox` for a personal assistant, and
 `community-admin` only with a narrowly scoped account/API key. The active

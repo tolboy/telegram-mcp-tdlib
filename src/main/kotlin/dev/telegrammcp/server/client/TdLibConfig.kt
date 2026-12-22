@@ -1,11 +1,13 @@
 package dev.telegrammcp.server.client
 
+import dev.telegrammcp.server.auth.TelegramAuthOrchestrator
 import dev.telegrammcp.server.config.TdLibProperties
 import dev.telegrammcp.server.config.TelegramProperties
 import dev.telegrammcp.server.exception.TdLibAuthException
 import dev.telegrammcp.server.runtime.ServerShutdown
 import dev.telegrammcp.server.security.LocalAccessChecks
 import dev.telegrammcp.server.security.SecretResolver
+import dev.telegrammcp.server.service.AccountArtifactOwnership
 import dev.telegrammcp.server.service.PlatformPaths
 import dev.telegrammcp.server.util.StructuredLogger
 import io.github.resilience4j.circuitbreaker.CircuitBreaker
@@ -49,6 +51,7 @@ class TdLibConfig(
     private val telegramProperties: TelegramProperties,
     private val secretResolver: SecretResolver,
     private val platformPaths: PlatformPaths,
+    private val artifactOwnership: AccountArtifactOwnership,
     private val rateLimiter: RateLimiter,
     private val circuitBreaker: CircuitBreaker,
     private val circuitBreakerRegistry: CircuitBreakerRegistry,
@@ -75,14 +78,17 @@ class TdLibConfig(
     @Bean
     fun telegramAccountRegistry(
         delegating: DelegatingTelegramClientService,
+        orchestrator: TelegramAuthOrchestrator,
     ): TelegramAccountRegistry {
-        val registry = TelegramAccountRegistry()
+        val registry = TelegramAccountRegistry(artifactOwnership)
         val accountConfigurations = configuredAccounts()
 
         if (accountConfigurations.isEmpty()) {
             // Keep the interactive /auth flow backwards compatible. The
             // delegate starts as NoOp and will be hot-swapped after login.
-            registry.register(TelegramAccountRegistry.AccountHandle("default", delegating.proxy))
+            registry.register(TelegramAccountRegistry.AccountHandle(
+                "default", delegating.proxy, expectedAccountGate = orchestrator.expectedAccountGateProvider(),
+            ))
             runtimeRegistry = registry
             return registry
         }
@@ -207,6 +213,8 @@ class TdLibConfig(
             proxy = proxyResolver.resolve(proxy, label),
             logVerbosityLevel = logVerbosityLevel,
             authReadyTimeout = auth.readyTimeout,
+            expectedAccount = auth.expectedAccount(),
+            legacyArtifactOwnerUserId = auth.legacyArtifactOwnerUserId,
         )
     }
 
@@ -226,16 +234,29 @@ class TdLibConfig(
     }
 
     private fun startAccount(config: RuntimeAccountConfig): TelegramAccountRegistry.AccountHandle {
+        if (!config.expectedAccount.configured) artifactOwnership.requireUnbound(config.label)
         val factory = TdLibFactoryLifecycle.create()
         val messageSendTracker = MessageSendTracker()
         return try {
             val builder: SimpleTelegramClientBuilder = factory.builder(buildSettings(config))
-            changeJournal?.attach(builder, config.label)
+            // With an expected account, nothing is journaled until the check accepts the session.
+            val journal = changeJournal?.attach(builder, config.label, recording = !config.expectedAccount.configured)
             val textStyles = clientServices.attach(builder, config.label)
             val authGate = TelegramAuthGate(config.label, config.authReadyTimeout)
             val chatFolderState = ChatFolderState()
+            // READY can arrive before builder.build returns, so the check reaches the client through this.
+            val clientRef = CompletableFuture<SimpleTelegramClient>()
+            val accountCheck = ExpectedAccountCheck(
+                config.label, config.expectedAccount, config.databaseDirectory,
+                budget = ExpectedAccountCheck.budgetFor(config.authReadyTimeout),
+            )
+            val readyHandled = AtomicBoolean()
             builder.addUpdateHandler(TdApi.UpdateAuthorizationState::class.java) { update ->
-                handleAuthState(config.label, update, authGate)
+                handleAuthState(config.label, update, authGate) {
+                    if (readyHandled.compareAndSet(false, true)) {
+                        onSessionReady(config, authGate, clientRef, accountCheck, journal)
+                    }
+                }
                 if (update.authorizationState is TdApi.AuthorizationStateClosed) messageSendTracker.close()
             }
             builder.addUpdateHandler(TdApi.UpdateChatFolders::class.java) { update ->
@@ -258,7 +279,13 @@ class TdLibConfig(
                     log = log,
                 ),
             )
-            val client = builder.build(authenticationSupplier(config))
+            val client = try {
+                builder.build(authenticationSupplier(config))
+            } catch (error: Exception) {
+                clientRef.completeExceptionally(error)
+                throw error
+            }
+            clientRef.complete(client)
             configureProxy(client, config)
 
             // Startup deliberately does not wait for authentication: the MCP
@@ -282,6 +309,7 @@ class TdLibConfig(
             )
             TelegramAccountRegistry.AccountHandle(
                 label = config.label,
+                expectedAccountGate = if (config.expectedAccount.configured) ({ authGate }) else null,
                 service = authGate.gate(
                     clientServices.create(
                         account = config.label,
@@ -352,11 +380,12 @@ class TdLibConfig(
         label: String,
         update: TdApi.UpdateAuthorizationState,
         authGate: TelegramAuthGate,
+        onReady: () -> Unit,
     ) {
         when (val state = update.authorizationState) {
             is TdApi.AuthorizationStateReady -> {
                 log.info("TDLib account '{}' is ready", label)
-                authGate.markReady()
+                onReady()
             }
             is TdApi.AuthorizationStateClosed -> {
                 authGate.markFailed("TDLib session for account '$label' closed")
@@ -368,6 +397,48 @@ class TdLibConfig(
                 log.warn("TDLib account '{}' requires email verification", label)
             else -> log.debug("TDLib account '{}' auth state: {}", label, state.javaClass.simpleName)
         }
+    }
+
+    /**
+     * Opens the gate only after the expected-account check accepts the session.
+     * A different account is refused: tool calls fail with the check's message
+     * and the server shuts down, like a session another process owns.
+     */
+    private fun onSessionReady(
+        config: RuntimeAccountConfig,
+        authGate: TelegramAuthGate,
+        clientRef: CompletableFuture<SimpleTelegramClient>,
+        accountCheck: ExpectedAccountCheck,
+        journal: dev.telegrammcp.server.service.ChangeJournal.Attachment?,
+    ) {
+        val label = config.label
+        accountCheck.run(
+            getMe = { clientRef.thenCompose { it.send(TdApi.GetMe()) } },
+            onAccepted = accepted@{ record ->
+                try {
+                    if (record.result == AccountCheckResult.MATCH) {
+                        val userId = record.actualUserId
+                            ?: throw TdLibAuthException("Telegram account '$label' did not return a verified user ID")
+                        artifactOwnership.bind(label, userId, config.useTestDc, config.legacyArtifactOwnerUserId)
+                    }
+                } catch (failure: TdLibAuthException) {
+                    authGate.markFailed(failure.message)
+                    accountCheck.recordArtifactRefusal(record, failure.message)
+                    return@accepted
+                }
+                if (!authGate.markReady { journal?.activate() }) return@accepted
+                clientRef.thenAccept { client ->
+                    SensitiveChatDiscovery.discover(label) { username -> client.send(TdApi.SearchPublicChat(username)) }
+                }
+            },
+            onDeadline = authGate::markVerifying,
+            onRefused = { record ->
+                authGate.markFailed(record.message)
+                if (record.result == AccountCheckResult.MISMATCH) {
+                    ServerShutdown.INSTANCE.requestShutdown(record.message, exitCode = ACCOUNT_MISMATCH_EXIT_CODE)
+                }
+            },
+        )
     }
 
     /**
@@ -418,11 +489,16 @@ class TdLibConfig(
         val proxy: TdApi.Proxy?,
         val logVerbosityLevel: Int,
         val authReadyTimeout: Duration,
+        val expectedAccount: ExpectedAccount,
+        val legacyArtifactOwnerUserId: Long?,
     )
 
     private companion object {
         /** Exit code for "another process owns this TDLib session". */
         const val SESSION_LOCKED_EXIT_CODE = 2
+
+        /** Exit code for "the session belongs to a different Telegram account". */
+        const val ACCOUNT_MISMATCH_EXIT_CODE = 3
     }
 }
 
