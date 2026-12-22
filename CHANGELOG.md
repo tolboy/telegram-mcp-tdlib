@@ -52,6 +52,8 @@ Changes:
 - `validate_widget` refuses a client without a permission grant. `list_accounts`
   is listed for clients whose grants cover only some chats or only quota tools.
 - The text tools charge the anti-spam quota only after the chat check.
+- If a signed inline button disappears just before the press, the error tells
+  the client to list the buttons again.
 - `wait_for_settled_messages` recognises mentions inside Rich Messages. File
   tools cannot read or overwrite the configured audit file.
 - Percent-encoded request paths get 400 before authentication. Forwarded headers
