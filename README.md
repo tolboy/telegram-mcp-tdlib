@@ -97,6 +97,9 @@ actually expects and pins the version it was generated from:
 telegram-mcp config --client claude
 ```
 
+For [Dictator on macOS](docs/MCP_CLIENT_COMPATIBILITY.md#dictator-for-macos), use
+`telegram-mcp config --client dictator`. Its default preset exposes five read-only inbox tools.
+
 `--client claude-code|cursor|vscode|codex` switches target — Codex gets TOML, VS
 Code gets the `servers` key it actually reads, Claude Code gets the explicit
 transport `type`. `--writes` enables write tools and the approval prompt that
@@ -198,7 +201,7 @@ is in [PUBLIC_BENCHMARK_AND_ROADMAP.md](docs/PUBLIC_BENCHMARK_AND_ROADMAP.md).
 
 ## Tool profiles
 
-You don't expose 126 tools on day one. `MCP_TOOL_PROFILE` narrows the advertised surface
+`MCP_TOOL_PROFILE` narrows the advertised surface
 *before a client ever sees it*, without weakening account scoping, read-only mode,
 confirmation, audit, or anti-spam:
 
@@ -214,7 +217,7 @@ See [TOOL_PROFILES.md](docs/TOOL_PROFILES.md) for the exact intent of each surfa
 
 ## Features
 
-- **126 MCP tools** — messages, polls, read receipts, scheduled sends, chats, folders,
+- **133 MCP tools** — messages, polls, read receipts, scheduled sends, chats, folders,
   invite-link administration, contacts, media, drafts, privacy, bot commands, detailed group
   permissions, profile, search, and account routing.
 - **TDLib via tdlight-java** — real user accounts, not just the Bot API.
@@ -722,7 +725,21 @@ The full inventory is grouped below. In practice you start with a
 [tool profile](#tool-profiles) rather than enabling all of it at once.
 
 <details>
-<summary><b>Show all 126 tools</b></summary>
+<summary><b>Show all 133 tools</b></summary>
+
+### Telegram text and widget checks (7 tools)
+
+| Tool | Description |
+|------|-------------|
+| `get_telegram_capabilities` | Check account type, Premium and build support before choosing an operation |
+| `get_rich_message` | Fetch bounded plain text from a Rich Message, including nested blocks |
+| `list_text_styles` | Get style names and titles for the selected user account |
+| `translate_message` | Translate one message, caption or Rich Message through Telegram |
+| `summarize_message` | Request Telegram's summary of one eligible message |
+| `prepare_reply` | Translate, correct or restyle supplied text without sending or saving a draft |
+| `validate_widget` | Check byte limits for an HTML widget locally, without executing code or contacting Telegram |
+
+See [input examples and access requirements](docs/TELEGRAM_TEXT.md).
 
 ### Messages (35 tools)
 

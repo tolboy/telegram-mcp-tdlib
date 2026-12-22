@@ -388,6 +388,7 @@ class ChatAllowListCoverageTest {
                 "setPollAnswer",
                 "stopPoll",
                 "transcribeVoiceNote",
+                "translateMessage", "prepareReply", "summarizeMessage", "getRichMessage",
                 "unarchiveChat",
                 "unbanChatMember",
                 "unmuteChat",
@@ -453,6 +454,7 @@ class ChatAllowListCoverageTest {
                 "unblockUser",
             ),
             ClientMethodPolicy.ACCOUNT_SCOPED to setOf(
+                "listTextStyles", "getTelegramCapabilities",
                 "deleteProfilePhoto",
                 "getInstalledStickerSets",
                 "setProfilePhoto",

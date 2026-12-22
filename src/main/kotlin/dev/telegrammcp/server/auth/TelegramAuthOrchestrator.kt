@@ -5,6 +5,7 @@ import dev.telegrammcp.server.client.MessageSendTracker
 import dev.telegrammcp.server.client.TdLibFactoryLifecycle
 import dev.telegrammcp.server.client.TdLibClientService
 import dev.telegrammcp.server.client.TdLibClientServiceFactory
+import dev.telegrammcp.server.client.TextStyleState
 import dev.telegrammcp.server.client.TelegramConnectionStates
 import dev.telegrammcp.server.config.TdLibProperties
 import dev.telegrammcp.server.config.TelegramProperties
@@ -116,6 +117,7 @@ class TelegramAuthOrchestrator(
 
     @Volatile
     private var messageSendTracker: MessageSendTracker? = null
+    private var textStyles = TextStyleState()
 
     /** Lazy thread-safe native TDLib init — safe to call from any thread. */
     private val nativeInitOnce: Unit by lazy {
@@ -354,7 +356,7 @@ class TelegramAuthOrchestrator(
         try {
             val builder: SimpleTelegramClientBuilder = factory.builder(settings)
 
-            configureBuilder(builder, sendTracker, phoneNumber, myGeneration)
+            val styles = configureBuilder(builder, sendTracker, phoneNumber, myGeneration)
 
             val authSupplier = if (phoneNumber.isNotBlank()) {
                 log.info("Starting user-account auth with phone number")
@@ -364,7 +366,7 @@ class TelegramAuthOrchestrator(
                 AuthenticationSupplier.qrCode()
             }
 
-            return BuiltClient(factory, builder.build(authSupplier), sendTracker)
+            return BuiltClient(factory, builder.build(authSupplier), sendTracker, styles)
         } catch (error: Exception) {
             sendTracker.close()
             closeFactory(factory, "failed client build")
@@ -376,6 +378,7 @@ class TelegramAuthOrchestrator(
         val factory: SimpleTelegramClientFactory,
         val client: SimpleTelegramClient,
         val sendTracker: MessageSendTracker,
+        val styles: TextStyleState = TextStyleState(),
     )
 
     /** Publishes a build atomically; READY may arrive before builder.build returns. */
@@ -387,6 +390,7 @@ class TelegramAuthOrchestrator(
         clientFactory = built.factory
         currentClient = built.client
         messageSendTracker = built.sendTracker
+        textStyles = built.styles
         if (authStateHolder.getState() is AuthState.Ready) registerClientServiceBean()
         log.info("TDLib interactive client created — waiting for auth state updates")
         true
@@ -398,10 +402,10 @@ class TelegramAuthOrchestrator(
         sendTracker: MessageSendTracker,
         phoneNumber: String,
         myGeneration: Int = generation.get(),
-    ) {
+    ): TextStyleState {
         changeJournal?.attach(builder, authWizard.accountLabel)
         // The circuit breaker of the hot-swapped service reads this state.
-        clientServices.attach(builder, accountLabel)
+        val styles = clientServices.attach(builder, accountLabel)
         builder.addUpdateHandler(TdApi.UpdateAuthorizationState::class.java) { update ->
             // Each builder owns its tracker, even after a newer generation
             // replaced the shared auth state. Never close the new tracker here.
@@ -419,6 +423,7 @@ class TelegramAuthOrchestrator(
                 else CompletableFuture.failedFuture(CancellationException("Authentication attempt superseded"))
             }
         })
+        return styles
     }
 
     private fun handleAuthState(
@@ -506,6 +511,7 @@ class TelegramAuthOrchestrator(
             requests = props.requests,
             bulkheadName = "telegram",
             messageSendTracker = messageSendTracker,
+            textStyles = textStyles,
         )
         delegatingClient.swap(service)
         log.info("Hot-swapped TelegramClientService delegate to live TDLib client")
@@ -521,6 +527,7 @@ class TelegramAuthOrchestrator(
         clientFactory = null
         currentClient = null
         messageSendTracker = null
+        textStyles = TextStyleState()
         oldTracker?.close()
         delegatingClient.reset()
         // The next client starts with no connection state, not the old client's last Ready.

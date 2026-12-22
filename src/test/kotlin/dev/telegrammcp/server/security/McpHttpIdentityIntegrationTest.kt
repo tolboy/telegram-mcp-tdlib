@@ -63,6 +63,14 @@ class McpHttpIdentityIntegrationTest {
             val names = reader.listTools().tools().map { it.name() }
             assertTrue("identity_probe" in names)
             assertTrue("get_history" in names)
+            assertTrue(names.containsAll(listOf("validate_widget", "get_rich_message",
+                "list_text_styles", "get_telegram_capabilities")))
+            assertTrue(names.none { it in listOf("prepare_reply", "translate_message", "summarize_message") })
+            val widget = reader.callTool(McpSchema.CallToolRequest("validate_widget", mapOf("html" to "<b>Hi</b>")))
+            assertFalse(widget.isError() == true)
+            assertTrue(mapper.readTree((widget.content().first() as McpSchema.TextContent).text()).path("valid").asBoolean())
+            assertTrue(reader.callTool(McpSchema.CallToolRequest("prepare_reply",
+                mapOf("account" to "default", "chat_id" to 42, "action" to "fix", "text" to "private"))).isError() == true)
             assertFalse("send_message" in names, "A mutate grant outside the key's account scope must not advertise writes")
             fun probe(client: io.modelcontextprotocol.client.McpSyncClient, account: String): McpSchema.CallToolResult =
                 client.callTool(McpSchema.CallToolRequest("identity_probe", mapOf("account" to account)))

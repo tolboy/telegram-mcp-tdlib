@@ -49,6 +49,27 @@ class AccessPermissionServiceTest {
     }
 
     @Test
+    fun `text processing requires quota in the permitted account and chat`() {
+        val policy = policy(listOf(
+            PermissionGrant("stdio", "work", setOf("quota"), setOf(42)),
+            PermissionGrant("stdio", "personal", setOf("read", "mutate"), setOf(44)),
+        ))
+        val guard = GuardrailService(McpSecurityProperties(), TelegramProperties(), policy)
+        for (tool in listOf("translate_message", "summarize_message", "prepare_reply")) {
+            assertTrue(policy.allowsListedTool(tool, setOf("work")))
+            assertFalse(policy.allowsListedTool(tool, setOf("personal")))
+            policy.withPermission(tool, "work") {
+                guard.validateChatAccess(42)
+                assertFailsWith<ChatNotAllowedException> { guard.validateChatAccess(44) }
+            }
+            assertFailsWith<PermissionDeniedException> { policy.withPermission(tool, "personal") { fail() } }
+        }
+        assertFalse(policy.allowsListedTool("list_text_styles"))
+        assertFalse(policy.allowsListedTool("get_telegram_capabilities"))
+        assertTrue(policy.allowsListedTool("get_rich_message"))
+    }
+
+    @Test
     fun `listed tools follow the client grants and hide account-wide tools from a chat scope`() {
         val policy = policy(listOf(
             PermissionGrant("reader", "work", setOf("read"), setOf(42)),

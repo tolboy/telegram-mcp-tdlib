@@ -330,6 +330,17 @@ class AuditServiceTest {
     }
 
     @Test
+    fun `verbose audit excludes all reply and widget contents even on denial`() {
+        val service = auditService(logArguments = true)
+        for (tool in listOf("prepare_reply", "validate_widget")) {
+            service.record(tool, mapOf("text" to "hidden", "html" to "hidden", "chat_data" to "hidden"),
+                outcome = AuditOutcome.ERROR, error = "hidden")
+        }
+        assertEquals(2, service.getRecentEntries().size)
+        assertTrue(service.getRecentEntries().all { it.arguments.isEmpty() && "hidden" !in it.errorMessage.orEmpty() })
+    }
+
+    @Test
     fun `every registered tool has an explicit audit category`() {
         val toolRoot = locateProjectRoot()
             .resolve(Paths.get("src", "main", "kotlin", "dev", "telegrammcp", "server", "tool"))

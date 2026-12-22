@@ -18,6 +18,11 @@ semantics](TASKS_AND_EXPORTS.md#wait-for-changes).
 | `community-admin` | Group/channel moderation, permissions, topics, and bot commands | Yes, when `MCP_READ_ONLY=false` |
 | `research` | Evidence-based account/public-chat discovery | Only local downloads, when explicitly enabled |
 
+[Telegram text tools](TELEGRAM_TEXT.md) that use quota require `all`, `inbox`
+or `community-admin` with read-only disabled. All profiles include the local
+widget validator, capability check and rich message reader. The styles list
+is available in every profile except `research`.
+
 Profiles compose with the safety model. `MCP_READ_ONLY=true` removes
 write and quota-consuming operations, even from `inbox` and `community-admin`.
 The optional `MCP_READ_ONLY_ALLOW_DOWNLOADS=true` exception permits only

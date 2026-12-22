@@ -102,7 +102,7 @@ class AccessPermissionService(props: McpSecurityProperties, paths: PlatformPaths
         val ACTIONS = setOf("read", "download", "mutate", "quota", "policy")
         fun actionFor(tool: String): String = when (tool) {
             "download_media" -> "download"
-            "transcribe_voice_note" -> "quota"
+            "transcribe_voice_note", "translate_message", "prepare_reply", "summarize_message" -> "quota"
             "register_internal_chat" -> "policy"
             in OperationGuardService.WRITE_TOOLS -> "mutate"
             else -> "read"
@@ -124,6 +124,7 @@ class AccessPermissionService(props: McpSecurityProperties, paths: PlatformPaths
         // These handlers validate target IDs or filter all returned chat-bearing records.
         // New tools fail closed for chat-scoped grants until explicitly reviewed here.
         val CHAT_SCOPED_TOOLS = setOf("inbox_snapshot", "conversation_bundle", "changes_since", "wait_for_changes", "export_job",
+            "translate_message", "prepare_reply", "summarize_message", "get_rich_message",
             "archive_chat", "unarchive_chat", "mute_chat", "unmute_chat", "ban_user", "unban_user",
             "promote_admin", "demote_admin", "close_forum_topic", "reopen_forum_topic", "create_topic", "edit_forum_topic",
             "delete_chat_photo", "edit_chat_photo", "edit_chat_title", "get_admins", "get_banned_users", "get_chat",

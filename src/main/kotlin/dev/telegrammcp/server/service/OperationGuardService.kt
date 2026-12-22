@@ -52,6 +52,7 @@ class OperationGuardService(
 
             // Telegram's native transcription may consume Premium/trial quota.
             "transcribe_voice_note",
+            "translate_message", "prepare_reply", "summarize_message",
 
             // Profile
             "update_profile", "set_profile_photo", "delete_profile_photo",
@@ -162,8 +163,8 @@ class OperationGuardService(
                 .destructiveHint(destructive)
                 // Telegram operations are network calls. Do not imply that
                 // automatic retries are safe unless a tool proves otherwise.
-                .idempotentHint(false)
-                .openWorldHint(true)
+                .idempotentHint(toolName == "validate_widget")
+                .openWorldHint(toolName != "validate_widget")
                 .build()
         }
     }

@@ -118,6 +118,9 @@ class AntiSpamGuardService(
             maxOpsExternal = 3, windowMsExternal = 60_000L,
             keyField = "chat_id",
         ),
+        "translate_message" to RuleProps(maxOps = 10, windowMs = 60_000L, dailyMax = 100),
+        "prepare_reply" to RuleProps(maxOps = 10, windowMs = 60_000L, dailyMax = 100),
+        "summarize_message" to RuleProps(maxOps = 10, windowMs = 60_000L, dailyMax = 100),
         "transcribe_voice_note" to RuleProps(
             maxOps = 6, windowMs = 60_000L,
             keyField = "chat_id",

@@ -11,6 +11,9 @@ sealed class McpException(
     override val cause: Throwable? = null,
 ) : RuntimeException(message, cause)
 
+/** A known account, chat or content limitation detected before a quota request. */
+class TelegramFeatureException(val code: String, message: String) : McpException(message)
+
 /**
  * The Telegram API (TDLib) rejected a request with a TDLib `error` object.
  *

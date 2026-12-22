@@ -81,6 +81,13 @@ class AuditService(
             "wait_for_changes" to AuditCategory.READ_MESSAGE,
             "export_job" to AuditCategory.READ_MESSAGE,
             "get_history" to AuditCategory.READ_MESSAGE,
+            "get_rich_message" to AuditCategory.READ_MESSAGE,
+            "translate_message" to AuditCategory.TEXT_PROCESSING,
+            "summarize_message" to AuditCategory.TEXT_PROCESSING,
+            "prepare_reply" to AuditCategory.TEXT_PROCESSING,
+            "list_text_styles" to AuditCategory.READ_USER,
+            "get_telegram_capabilities" to AuditCategory.READ_USER,
+            "validate_widget" to AuditCategory.SERVER_METADATA,
             "get_messages" to AuditCategory.READ_MESSAGE,
             "search_messages" to AuditCategory.READ_MESSAGE,
             "search_global" to AuditCategory.READ_MESSAGE,
@@ -284,14 +291,18 @@ class AuditService(
 
         val category = categoryFor(toolName)
 
-        val sanitizedArgs = if (props.audit.logArguments) {
+        // Even with verbose auditing, keep AI input and widget code/state out of all
+        // paths, including access denials before a handler starts.
+        val privatePayload = toolName == "prepare_reply" || toolName == "validate_widget"
+        val sanitizedArgs = if (props.audit.logArguments && !privatePayload) {
             sanitizeArguments(arguments)
         } else {
             // Identifiers and queries can contain usernames, phone numbers, or
             // private message text. Disabled means no argument values at all.
             emptyMap()
         }
-        val sanitizedError = sanitizeError(error, outcome, arguments)
+        val sanitizedError = if (privatePayload && error != null) "Tool execution failed"
+            else sanitizeError(error, outcome, arguments)
 
         val entry = AuditEntry(
             timestamp = Instant.now(),

@@ -35,6 +35,7 @@ internal object TelegramReadRequests {
         TdApi.GetCommands::class.java,
         TdApi.GetContacts::class.java,
         TdApi.GetForumTopics::class.java,
+        TdApi.GetFullRichMessage::class.java,
         TdApi.GetGroupsInCommon::class.java,
         TdApi.GetInstalledStickerSets::class.java,
         TdApi.GetMe::class.java,

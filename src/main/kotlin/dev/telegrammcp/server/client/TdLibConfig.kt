@@ -231,7 +231,7 @@ class TdLibConfig(
         return try {
             val builder: SimpleTelegramClientBuilder = factory.builder(buildSettings(config))
             changeJournal?.attach(builder, config.label)
-            clientServices.attach(builder, config.label)
+            val textStyles = clientServices.attach(builder, config.label)
             val authGate = TelegramAuthGate(config.label, config.authReadyTimeout)
             val chatFolderState = ChatFolderState()
             builder.addUpdateHandler(TdApi.UpdateAuthorizationState::class.java) { update ->
@@ -291,6 +291,7 @@ class TdLibConfig(
                         requests = defaultProperties.requests,
                         bulkheadName = "telegram-${config.label}",
                         chatFolderState = chatFolderState,
+                        textStyles = textStyles,
                         messageSendTracker = messageSendTracker,
                     ),
                 ),

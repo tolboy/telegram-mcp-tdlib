@@ -6,6 +6,7 @@ The release launcher and runnable JAR expose one stable command line:
 telegram-mcp serve [--transport streamable-http|stdio] [Spring options]
 telegram-mcp auth [--account <label>] [--method qr|phone] [--no-browser]
 telegram-mcp session <doctor|logout|clear> [options]
+telegram-mcp config [--client claude|claude-code|cursor|vscode|codex|dictator] [--profile <name>]
 telegram-mcp version
 ```
 

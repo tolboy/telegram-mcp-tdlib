@@ -154,6 +154,9 @@ object TelegramMcpCli {
             "--http cannot be combined with --writes, --profile, or --api-id; configure the tool surface " +
                 "and Telegram credentials on the running daemon instead."
         }
+        require(httpOption.value == null || client != ClientConfigPrinter.Client.DICTATOR) {
+            "Dictator's JSON importer does not retain HTTP authorization headers. Omit --http to generate STDIO config."
+        }
         require(httpOption.value == null || client != ClientConfigPrinter.Client.CLAUDE) {
             "--client claude cannot emit an HTTP entry. In Claude Desktop, add the daemon under " +
                 "Settings > Connectors using a network-reachable HTTPS URL backed by OAuth " +
@@ -488,7 +491,7 @@ object TelegramMcpCli {
         println("Usage:")
         println("  telegram-mcp serve [--transport streamable-http|stdio] [Spring options]")
         println("  telegram-mcp auth [--account <label>] [--method qr|phone] [--no-browser]")
-        println("  telegram-mcp config [--client claude|claude-code|cursor|vscode|codex] [--profile <name>]")
+        println("  telegram-mcp config [--client claude|claude-code|cursor|vscode|codex|dictator] [--profile <name>]")
         println("                      [--writes] [--api-id <id>] [--docker default|<image>]")
         println("                      [--http default|<url>]")
         println("  telegram-mcp session <doctor|logout|clear> [options]")

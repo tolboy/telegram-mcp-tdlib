@@ -5,6 +5,11 @@ Notable changes to Telegram MCP Server are documented here. The project follows
 
 ## Unreleased
 
+- Add the Dictator STDIO preset, Telegram translation, summary and reply
+  previews, per-session styles and capability reporting, bounded Rich Message
+  reading, and local HTML widget validation. The full catalog has 133 tools.
+  Remote text transformations require quota permission and write-enabled mode.
+
 - Optional numeric query arguments such as `limit` and `from_message_id` use
   the same default for JSON `null` and omission. Required integers and supplied
   mutation arguments remain strict.

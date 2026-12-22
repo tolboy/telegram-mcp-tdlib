@@ -5,6 +5,8 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ArrayNode
 import com.fasterxml.jackson.databind.node.ObjectNode
 import com.fasterxml.jackson.databind.node.TextNode
+import dev.telegrammcp.server.model.TextPreview
+import dev.telegrammcp.server.model.TextSpan
 
 /**
  * Makes invisible or direction-changing Unicode visible before Telegram data
@@ -26,11 +28,32 @@ object UntrustedContentNormalizer {
         value: Any?,
         objectMapper: ObjectMapper,
     ): Result {
-        val tree = objectMapper.valueToTree<JsonNode>(value)
+        val wireValue = if (value is TextPreview) value.copy(
+            entities = adjustOffsets(value.text, value.entities),
+            changes = adjustOffsets(value.diffText.orEmpty(), value.changes),
+        ) else value
+        val tree = objectMapper.valueToTree<JsonNode>(wireValue)
         val counter = Counter()
         val normalized = normalizeNode(tree, counter)
         val converted = objectMapper.convertValue(normalized, Any::class.java)
         return Result(converted, counter.value)
+    }
+
+    /** Telegram indexes the original UTF-16 text. The client sees the escaped text. */
+    private fun adjustOffsets(source: String, spans: List<TextSpan>): List<TextSpan> {
+        if (spans.isEmpty()) return spans
+        val offsets = IntArray(source.length + 1)
+        for (i in source.indices) {
+            val unit = source[i].code
+            offsets[i + 1] = offsets[i] + if (shouldEscape(unit)) escapeCodePoint(unit).length else 1
+        }
+        return spans.map { span ->
+            require(span.offset in 0..source.length && span.length in 0..(source.length - span.offset)) {
+                "Invalid Telegram text span"
+            }
+            val start = offsets[span.offset]
+            span.copy(offset = start, length = offsets[span.offset + span.length] - start)
+        }
     }
 
     fun normalizeText(value: String): Pair<String, Int> {

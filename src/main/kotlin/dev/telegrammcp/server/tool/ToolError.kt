@@ -22,6 +22,13 @@ data class ToolError(
 ) {
     companion object {
         fun from(error: Exception): ToolError {
+            if (error is TelegramFeatureException) return ToolError(
+                error.code, error.message.orEmpty(), next_action = when (error.code) {
+                    "STYLES_UNAVAILABLE" -> "Check list_text_styles after Telegram finishes synchronizing."
+                    "SUMMARY_UNAVAILABLE" -> "Choose another message or read the permitted original."
+                    else -> "Check get_telegram_capabilities and choose a compatible account and chat."
+                },
+            )
             if (error is TelegramApiException) return fromTelegram(error)
             if (error is TelegramFloodGateException) return ToolError(
                 FLOOD_WAIT, error.message, retryable = error.isRetryable,
@@ -153,6 +160,10 @@ data class ToolError(
          */
         private fun fromTelegram(error: TelegramApiException): ToolError {
             val message = error.message
+            if (error.errorMessage == "AICOMPOSE_FLOOD_PREMIUM") return ToolError(
+                "TELEGRAM_PREMIUM_REQUIRED", "Telegram requires Premium for further AI composition requests",
+                next_action = "Check the selected account's Premium status before making another request.",
+            )
             return when (error.kind) {
                 TelegramErrorKind.FLOOD_WAIT -> ToolError(
                     FLOOD_WAIT, message, retryable = error.isRetryable,

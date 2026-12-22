@@ -40,6 +40,8 @@ object ToolOutputSchemas {
         "replyToMessageId" to nullableId, "messageThreadId" to nullableId,
         "mediaType" to nullableText, "forwardFrom" to nullableText, "poll" to poll,
         "isOutgoing" to boolean,
+        "richTextIncomplete" to mapOf("type" to listOf("boolean", "null")),
+        "summaryLanguageCode" to nullableText,
         "editDate" to mapOf("type" to listOf("string", "number", "null")),
         "mediaAlbumId" to nullableText, "replyInChatId" to nullableId, "contentType" to nullableText,
         "forwardOrigin" to (obj(mapOf(

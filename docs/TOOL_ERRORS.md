@@ -1,5 +1,16 @@
 # Structured tool errors
 
+[Text processing](TELEGRAM_TEXT.md) returns these non-retryable codes for
+conditions that require a different selection or a change in account state.
+
+| Code | Meaning |
+|---|---|
+| `USER_ACCOUNT_REQUIRED` | A bot session cannot perform this operation. |
+| `CHAT_UNSUPPORTED` | The chat is secret or its type cannot be verified. |
+| `STYLES_UNAVAILABLE` | The initial Telegram styles update is pending. |
+| `SUMMARY_UNAVAILABLE` | Telegram has no summary for the selected message. |
+| `TELEGRAM_PREMIUM_REQUIRED` | Telegram returned `AICOMPOSE_FLOOD_PREMIUM`. |
+
 Errors returned through `ToolSupport` keep `isError=true` and their existing
 human-readable text. They additionally include a normalized structured envelope:
 

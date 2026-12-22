@@ -13,6 +13,7 @@ internal object TdLibMessageMapper {
     fun map(message: TdApi.Message, chatTitle: String?, senderName: String): TelegramMessage {
         val reply = message.replyTo as? TdApi.MessageReplyToMessage
         val forward = message.forwardInfo?.let(::forwardOrigin)
+        val rich = (message.content as? TdApi.MessageRichMessage)?.let { RichMessageRenderer.render(it.message) }
         return TelegramMessage(
             messageId = message.id,
             chatId = message.chatId,
@@ -23,7 +24,9 @@ internal object TdLibMessageMapper {
                 is TdApi.MessageSenderChat -> sender.chatId
                 else -> null
             },
-            text = text(message.content),
+            text = rich?.text?.ifEmpty { "[Rich message]" } ?: text(message.content),
+            richTextIncomplete = rich?.incomplete,
+            summaryLanguageCode = message.summaryLanguageCode?.takeIf(String::isNotBlank),
             date = Instant.ofEpochSecond(message.date.toLong()),
             replyToMessageId = reply?.messageId,
             messageThreadId = when (val topic = message.topicId) {

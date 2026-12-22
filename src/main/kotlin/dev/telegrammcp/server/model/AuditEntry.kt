@@ -24,6 +24,7 @@ data class AuditEntry(
  */
 enum class AuditCategory {
     READ_MESSAGE,
+    TEXT_PROCESSING,
     SEND_MESSAGE,
     EDIT_MESSAGE,
     READ_CHAT,

@@ -42,7 +42,7 @@ Forwarding requires permission for both source and destination under its action.
 | `read` | Read tools, including delivery status |
 | `download` | `download_media`, which writes the account's local cache |
 | `mutate` | Telegram state changes and sends |
-| `quota` | `transcribe_voice_note` |
+| `quota` | `transcribe_voice_note`, `translate_message`, `summarize_message`, `prepare_reply` |
 | `policy` | `register_internal_chat`, which changes anti-spam policy |
 
 Actions do not imply one another. A read grant does not allow downloads; a mutate

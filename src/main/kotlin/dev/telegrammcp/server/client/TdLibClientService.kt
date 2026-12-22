@@ -40,6 +40,7 @@ class TdLibClientService(
     bulkhead: Bulkhead = accountBulkhead("telegram", requestSettings),
     /** Decides whether a full request timeout counts toward [circuitBreaker]. */
     internal val timeoutHealth: TdLibTimeoutHealth = TdLibTimeoutHealth.alwaysCounting(),
+    textStyles: TextStyleState = TextStyleState(),
 ) : TelegramClientService {
 
     private val support = TdLibClientSupport(
@@ -49,6 +50,7 @@ class TdLibClientService(
     private val reads = TdLibReadAdapter(support)
     private val messages = TdLibMessageAdapter(support, reads)
     private val admin = TdLibAdminAdapter(support, reads)
+    private val text = TdLibTextAdapter(support, textStyles)
 
     companion object {
         /**
@@ -77,6 +79,15 @@ class TdLibClientService(
     override fun getChatFolder(folderId: Int): ChatFolderDetails = reads.getChatFolder(folderId)
     override fun getChatMembers(chatId: Long, query: String, offset: Int, limit: Int): List<ChatMember> = reads.getChatMembers(chatId, query, offset, limit)
     override fun getMe(): UserInfo = reads.getMe()
+    override fun translateMessage(chatId: Long, messageId: Long, language: String, tone: String) =
+        text.translateMessage(chatId, messageId, language, tone)
+    override fun summarizeMessage(chatId: Long, messageId: Long, language: String, tone: String) =
+        text.summarizeMessage(chatId, messageId, language, tone)
+    override fun prepareReply(chatId: Long, text: String, transform: ReplyTransform, parseMode: ParseMode) =
+        this.text.prepareReply(chatId, text, transform, parseMode)
+    override fun listTextStyles() = text.listTextStyles()
+    override fun getRichMessage(chatId: Long, messageId: Long) = text.getRichMessage(chatId, messageId)
+    override fun getTelegramCapabilities() = text.capabilities()
     override fun getContacts(): List<ContactInfo> = reads.getContacts()
     override fun getUser(userId: Long): UserInfo = reads.getUser(userId)
     override fun getMediaInfo(chatId: Long, messageId: Long): MediaInfo = reads.getMediaInfo(chatId, messageId)
