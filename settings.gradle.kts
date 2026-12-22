@@ -10,8 +10,10 @@ pluginManagement {
 // org.jetbrains.kotlin.gradle.dsl.JvmTarget until a Gradle reload, and often
 // not even then. Reload the Gradle project after pulling this file.
 plugins {
-    kotlin("jvm") version "2.5.0" apply false
-    kotlin("plugin.spring") version "2.5.0" apply false
+    // Hold Kotlin on 2.4.21 until a released CodeQL bundle supports 2.5.0
+    // (CodeQL CLI 2.27.7 supports versions below 2.4.30).
+    kotlin("jvm") version "2.4.21" apply false
+    kotlin("plugin.spring") version "2.4.21" apply false
     id("org.springframework.boot") version "4.2.0" apply false
     id("io.spring.dependency-management") version "1.1.7" apply false
 }
