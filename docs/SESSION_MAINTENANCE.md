@@ -9,6 +9,11 @@ secrets.
 java -jar telegram-mcp-server.jar session doctor
 ```
 
+The doctor does not contact Telegram, so it cannot confirm that a login still
+works. `account_check=NOT_RUN` means the server has recorded no completed
+sign-in; the login wizard records one only when an expected account is
+configured. Any other value describes the last recorded sign-in.
+
 The doctor reports the OS application-data directory, configured account
 labels, each account's TDLib database directory, and whether a TDLib lock file
 appears available. File-lock owner PIDs are not exposed portably by Windows,

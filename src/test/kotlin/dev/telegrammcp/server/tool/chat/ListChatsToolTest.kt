@@ -62,7 +62,7 @@ class ListChatsToolTest {
             ChatInfo(chatId = 1, title = "Chat 1", type = ChatType.PRIVATE),
             ChatInfo(chatId = 2, title = "Group", type = ChatType.GROUP),
         )
-        every { telegramClient.getChats(50) } returns chats
+        every { telegramClient.getChats(200) } returns chats
 
         val result = tool.executeChecked(exchange, mapOf("filter" to "group"))
 
@@ -79,7 +79,7 @@ class ListChatsToolTest {
             ChatInfo(chatId = 1, title = "Unread", type = ChatType.PRIVATE, unreadCount = 5),
             ChatInfo(chatId = 2, title = "Read", type = ChatType.PRIVATE, unreadCount = 0),
         )
-        every { telegramClient.getChats(50) } returns chats
+        every { telegramClient.getChats(200) } returns chats
 
         val result = tool.executeChecked(exchange, mapOf("unread_only" to true))
 

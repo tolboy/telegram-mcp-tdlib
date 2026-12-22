@@ -116,7 +116,7 @@ internal class TdLibMessageAdapter(
 
 
     fun sendFile(chatId: Long, filePath: String, caption: String?): TelegramMessage = with(support) {
-                log.info("Sending file '{}' to chat {}", filePath, chatId)
+                log.info("Sending file to chat {}", chatId)
 
                 val inputFile = TdApi.InputFileLocal(filePath)
                 val captionText = caption?.let { TdApi.FormattedText(it, emptyArray()) }
@@ -305,7 +305,7 @@ internal class TdLibMessageAdapter(
         isAnonymous: Boolean,
         allowMultipleAnswers: Boolean,
     ): TelegramMessage = with(support) {
-                log.info("Sending poll to chat {} ('{}', {} options)", chatId, question, options.size)
+                log.info("Sending poll to chat {} ({} options)", chatId, options.size)
 
                 val pollContent = TdApi.InputMessagePoll().apply {
                     this.question = TdApi.FormattedText(question, emptyArray())
@@ -360,7 +360,7 @@ internal class TdLibMessageAdapter(
         buttonText: String?,
         expected: InlineButtonInfo? = null,
     ): String = with(support) {
-                log.info("Pressing inline button (index={}, text={}) on message {} in chat {}", buttonIndex, buttonText, messageId, chatId)
+                log.info("Pressing inline button (index={}, by text={}) on message {} in chat {}", buttonIndex, buttonText != null, messageId, chatId)
 
                 val buttons = reads.listInlineButtons(chatId, messageId)
                 val target = when {
@@ -402,7 +402,7 @@ internal class TdLibMessageAdapter(
 
     // ── Voice, stickers & chat photo ───────────────────────────────────────
     fun sendVoice(chatId: Long, filePath: String, duration: Int, caption: String?): TelegramMessage = with(support) {
-                log.info("Sending voice '{}' to chat {} (duration={}s)", filePath, chatId, duration)
+                log.info("Sending voice to chat {} (duration={}s)", chatId, duration)
 
                 val content = TdLibRequestBuilders.voiceNoteContent(filePath, duration, caption)
                 val request = TdApi.SendMessage().apply {
@@ -416,7 +416,7 @@ internal class TdLibMessageAdapter(
 
 
     fun sendSticker(chatId: Long, filePath: String, emoji: String?): TelegramMessage = with(support) {
-                log.info("Sending sticker '{}' to chat {}", filePath, chatId)
+                log.info("Sending sticker to chat {}", chatId)
 
                 val content = TdLibRequestBuilders.stickerContent(filePath, emoji)
                 val request = TdApi.SendMessage().apply {

@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import dev.telegrammcp.server.client.TelegramClientService
 import dev.telegrammcp.server.client.ToolCallDeadline
 import dev.telegrammcp.server.config.PublicSearchProperties
+import dev.telegrammcp.server.exception.ChatNotAllowedException
 import dev.telegrammcp.server.exception.InvalidToolInputException
 import dev.telegrammcp.server.model.TelegramMessage
 import dev.telegrammcp.server.service.AuditService
@@ -127,8 +128,7 @@ class SearchMessagesForIntentTool(
         searchQueries.forEach(guardrailService::validateInput)
         meterRegistry.counter("telegram.mcp.public_search.queries_total").increment(searchQueries.size.toDouble())
         log.withTool(TOOL_NAME).info(
-            "Searching '{}' across {} chats (limit_per_chat={}, query_variants={})",
-            query,
+            "Searching {} chats (limit_per_chat={}, query_variants={})",
             rawChats.size,
             limit,
             searchQueries.size,
@@ -213,7 +213,7 @@ class SearchMessagesForIntentTool(
         } catch (ex: CancellationException) {
             throw ex
         } catch (ex: Exception) {
-            log.withTool(TOOL_NAME).warn("Skipping unresolved chat '{}': {}", candidate, ex.message)
+            log.withTool(TOOL_NAME).warn("Skipping an unresolved chat: {}", ex.javaClass.simpleName)
             return mapOf(
                 "chat" to candidate.toString(),
                 "error" to (ex.message ?: "resolution failed"),
@@ -243,9 +243,9 @@ class SearchMessagesForIntentTool(
             throw ex
         } catch (ex: Exception) {
             log.withTool(TOOL_NAME).warn("Search failed in chat {}: {}", chatId, ex.message)
-            mapOf(
-                "chat" to candidate.toString(),
-                "chat_id" to chatId,
+            // A refusal must not reveal which ID a username or phone resolved to.
+            val identity = if (ex is ChatNotAllowedException) emptyMap() else mapOf("chat_id" to chatId)
+            mapOf("chat" to candidate.toString()) + identity + mapOf(
                 "error" to (ex.message ?: "search failed"),
                 "messages" to emptyList<Any>(),
                 "complete" to false,
@@ -292,7 +292,7 @@ class SearchMessagesForIntentTool(
                         throw ex
                     } catch (ex: Exception) {
                         log.withTool(TOOL_NAME).debug(
-                            "Per-query search failed (chat={}, query='{}'): {}", chatId, q, ex.message,
+                            "Per-query search failed (chat={}, {} characters): {}", chatId, q.length, ex.message,
                         )
                         QueryOutcome(q, error = ex.message ?: "search failed")
                     }

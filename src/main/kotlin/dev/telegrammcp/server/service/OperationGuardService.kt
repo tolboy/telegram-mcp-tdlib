@@ -52,6 +52,7 @@ class OperationGuardService(
 
             // Telegram's native transcription may consume Premium/trial quota.
             "transcribe_voice_note",
+            "translate_message", "prepare_reply", "summarize_message",
 
             // Profile
             "update_profile", "set_profile_photo", "delete_profile_photo",
@@ -128,11 +129,20 @@ class OperationGuardService(
          */
         val DEFAULT_HIGH_RISK_TOOLS = setOf(
             "forward_message",
+            // Every tool that uploads a local file. An album or a "voice note" can
+            // carry any document, so gating send_file alone would protect nothing.
             "send_file",
+            "send_album",
+            "send_voice",
+            "send_sticker",
+            "edit_chat_photo",
+            "set_profile_photo",
             "promote_admin",
             "demote_admin",
             "set_privacy_settings",
             "invite_to_group",
+            // Adds the listed people, like invite_to_group.
+            "create_group",
             "update_profile",
             "configure_chat_folder",
             "unban_user",
@@ -162,8 +172,8 @@ class OperationGuardService(
                 .destructiveHint(destructive)
                 // Telegram operations are network calls. Do not imply that
                 // automatic retries are safe unless a tool proves otherwise.
-                .idempotentHint(false)
-                .openWorldHint(true)
+                .idempotentHint(toolName == "validate_widget")
+                .openWorldHint(toolName != "validate_widget")
                 .build()
         }
     }

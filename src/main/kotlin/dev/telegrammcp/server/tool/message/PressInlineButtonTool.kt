@@ -124,8 +124,8 @@ class PressInlineButtonTool(
             } else {
                 approve(null)
                 log.withTool(TOOL_NAME).warn(
-                    "Pressing inline button by deprecated selector (idx={}, text={}) on message {} in chat {}",
-                    index, text, messageId, chatId,
+                    "Pressing inline button by deprecated selector (idx={}, by text={}) on message {} in chat {}",
+                    index, text != null, messageId, chatId,
                 )
                 val answer = telegramClient.pressInlineButton(chatId, messageId, index, text)
                 linkedMapOf<String, Any?>(

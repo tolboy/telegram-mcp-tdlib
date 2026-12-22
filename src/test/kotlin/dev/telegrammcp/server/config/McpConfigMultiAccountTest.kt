@@ -243,10 +243,10 @@ class McpConfigMultiAccountTest {
         )
         val approval = mockk<DestructiveApprovalService>(relaxed = true)
         var permitted = false
-        every { approval.requireApproval(any(), "press_inline_button", any(), any()) } answers {
+        every { approval.requireApproval(any(), "press_inline_button", any(), any(), any()) } answers {
             assertEquals(
                 DestructiveApprovalService.InlineButtonTarget(42, 100, 0, "Continue", "callback"),
-                arg<DestructiveApprovalService.InlineButtonTarget>(3),
+                arg<DestructiveApprovalService.InlineButtonTarget>(4),
             )
             verify(exactly = 0) { client.pressInlineButton(any(), any(), any(), any(), any()) }
             if (!permitted) throw ApprovalDeniedException("press_inline_button", "declined")

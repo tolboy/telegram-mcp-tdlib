@@ -5,14 +5,73 @@ Notable changes to Telegram MCP Server are documented here. The project follows
 
 ## Unreleased
 
-- If the keyboard or selected button position disappears before the final
-  verification of a signed inline button, the error tells the client to list
-  the buttons again. A regression test verifies the callback bytes submitted
-  to TDLib when an edit occurs after final verification.
-- Dependency upgrade: tdlight=3.5.9+td.1.8.68 mcp-sdk=2.2.0. The server stays on
-  the legacy (2025-era) MCP server API, which 2.2.0 leaves unchanged; the new
-  2026-07-28 stateless API is not used. The compile produces no new deprecation
-  warnings, and Reactor stays on the Spring Boot managed 3.8.x line.
+## 1.22.0 - 2026-12-22
+
+Adds Telegram text tools with previews and closes gaps found in a review of
+approvals, configuration, logs and paging. Before upgrading:
+
+- If you keep your own `application.yml` in the working directory, point
+  `SPRING_CONFIG_ADDITIONAL_LOCATION` to it.
+- With human approval enabled, expect prompts for every upload and for
+  `create_group`.
+- If `MCP_AUDIT_FILE` is relative, look for the file below the application data
+  directory, or set an absolute path.
+
+Changes:
+
+- Add the Dictator STDIO preset, Telegram translation, summary and reply
+  previews, per-session styles and capability reporting, bounded Rich Message
+  reading, and local HTML widget validation. The full catalog has 134 tools.
+  Remote text transformations require quota permission and write-enabled mode.
+- **Behaviour change:** the server reads only its packaged configuration.
+  `application.yml` and `config/` in the working directory are ignored, because
+  an MCP client starts the server inside whatever project is open. Set
+  `SPRING_CONFIG_ADDITIONAL_LOCATION` to load your own file.
+- **Behaviour change:** human approval now also covers `send_album`,
+  `send_voice`, `send_sticker`, `edit_chat_photo`, `set_profile_photo` and
+  `create_group` under the default `high-risk` scope. The prompt shows every
+  argument or names the ones it withholds, and says when a value is cut.
+- **Behaviour change:** a relative `MCP_AUDIT_FILE` resolves below the
+  application data directory instead of the working directory. Records carry
+  the calling client.
+- `get_participants` honours `offset`; every page used to repeat the first one.
+  `get_history` refills the first page of a chat TDLib has not loaded yet.
+  `list_chats` applies its type and unread filters to the first 200 chats rather
+  than to one page. `get_drafts` includes Rich Message drafts.
+- Rich Messages return link, mention and date targets in `entities` and keep
+  table cells in their columns. A translation of a partly loaded Rich Message is
+  marked `incomplete`. An empty first style update no longer counts as loaded.
+- Escape every invisible character, including tag characters and unusual
+  variation selectors. Joiners inside emoji and in scripts that need them stay
+  readable in previews, and spans keep pointing at the right text.
+- Telegram quota and Premium refusals of the text tools have their own error
+  codes, and a timed-out preview is no longer described as a possible write.
+  An unconfigured server answers `AUTH_REQUIRED`, not `TELEGRAM_UNAVAILABLE`.
+- `validate_widget` refuses a client without a permission grant. `list_accounts`
+  is listed for clients whose grants cover only some chats or only quota tools.
+- The text tools charge the anti-spam quota only after the chat check.
+- If a signed inline button disappears just before the press, the error tells
+  the client to list the buttons again.
+- `wait_for_settled_messages` recognises mentions inside Rich Messages. File
+  tools cannot read or overwrite the configured audit file.
+- Percent-encoded request paths get 400 before authentication. Forwarded headers
+  are ignored. File tools refuse Windows network and device paths before
+  touching them. Refusals do not reveal the ID an identifier resolved to, and
+  logs no longer contain queries, names, titles or file paths.
+- A mistyped command, `auth` or `session` argument ends with a one-line error
+  instead of starting the HTTP server or printing a stack trace. The login
+  wizard listens on the port it prints. `session doctor` lists the default
+  account next to named ones and says that it does not check the login with Telegram.
+- Secret files accept a UTF-8 byte order mark and refuse UTF-16 with a clear
+  message.
+- `docker-compose.yml` passes every supported setting to the container, and
+  Prometheus is published on 127.0.0.1 only. The release workflow pins the
+  registry publisher by version and checksum.
+- Dependency upgrade: tdlight=3.5.9+td.1.8.68 mcp-sdk=2.2.1. Spring Boot 4.2.0,
+  Spring AI MCP 2.1.0, and MCP Java SDK 2.2.1 (tools-list filter race fix and
+  dependency patches). The server stays on the legacy (2025-era) MCP server API;
+  the new 2026-07-28 stateless API is not used. Kotlin remains on 2.4.21 until
+  CodeQL ships 2.5.0 support.
 
 ## 1.21.0 - 2026-11-20
 
@@ -93,12 +152,11 @@ verification, review the [artifact ownership migration](docs/SESSION_MAINTENANCE
 - **Signed inline-button tokens.** `list_inline_buttons` returns a `token` per
   button, an HMAC over the account, chat, message, the message's `edit_date`
   and the button's position, type, text, URL and callback data.
-  `press_inline_button` takes it as `button_token` and re-reads the keyboard to
-  verify the selected button. When human approval applies, its prompt shows
-  the resolved chat, message and button. The server checks the button again
-  after approval. For callback buttons, the request to TDLib carries the exact
-  bytes from the final verified read. The bot decides how to handle them.
-  Tokens use a per-process key and expire on restart.
+  `press_inline_button` takes it as `button_token`, re-reads the keyboard and
+  refuses without pressing if anything changed, so a bot cannot swap what a
+  button does between listing and pressing. Tokens use a per-process key and
+  expire on restart. When human approval applies, its prompt shows the resolved
+  chat, message and button. The server rechecks the keyboard after approval.
   Older clients can temporarily enable deprecated `button_index` and `button_text`
   selectors with `MCP_ALLOW_LEGACY_INLINE_BUTTON_SELECTORS=true`. Their responses
   carry a warning in the nullable `warning` field.
@@ -182,9 +240,10 @@ session recovery and send reliability. Before upgrading, review the
   as UNKNOWN. The release does not record a flood gate, does not open the
   circuit breaker, and does not authorize another send.
 
-- Reject an explicit null in optional booleans, folder and privacy lists, poll
-  options, and search or export query lists. Absence still means the documented
-  default; a supplied null is invalid input and cannot clear or shift a value.
+- Reject a null inside folder and privacy lists, poll options, and search or
+  export query lists. A top-level argument set to null reaches the tools as an
+  omitted one and means the documented default: `delete_profile_photo` with
+  `photo_id: null` deletes the current photo.
 
 - Extract one account-scoped TDLib request executor shared by all capabilities.
   Flood/rate control, deadlines, send observation, breaker and bulkhead ownership

@@ -50,9 +50,8 @@ object SensitiveChats {
 }
 
 /** Direct access to a sensitive chat without an explicit operator opt-in. */
-class SensitiveChatBlockedException(chatId: Long?) : dev.telegrammcp.server.exception.ChatNotAllowedException(
-    (chatId?.let { "Chat $it" } ?: "The resolved chat") +
-        " is a sensitive Telegram chat (login or verification codes, @BotFather or @SpamBot) " +
+class SensitiveChatBlockedException : dev.telegrammcp.server.exception.ChatNotAllowedException(
+    "The resolved chat is a sensitive Telegram chat (login or verification codes, @BotFather or @SpamBot) " +
         "and is blocked by default. The operator can allow it with TELEGRAM_ALLOW_SENSITIVE_CHATS=true, " +
         "a permission grant with allow_sensitive_chats, or by listing the chat ID explicitly.",
 )

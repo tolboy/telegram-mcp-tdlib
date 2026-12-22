@@ -59,7 +59,7 @@ Forwarding requires permission for both source and destination under its action.
 | `read` | Read tools, including delivery status |
 | `download` | `download_media`, which writes the account's local cache |
 | `mutate` | Telegram state changes and sends |
-| `quota` | `transcribe_voice_note` |
+| `quota` | `transcribe_voice_note`, `translate_message`, `summarize_message`, `prepare_reply` |
 | `policy` | `register_internal_chat`, which changes anti-spam policy |
 
 Actions do not imply one another. A read grant does not allow downloads; a mutate
@@ -71,7 +71,9 @@ new tools are denied for chat-scoped grants until reviewed.
 
 The MCP startup registry remains the shared configured surface. Permissions are checked
 on every invocation before approval and Telegram execution; the list does not
-constitute authorization. `_manifest` remains available as public connector
+constitute authorization. `_manifest`, `list_accounts` and the local `validate_widget`
+are listed for every client that holds a grant, whatever its actions and chats.
+`validate_widget` refuses a client without a grant. `_manifest` remains available as public connector
 metadata; its tool entries use the same grant/account filtering. `list_accounts` returns only the intersection of allowed account scopes
 and accounts with matching grants. Worker coroutines receive immutable request
 permissions and the selected account explicitly, and restore prior state afterward.

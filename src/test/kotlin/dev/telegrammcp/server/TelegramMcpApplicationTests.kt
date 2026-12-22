@@ -65,7 +65,9 @@ class TelegramMcpApplicationTests {
     fun `registers the documented tool inventory on Streamable HTTP`() {
         val names = handlers.map { it.definition().name() }
 
-        assertEquals(127, names.size)
+        assertEquals(134, names.size)
+        assertTrue(names.containsAll(listOf("translate_message", "summarize_message", "prepare_reply",
+            "list_text_styles", "get_rich_message", "get_telegram_capabilities", "validate_widget")))
         assertEquals(names.toSet(), dev.telegrammcp.server.tool.ToolContractCatalog.schemas.keys,
             "Every registered tool must have an explicit output contract")
         assertTrue("get_send_operation" in names)

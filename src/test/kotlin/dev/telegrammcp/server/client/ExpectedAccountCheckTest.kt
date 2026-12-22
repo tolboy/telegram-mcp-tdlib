@@ -297,6 +297,8 @@ class ExpectedAccountCheckTest {
     @Test
     fun `the whole check stays within its budget and skips retries that cannot fit`() {
         val calls = java.util.concurrent.atomic.AtomicInteger()
+        // The first record written in a JVM loads the JSON and file-permission classes, which can take seconds.
+        runCheck(check(ExpectedAccount.NONE)) { error("getMe must not be called") }
         val started = System.nanoTime()
         // A 1.5s budget: the first attempt is cut to 1.5s, and no retry fits the 1s minimum after a 200ms pause.
         val (accepted, record) = runCheck(check(ExpectedAccount(userId = 4242), timeout = Duration.ofSeconds(30),

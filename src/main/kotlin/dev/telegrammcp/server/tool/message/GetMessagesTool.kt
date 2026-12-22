@@ -56,11 +56,11 @@ class GetMessagesTool(
             },
             "message_id": {
               "type": "integer",
-              "description": "Target message ID to get context around"
+              "description": "Target message ID to get context around. The number in a t.me link is not one; use message_from_link"
             },
             "context_size": {
               "type": "integer",
-              "description": "Number of messages before and after (1–50, default 5)"
+              "description": "Number of messages on each side of the target (1–50, default 5)"
             }
           },
           "required": ["chat_id", "message_id"]

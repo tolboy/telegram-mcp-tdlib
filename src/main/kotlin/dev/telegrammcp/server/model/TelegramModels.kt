@@ -48,6 +48,9 @@ data class TelegramMessage(
     val replyQuote: MessageReplyQuote? = null,
     /** TDLib content kind in snake_case, also available for unsupported content. */
     val contentType: String? = null,
+    /** True when TDLib supplied only part of a rich message or the plain text projection omitted content. */
+    val richTextIncomplete: Boolean? = null,
+    val summaryLanguageCode: String? = null,
 )
 
 /**

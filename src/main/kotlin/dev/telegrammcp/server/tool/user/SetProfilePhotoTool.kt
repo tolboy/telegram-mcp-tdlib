@@ -59,7 +59,7 @@ class SetProfilePhotoTool(
 
             val rawPath = arguments["file_path"]?.toString()
                 ?: throw InvalidToolInputException("file_path is required")
-            log.withTool(TOOL_NAME).info("Setting profile photo from '{}'", rawPath)
+            log.withTool(TOOL_NAME).info("Setting profile photo")
             fileSecurityService.withStagedUpload(rawPath) { staged ->
                 telegramClient.setProfilePhoto(staged.toString())
             }

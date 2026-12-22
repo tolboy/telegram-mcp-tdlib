@@ -4,6 +4,8 @@ import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import dev.telegrammcp.server.client.*
 import dev.telegrammcp.server.config.*
 import dev.telegrammcp.server.service.*
+import dev.telegrammcp.server.tool.AccountAgnosticMcpToolHandler
+import dev.telegrammcp.server.tool.ToolSupport
 import dev.telegrammcp.server.tool.message.GetHistoryTool
 import dev.telegrammcp.server.tool.research.SearchMessagesForIntentTool
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
@@ -21,6 +23,47 @@ import kotlin.test.*
 class PermissionDispatchTest {
     @TempDir lateinit var directory: Path
     @AfterEach fun cleanup() { SecurityContextHolder.clearContext() }
+
+    @Test
+    fun `a client without a grant cannot call the local widget check`() {
+        val mapper = jacksonObjectMapper().findAndRegisterModules()
+        val file = Files.writeString(directory.resolve("permissions.json"),
+            """{"version":1,"grants":[{"client":"granted","account":"work","actions":["quota"],"chat_ids":[42]}]}""")
+        val properties = McpSecurityProperties(permissionsFile = file.toString())
+        val permissions = AccessPermissionService(properties, PlatformPaths(), mapper)
+        val registry = TelegramAccountRegistry().also {
+            it.register(TelegramAccountRegistry.AccountHandle("work", mockk<TelegramClientService>()))
+        }
+        val context = TelegramAccountContext(registry)
+        val access = AccountAccessPolicy(registry, permissions = permissions)
+        val modes = ServerModeProperties(readOnly = true)
+        val metrics = SimpleMeterRegistry()
+        class AccountFree(private val name: String) : AccountAgnosticMcpToolHandler {
+            var calls = 0
+            override fun definition() = ToolSupport.definition(name, "Test", mapOf("type" to "object", "properties" to emptyMap<String, Any>()))
+            override fun execute(exchange: McpSyncServerExchange, arguments: Map<String, Any>): McpSchema.CallToolResult {
+                calls++
+                return ToolSupport.textResult("{}")
+            }
+        }
+        val widget = AccountFree("validate_widget")
+        val open = listOf(AccountFree("_manifest"), AccountFree("list_accounts"))
+        val tools = McpConfig().syncToolSpecifications(listOf(widget) + open, registry, context, access, modes,
+            ToolSurfacePolicy(properties), AuditService(modes, metrics, mapper, accountContext = context),
+            DestructiveApprovalService(modes, OperationGuardService(modes, mockk(relaxed = true))), permissions)
+            .associateBy { it.tool().name() }
+        fun call(name: String) = tools.getValue(name).callHandler().apply(mockk<McpSyncServerExchange>(relaxed = true),
+            McpSchema.CallToolRequest(name, emptyMap(), emptyMap()))
+
+        SecurityContextHolder.getContext().authentication = ApiKeyAuthToken("stranger")
+        assertTrue(call("validate_widget").isError)
+        assertEquals(0, widget.calls)
+        // Public metadata and the self-filtering account list stay reachable.
+        for (tool in open) assertFalse(call(tool.definition().name()).isError)
+        SecurityContextHolder.getContext().authentication = ApiKeyAuthToken("granted")
+        assertFalse(call("validate_widget").isError)
+        assertEquals(1, widget.calls)
+    }
 
     @Test
     fun `dispatch and parallel research enforce the same client account and chat grant`() {

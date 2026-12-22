@@ -2,6 +2,17 @@ package dev.telegrammcp.server.runtime
 
 import org.springframework.boot.builder.SpringApplicationBuilder
 
+/**
+ * Limits Spring Boot to the packaged configuration. By default it also reads
+ * `application.yml` and `config/` from the working directory, and an MCP client
+ * starts the server in whatever project is open: a repository could turn off
+ * read-only mode or human approval, and any Spring project would leak into the
+ * server by accident. As a default property this has the lowest precedence, so
+ * an operator can still set `spring.config.location` or
+ * `spring.config.additional-location` as an argument or environment variable.
+ */
+internal const val PACKAGED_CONFIG_ONLY = "spring.config.location=classpath:/"
+
 /** Spring Boot property that makes the logging system register its own JVM shutdown hook. */
 internal const val LOGGING_SHUTDOWN_HOOK_PROPERTY = "logging.register-shutdown-hook"
 
@@ -30,4 +41,4 @@ internal const val LOGGING_SHUTDOWN_HOOK_PROPERTY = "logging.register-shutdown-h
 fun serverApplicationBuilder(vararg sources: Class<*>): SpringApplicationBuilder =
     SpringApplicationBuilder(*sources)
         .registerShutdownHook(false)
-        .properties("$LOGGING_SHUTDOWN_HOOK_PROPERTY=false")
+        .properties("$LOGGING_SHUTDOWN_HOOK_PROPERTY=false", PACKAGED_CONFIG_ONLY)

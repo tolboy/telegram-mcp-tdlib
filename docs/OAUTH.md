@@ -52,6 +52,10 @@ Set `MCP_OAUTH_ACCOUNTS_CLAIM` or `MCP_OAUTH_PRINCIPAL_CLAIM` when the issuer
 uses different claim names. A present account claim is fail-closed: labels not
 listed there cannot be selected or returned by `list_accounts`.
 
+A token **without** the account claim can use every configured account. When the
+server holds more than one account, make sure the issuer adds the claim to each
+token, or limit clients with a [permissions file](PERMISSIONS.md).
+
 OAuth and API-key settings are mutually exclusive. Startup fails if OAuth is
 incomplete, uses non-HTTPS metadata, or is mixed with `MCP_API_KEY`,
 `MCP_API_KEY_FILE`, or named API-key clients.

@@ -223,9 +223,10 @@ class OperationGuardServiceTest {
         assertTrue(destructive.requiresHumanApproval("ban_user"))
         assertFalse(destructive.requiresHumanApproval("forward_message"))
 
-        val highRisk = scoped(ServerModeProperties.ApprovalScope.HIGH_RISK, highRisk = listOf("send_voice"))
+        val highRisk = scoped(ServerModeProperties.ApprovalScope.HIGH_RISK, highRisk = listOf("create_poll"))
         OperationGuardService.DEFAULT_HIGH_RISK_TOOLS.forEach { assertTrue(highRisk.requiresHumanApproval(it), it) }
-        assertTrue(highRisk.requiresHumanApproval("send_voice"))
+        assertTrue(highRisk.requiresHumanApproval("create_poll"))
+        assertTrue(highRisk.requiresHumanApproval("create_group"))
         assertTrue(highRisk.requiresHumanApproval("delete_message"))
         assertFalse(highRisk.requiresHumanApproval("send_message"))
         assertFalse(highRisk.requiresHumanApproval("send_reaction"))
@@ -235,6 +236,14 @@ class OperationGuardServiceTest {
         val all = scoped(ServerModeProperties.ApprovalScope.ALL_WRITES)
         OperationGuardService.WRITE_TOOLS.forEach { assertTrue(all.requiresHumanApproval(it), it) }
         assertFalse(all.requiresHumanApproval("get_history"))
+    }
+
+    @Test
+    fun `every local upload asks for approval under the default scope`() {
+        val policy = OperationGuardService.RiskPolicy(ServerModeProperties.ConfirmationProps())
+        for (tool in listOf("send_file", "send_album", "send_voice", "send_sticker", "edit_chat_photo", "set_profile_photo")) {
+            assertTrue(policy.requiresApproval(tool), tool)
+        }
     }
 
     @Test

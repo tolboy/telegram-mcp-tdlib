@@ -85,6 +85,20 @@ class MessageAddressingTest {
         assertTrue(classify(message(content = checklist)).mentionsMe)
     }
 
+    @Test fun `Rich Message mentions count after the unread flag clears`() {
+        fun rich(vararg parts: TdApi.RichText) = message(content = TdApi.MessageRichMessage().apply {
+            message = TdApi.RichMessage().apply {
+                blocks = arrayOf(TdApi.PageBlockParagraph().apply { text = TdApi.RichTexts(arrayOf(*parts)) })
+            }
+        })
+        fun label(value: String) = TdApi.RichTextPlain(value)
+        fun byName(name: String) = TdApi.RichTextMention().apply { text = label("@$name"); username = name }
+        fun byId(id: Long) = TdApi.RichTextMentionName().apply { text = label("Boss"); userId = id }
+        assertTrue(classify(rich(label("hey "), byName("OWNER"))).mentionsMe)
+        assertTrue(classify(rich(byId(1000))).mentionsMe)
+        assertFalse(classify(rich(label("@Owner"), byName("someone"), byId(5))).mentionsMe)
+    }
+
     @Test fun `replies count only when they target the account's own message in the same chat`() {
         assertEquals(5L, MessageAddressingClassifier.sameChatReplyTarget(message(replyTo = reply(5))))
         assertNull(MessageAddressingClassifier.sameChatReplyTarget(message(replyTo = reply(5, chatId = 0))))

@@ -28,7 +28,7 @@ internal class TdLibAdminAdapter(
 ) {
 
     fun createChatFolder(folder: ChatFolderDefinition): ChatFolderInfo = with(support) {
-                log.info("Creating chat folder '{}'", folder.title)
+                log.info("Creating chat folder")
                 return withResilience("createChatFolder") {
                     send<TdApi.ChatFolderInfo>(TdApi.CreateChatFolder(folder.toTdLib()))
                 }.toChatFolderInfo()
@@ -72,7 +72,7 @@ internal class TdLibAdminAdapter(
 
     // ── Chat management ────────────────────────────────────────────────────
     fun createBasicGroup(title: String, userIds: List<Long>): ChatInfo = with(support) {
-                log.info("Creating basic group '{}' with {} members", title, userIds.size)
+                log.info("Creating basic group with {} members", userIds.size)
 
                 val result = withResilience("createNewBasicGroupChat") {
                     send<TdApi.CreatedBasicGroupChat>(TdApi.CreateNewBasicGroupChat(userIds.toLongArray(), title, 0))
@@ -229,7 +229,7 @@ internal class TdLibAdminAdapter(
 
 
     fun setChatTitle(chatId: Long, title: String): Boolean = with(support) {
-                log.info("Setting title of chat {} to '{}'", chatId, title)
+                log.info("Setting title of chat {}", chatId)
 
                 withResilience("setChatTitle") {
                     send<TdApi.Ok>(TdApi.SetChatTitle(chatId, title))
@@ -317,7 +317,7 @@ internal class TdLibAdminAdapter(
 
     // ── Contact management ─────────────────────────────────────────────────
     fun addContact(userId: Long, firstName: String, lastName: String?, phoneNumber: String?): Boolean = with(support) {
-                log.info("Adding contact: {} {} (userId={})", firstName, lastName ?: "", userId)
+                log.info("Adding contact (userId={})", userId)
 
                 val contact = TdApi.ImportedContact(
                     phoneNumber ?: "",
@@ -375,7 +375,7 @@ internal class TdLibAdminAdapter(
         iconColor: Int?,
         customEmojiId: Long?,
     ): ForumTopicInfoModel = with(support) {
-                log.info("Creating forum topic '{}' in chat {}", name, chatId)
+                log.info("Creating forum topic in chat {}", chatId)
 
                 val color = iconColor ?: DEFAULT_FORUM_TOPIC_ICON_COLOR
                 require(color in ALLOWED_FORUM_TOPIC_ICON_COLORS) {
@@ -465,7 +465,7 @@ internal class TdLibAdminAdapter(
         isSupergroup: Boolean,
         isForum: Boolean,
     ): ChatInfo = with(support) {
-                log.info("Creating {} '{}' (forum={})", if (isSupergroup) "supergroup" else "channel", title, isForum)
+                log.info("Creating {} (forum={})", if (isSupergroup) "supergroup" else "channel", isForum)
 
                 val request = TdApi.CreateNewSupergroupChat().apply {
                     this.title = title
@@ -572,7 +572,7 @@ internal class TdLibAdminAdapter(
 
 
     fun joinPublicChat(usernameOrLink: String, expectedChatId: Long): ChatInfo = with(support) {
-                log.info("Joining public chat @{}", usernameOrLink)
+                log.info("Joining a public chat")
 
                 val normalized = usernameOrLink.removePrefix("@").trim()
                 val chat = withResilience("searchPublicChat") {
@@ -588,7 +588,7 @@ internal class TdLibAdminAdapter(
 
 
     fun setChatPhoto(chatId: Long, filePath: String): Boolean = with(support) {
-                log.info("Setting chat photo for chat {} from '{}'", chatId, filePath)
+                log.info("Setting chat photo for chat {}", chatId)
 
                 val photo = TdApi.InputChatPhotoStatic(TdApi.InputFileLocal(filePath))
                 withResilience("setChatPhoto") {
@@ -663,7 +663,7 @@ internal class TdLibAdminAdapter(
 
 
     fun setProfilePhoto(filePath: String): Boolean = with(support) {
-                log.info("Setting profile photo from '{}'", filePath)
+                log.info("Setting profile photo")
 
                 val photo = TdApi.InputChatPhotoStatic(TdApi.InputFileLocal(filePath))
                 withResilience("setProfilePhoto") {

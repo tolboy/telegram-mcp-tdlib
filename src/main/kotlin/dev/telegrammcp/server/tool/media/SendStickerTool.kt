@@ -75,7 +75,7 @@ class SendStickerTool(
 
             guardrailService.validateChatAccess(chatId)
 
-            log.withTool(TOOL_NAME).info("Sending sticker '{}' to chat {}", rawPath, chatId)
+            log.withTool(TOOL_NAME).info("Sending sticker to chat {}", chatId)
             val sourcePath = fileSecurityService.validateForUpload(rawPath)
             val message = fileSecurityService.withStagedUpload(rawPath) { staged ->
                 dev.telegrammcp.server.tool.RecoverableSend.execute(sendOperations, operationGuardService, TOOL_NAME,
