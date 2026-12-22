@@ -9,6 +9,9 @@ secrets.
 java -jar telegram-mcp-server.jar session doctor
 ```
 
+The doctor does not check whether a login was completed: a directory left by an
+abandoned login looks the same as a finished one.
+
 The doctor reports the OS application-data directory, configured account
 labels, each account's TDLib database directory, and whether a TDLib lock file
 appears available. File-lock owner PIDs are not exposed portably by Windows,

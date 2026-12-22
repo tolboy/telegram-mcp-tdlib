@@ -7,12 +7,22 @@ telegram-mcp serve [--transport streamable-http|stdio] [Spring options]
 telegram-mcp auth [--account <label>] [--method qr|phone] [--no-browser]
 telegram-mcp session <doctor|logout|clear> [options]
 telegram-mcp config [--client claude|claude-code|cursor|vscode|codex|dictator] [--profile <name>]
+                    [--api-id <id>] [--writes] [--docker default|<image>] [--http default|<url>]
+telegram-mcp daemon <start|status|stop|attach> [options]
 telegram-mcp version
 ```
+
+An unknown command or option ends with a one-line error and exit code 2. Spring
+options take the form `--name=value`. A refused or failed `session` operation
+ends with exit code 1.
 
 Running the JAR without a command remains backwards-compatible and starts
 Streamable HTTP. `MCP_TRANSPORT` selects a transport when no explicit
 `--transport` is present; the CLI flag takes precedence.
+
+The server ignores `application.yml` and `config/` in the working directory,
+which for a STDIO child is the project the client has open. Use environment
+variables, or point `SPRING_CONFIG_ADDITIONAL_LOCATION` at a file you trust.
 
 ## STDIO
 

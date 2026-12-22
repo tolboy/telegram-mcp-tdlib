@@ -23,7 +23,9 @@ MCP_TOOL_ALLOW=_manifest,get_telegram_capabilities,list_text_styles,get_rich_mes
 ```
 
 With a [permissions file](PERMISSIONS.md), grant `quota` for the intended
-chats. Server chat allow-lists and mutation scopes also apply. A `mutate`
+chats, and `read` to find messages in them. Server chat allow-lists and mutation
+scopes also apply: with `TELEGRAM_MUTATION_CHAT_IDS` set, a message can be
+translated or summarized only in those chats. A `mutate`
 grant alone cannot run the three text operations. The default anti-spam
 limits for each are 10 calls per minute per scope and 100 per UTC day per
 account when anti-spam is enabled. These are local defaults and Telegram may
@@ -55,19 +57,23 @@ by username, phone or `self`.
   `markdown` (MarkdownV2) through TDLib parsing. `fix` takes no style or
   translation options. `translate` takes a target and optional tone.
   `compose` accepts a style name, target language and optional emoji addition.
-  At least one transformation must be requested. An uninitialized style list
-  means the client is waiting for Telegram's first update. A synchronized
-  empty list is a valid result. Style names belong to the chosen session.
+  At least one transformation must be requested. The text is limited to 4,096
+  characters. `initialized: false` means the client is still waiting for
+  Telegram's styles. Style names belong to the chosen session.
 - Check `text` and `entities` before using a result. Formatting depends on
   Telegram and account eligibility. Span offsets and lengths count UTF-16
   code units in the returned text. `changes` describes `diffText` separately.
+  Invisible characters arrive as visible `\uXXXX` text, except joiners that
+  build an emoji or a letter form. Replace such a sequence before publishing.
   To publish a reviewed preview, enable and call `send_message` explicitly.
 - History projects Rich Messages to plain text up to 4,096 UTF-16 units.
   `get_rich_message` requests the full message from Telegram, then projects up
   to 32,768 units. The renderer also bounds traversal depth and node count.
   Check `richTextIncomplete` in history and `incomplete` on the explicit read
   or translation. Embedded content, media and unsupported blocks can cause
-  partial output. No referenced URLs are fetched.
+  partial output. No referenced URLs are fetched. `entities` lists links
+  (`TextUrl`), mentions (`MentionName`) and dates (`DateTime`) whose target the
+  visible text does not show. Table cells are separated by tabs.
 
 ## Local widget validation
 

@@ -13,7 +13,8 @@ the four compact tools; `research` exposes conversation, changes, waiting and ex
 - `conversation_bundle {"chat_id":"self","limit":20,"max_chars":8000}` returns
   IDs, sender names, text snippets and media types. Pass `nextMessageId` back as
   `from_message_id` to read older messages. Snippets start at 500 characters and
-  may shrink to fit the budget; `contentTruncated` marks shortened fields.
+  may shrink to fit the budget; `contentTruncated` marks shortened fields and
+  Rich Messages that Telegram returned only in part.
   Use `get_messages` to retrieve a selected full message. A nonempty page is
   bounded (`truncated=true`), including when Telegram returns fewer than `limit`.
 - `changes_since {"limit":100,"max_chars":8000}` returns observed change metadata.

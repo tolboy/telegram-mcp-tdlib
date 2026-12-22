@@ -9,7 +9,8 @@ conditions that require a different selection or a change in account state.
 | `CHAT_UNSUPPORTED` | The chat is secret or its type cannot be verified. |
 | `STYLES_UNAVAILABLE` | The initial Telegram styles update is pending. |
 | `SUMMARY_UNAVAILABLE` | Telegram has no summary for the selected message. |
-| `TELEGRAM_PREMIUM_REQUIRED` | Telegram returned `AICOMPOSE_FLOOD_PREMIUM`. |
+| `TELEGRAM_PREMIUM_REQUIRED` | Telegram returned `AICOMPOSE_FLOOD_PREMIUM` or `SUMMARY_FLOOD_PREMIUM`. |
+| `TEXT_PROCESSING_UNAVAILABLE` | Telegram is not accepting translation requests (`TRANSLATE_REQ_QUOTA_EXCEEDED`, `TRANSLATIONS_DISABLED`). The arguments are valid. |
 
 Errors returned through `ToolSupport` keep `isError=true` and their existing
 human-readable text. They additionally include a normalized structured envelope:
@@ -116,7 +117,9 @@ account:
 - `DownloadFile` is keyed by file ID;
 - other writes are keyed by method + target chat (the request's `chat_id`),
   or by method for writes without a chat;
-- reads (the allowlist above) are keyed by method, account-wide.
+- reads (the allowlist above) are keyed by method, account-wide;
+- translations and summaries are keyed by method too, since they spend the
+  account's quota rather than a chat's.
 
 A send flood therefore never blocks reads or other write methods in the chat,
 and a read's flood never blocks writes. While a scope is gated, calls in it

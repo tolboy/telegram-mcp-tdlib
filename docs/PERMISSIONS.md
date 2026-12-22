@@ -54,7 +54,8 @@ new tools are denied for chat-scoped grants until reviewed.
 
 The MCP startup registry remains the shared configured surface. Permissions are checked
 on every invocation before approval and Telegram execution; the list does not
-constitute authorization. `_manifest` remains available as public connector
+constitute authorization. `_manifest` and the local `validate_widget` are listed
+for every client that holds a grant. `_manifest` remains available as public connector
 metadata; its tool entries use the same grant/account filtering. `list_accounts` returns only the intersection of allowed account scopes
 and accounts with matching grants. Worker coroutines receive immutable request
 permissions and the selected account explicitly, and restore prior state afterward.

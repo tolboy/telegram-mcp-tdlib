@@ -57,13 +57,15 @@ Windows with Scoop:
 scoop install https://github.com/tolboy/telegram-mcp-tdlib/releases/latest/download/telegram-mcp.json
 ```
 
-**2. Log in** with a QR scan — the one-time code never touches your shell history:
+**2. Log in** with a QR scan — the one-time code never touches your shell history.
+The command asks for an API ID and hash; create them first at https://my.telegram.org.
 
 ```bash
 telegram-mcp auth --method qr
 ```
 
-**3. Check the session** is ready — this reads local state and starts no server:
+**3. Check the session** directory exists and is not locked. This reads local state,
+starts no server, and cannot tell whether the login was completed:
 
 ```bash
 telegram-mcp session doctor
@@ -125,7 +127,7 @@ STDIO is the low-friction path for desktop clients. The generated entry looks li
       "env": {
         "TDLIB_API_ID": "123456",
         "TDLIB_API_HASH_FILE": "/absolute/path/to/telegram-api-hash",
-        "MCP_TOOL_PROFILE": "inbox",
+        "MCP_TOOL_PROFILE": "reader",
         "MCP_READ_ONLY": "true"
       }
     }
@@ -151,11 +153,16 @@ For a managed HTTP deployment instead of STDIO:
 
 ```bash
 docker run --rm -p 127.0.0.1:8080:8080 \
+  -v telegram-mcp-data:/data/tdlib-data -v telegram-mcp-downloads:/data/downloads \
   -e TDLIB_API_ID -e TDLIB_API_HASH -e MCP_API_KEY \
   ghcr.io/tolboy/telegram-mcp-tdlib:latest
 ```
 
-See [CLI and STDIO](docs/CLI_AND_STDIO.md), [interactive authentication](docs/INTERACTIVE_AUTH.md), and [client compatibility](docs/MCP_CLIENT_COMPATIBILITY.md) for exact platform/client variants.
+The named volumes keep the Telegram session between runs. The login itself has to
+happen inside the container's network namespace; see
+[interactive authentication](docs/INTERACTIVE_AUTH.md).
+
+All guides are listed in the [documentation index](docs/README.md). See [CLI and STDIO](docs/CLI_AND_STDIO.md), [interactive authentication](docs/INTERACTIVE_AUTH.md), and [client compatibility](docs/MCP_CLIENT_COMPATIBILITY.md) for exact platform/client variants.
 
 ## Recipes
 
@@ -289,8 +296,8 @@ read-only subset of the full tool inventory.
 |------------------|------------------|
 | Java             | 25               |
 | Kotlin           | 2.4.21           |
-| Spring Boot      | 4.1.1            |
-| Spring AI MCP    | 2.0.1            |
+| Spring Boot      | 4.1.2            |
+| Spring AI MCP    | 2.0.2            |
 | MCP Java SDK     | 2.1.0            |
 | TDLib (tdlight)  | 3.5.9+td.1.8.68  |
 | Gradle           | 9.8.2            |
@@ -508,7 +515,7 @@ Docker, mount the secret file into the container and set the container path.
 | `MCP_TRANSPORT`            | No       | `streamable-http` | `streamable-http` or `stdio`; CLI `--transport` wins |
 | `MCP_CONFIRMATION_REQUIRED`| No       | `true`          | Require caller acknowledgement (`"confirmed": true`) for destructive tools; not proof of human approval |
 | `MCP_DESTRUCTIVE_APPROVAL`| No       | `off`           | Human approval before destructive and high-risk tools (see `MCP_APPROVAL_SCOPE`): `auto`, `elicitation`, or `loopback`. With writes enabled, `off` refuses startup unless `MCP_ALLOW_MODEL_CONFIRMED_WRITES=true` |
-| `MCP_APPROVAL_SCOPE` | No | `high-risk` | Which tools human approval covers: `destructive` (delete, ban, leave, ...), `high-risk` (also forward, file upload, admin rights, privacy, invites, profile, folders, unban/unblock, inline buttons), or `all-writes` |
+| `MCP_APPROVAL_SCOPE` | No | `high-risk` | Which tools human approval covers: `destructive` (delete, ban, leave, ...), `high-risk` (also forward, any upload, admin rights, privacy, invites, new groups, profile, folders, unban/unblock, inline buttons), or `all-writes` |
 | `MCP_APPROVAL_LINK_ON_STDERR` | No | `false` | Print the loopback approval link on stderr even when it is not a terminal. Enable only when no agent can read the server's output or log files |
 | `MCP_ALLOW_MODEL_CONFIRMED_WRITES` | No | `false` | Allow writes while approval is `off`. The model can then send `"confirmed": true` |
 | `MCP_ALLOWED_ORIGINS` | No | (loopback only) | Extra browser `Origin` values for `/mcp`. A missing Origin is allowed. Any other present Origin gets HTTP 403 |
@@ -518,7 +525,7 @@ Docker, mount the secret file into the container and set the container path.
 | `MCP_FILE_ROOTS`           | No       | (deny all)      | Allowed root dirs for file operations    |
 | `MCP_AUDIT_ENABLED`        | No       | `true`          | Enable audit logging                     |
 | `MCP_AUDIT_LOG_ARGS`       | No       | `false`         | Include tool arguments in audit logs     |
-| `MCP_AUDIT_FILE`           | No       | —               | Optional append-only JSONL audit trail; use a persistent encrypted volume |
+| `MCP_AUDIT_FILE`           | No       | —               | Optional append-only JSONL audit trail; a relative path resolves below the application data directory. Use a persistent encrypted volume |
 | `MCP_BIND_HOST`            | No       | `127.0.0.1`     | Host interface used by docker-compose port publishing |
 | `MCP_AUTH_MODE`            | No       | `api-key`       | `api-key` or opt-in external `oauth` for HTTP deployments |
 | `SERVER_PORT`              | No       | `8080`          | HTTP port                                |
@@ -658,7 +665,7 @@ Telegram account credentials and TDLib session data are sensitive. Start with a 
 
 `MCP_DESTRUCTIVE_APPROVAL=auto` closes that gap. Before each destructive tool a person is asked, and the answer comes back over a channel the model does not write to — so an injected instruction can make the model *request* a ban, but not approve one. The check runs before any Telegram call.
 
-Approval also covers high-risk tools by default (`MCP_APPROVAL_SCOPE=high-risk`): writes that are not deletes but move data out of the account or change who can do what — `forward_message`, `send_file`, `promote_admin`, `demote_admin`, `set_privacy_settings`, `invite_to_group`, `update_profile`, `configure_chat_folder`, `unban_user`, `unblock_user`, and `press_inline_button` (a bot button can trigger anything the bot implements). High-risk tools do not take a `"confirmed"` argument; only the human answer gates them. `MCP_APPROVAL_SCOPE=destructive` restores the 1.18.1 set, and `all-writes` asks before every write, including plain sends and reactions. `server-mode.confirmation.destructive-tools` and `high-risk-tools` add tools to the built-in lists and never remove one; each name must be a write tool or the server refuses to start. The `destructiveHint` annotation is true exactly for the tools approval covers.
+Approval also covers high-risk tools by default (`MCP_APPROVAL_SCOPE=high-risk`): writes that are not deletes but move data out of the account or change who can do what — `forward_message`, every upload (`send_file`, `send_album`, `send_voice`, `send_sticker`, `edit_chat_photo`, `set_profile_photo`), `promote_admin`, `demote_admin`, `set_privacy_settings`, `invite_to_group`, `create_group`, `update_profile`, `configure_chat_folder`, `unban_user`, `unblock_user`, and `press_inline_button` (a bot button can trigger anything the bot implements). High-risk tools do not take a `"confirmed"` argument; only the human answer gates them. `MCP_APPROVAL_SCOPE=destructive` restores the 1.18.1 set, and `all-writes` asks before every write, including plain sends and reactions. `server-mode.confirmation.destructive-tools` and `high-risk-tools` add tools to the built-in lists and never remove one; each name must be a write tool or the server refuses to start. The `destructiveHint` annotation is true exactly for the tools approval covers.
 
 Where the question appears depends on the client. Hosts that implement MCP elicitation show their own prompt. Most do not — Claude Desktop advertises no elicitation capability — so `auto` falls back to a page this server hosts on `127.0.0.1` and opens it in your default browser. That is not a weaker answer: the link is single use, nonce-protected, reachable only from your machine, and expires into a refusal. The decision must be submitted from that page (same-origin POST with a per-request form token), so fetching the link is not enough to approve. The link itself goes to stderr only when stderr is a terminal or `MCP_APPROVAL_LINK_ON_STDERR=true`: host log files and process output are often readable by coding agents, and a printed link would let one approve its own request. When no browser can be opened and the link may not be printed, the operation is refused at once. Force one route with `elicitation` or `loopback` if you would rather fail than fall back. This is the setting to enable on an account you care about.
 

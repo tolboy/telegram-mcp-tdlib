@@ -10,6 +10,44 @@ Notable changes to Telegram MCP Server are documented here. The project follows
   reading, and local HTML widget validation. The full catalog has 133 tools.
   Remote text transformations require quota permission and write-enabled mode.
 
+- **Behaviour change:** the server reads only its packaged configuration.
+  `application.yml` and `config/` in the working directory are ignored, because
+  an MCP client starts the server inside whatever project is open. Set
+  `SPRING_CONFIG_ADDITIONAL_LOCATION` to load your own file.
+- **Behaviour change:** human approval now also covers `send_album`,
+  `send_voice`, `send_sticker`, `edit_chat_photo`, `set_profile_photo` and
+  `create_group` under the default `high-risk` scope. The prompt shows every
+  argument or names the ones it withholds, and says when a value is cut.
+- **Behaviour change:** a relative `MCP_AUDIT_FILE` resolves below the
+  application data directory instead of the working directory. Records carry
+  the calling client.
+- `get_participants` honours `offset`; every page used to repeat the first one.
+  `get_history` refills the first page of a chat TDLib has not loaded yet.
+  `list_chats` applies its type and unread filters to the first 200 chats rather
+  than to one page. `get_drafts` includes Rich Message drafts.
+- Rich Messages return link, mention and date targets in `entities` and keep
+  table cells in their columns. A translation of a partly loaded Rich Message is
+  marked `incomplete`. An empty first style update no longer counts as loaded.
+- Escape every invisible character, including tag characters and unusual
+  variation selectors. Joiners inside emoji and in scripts that need them stay
+  readable in previews, and spans keep pointing at the right text.
+- Telegram quota and Premium refusals of the text tools have their own error
+  codes, and a timed-out preview is no longer described as a possible write.
+  An unconfigured server answers `AUTH_REQUIRED`, not `TELEGRAM_UNAVAILABLE`.
+- Percent-encoded request paths get 400 before authentication. Forwarded headers
+  are ignored. File tools refuse Windows network and device paths before
+  touching them. Refusals do not reveal the ID an identifier resolved to, and
+  logs no longer contain queries, names, titles or file paths.
+- A mistyped command, `auth` or `session` argument ends with a one-line error
+  instead of starting the HTTP server or printing a stack trace. The login
+  wizard listens on the port it prints. `session doctor` lists the default
+  account next to named ones and says that it does not check the login.
+- Secret files accept a UTF-8 byte order mark and refuse UTF-16 with a clear
+  message.
+- `docker-compose.yml` passes every supported setting to the container, and
+  Prometheus is published on 127.0.0.1 only. The release workflow pins the
+  registry publisher by version and checksum.
+
 - Optional numeric query arguments such as `limit` and `from_message_id` use
   the same default for JSON `null` and omission. Required integers and supplied
   mutation arguments remain strict.
@@ -80,9 +118,10 @@ Notable changes to Telegram MCP Server are documented here. The project follows
   as UNKNOWN. The release does not record a flood gate, does not open the
   circuit breaker, and does not authorize another send.
 
-- Reject an explicit null in optional booleans, folder and privacy lists, poll
-  options, and search or export query lists. Absence still means the documented
-  default; a supplied null is invalid input and cannot clear or shift a value.
+- Reject a null inside folder and privacy lists, poll options, and search or
+  export query lists. A top-level argument set to null reaches the tools as an
+  omitted one and means the documented default: `delete_profile_photo` with
+  `photo_id: null` deletes the current photo.
 
 - Extract one account-scoped TDLib request executor shared by all capabilities.
   Flood/rate control, deadlines, send observation, breaker and bulkhead ownership
