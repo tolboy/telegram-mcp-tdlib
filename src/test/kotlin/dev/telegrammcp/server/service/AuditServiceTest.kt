@@ -341,6 +341,15 @@ class AuditServiceTest {
     }
 
     @Test
+    fun `a denied private call keeps its policy reason and names the client`() {
+        val service = auditService(logArguments = true)
+        service.record("prepare_reply", mapOf("text" to "hidden"), outcome = AuditOutcome.BLOCKED_ANTISPAM, error = "hidden")
+        val entry = service.getRecentEntries().single()
+        assertEquals("Blocked by anti-spam policy", entry.errorMessage)
+        assertEquals("stdio", entry.client)
+    }
+
+    @Test
     fun `every registered tool has an explicit audit category`() {
         val toolRoot = locateProjectRoot()
             .resolve(Paths.get("src", "main", "kotlin", "dev", "telegrammcp", "server", "tool"))

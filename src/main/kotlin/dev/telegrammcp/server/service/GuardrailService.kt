@@ -64,8 +64,10 @@ class GuardrailService(
      */
     fun validateChatAccess(chatId: Long) {
         if (!isChatAllowed(chatId) || mutationDenied(chatId)) {
+            // The caller may have supplied a phone number or username. Naming the
+            // resolved ID would answer the lookup that the policy just refused.
             log.warn("Chat {} is not in the allow-list", chatId)
-            throw ChatNotAllowedException(chatId)
+            throw ChatNotAllowedException()
         }
     }
 

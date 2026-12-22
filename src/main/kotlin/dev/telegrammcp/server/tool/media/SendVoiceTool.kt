@@ -79,7 +79,7 @@ class SendVoiceTool(
             guardrailService.validateChatAccess(chatId)
             if (caption != null) guardrailService.validateInput(caption)
 
-            log.withTool(TOOL_NAME).info("Sending voice '{}' to chat {}", rawPath, chatId)
+            log.withTool(TOOL_NAME).info("Sending voice to chat {}", chatId)
             val sourcePath = fileSecurityService.validateForUpload(rawPath)
             val message = fileSecurityService.withStagedUpload(rawPath) { staged ->
                 dev.telegrammcp.server.tool.RecoverableSend.execute(sendOperations, operationGuardService, TOOL_NAME,

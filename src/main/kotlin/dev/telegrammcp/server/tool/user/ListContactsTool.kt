@@ -66,7 +66,7 @@ class ListContactsTool(
         return try {
             val query = arguments["query"]?.toString()?.trim()
 
-            log.withTool(TOOL_NAME).info("Listing contacts (query='{}')", query ?: "")
+            log.withTool(TOOL_NAME).info("Listing contacts (filtered={})", !query.isNullOrEmpty())
 
             var contacts = telegramClient.getContacts()
 

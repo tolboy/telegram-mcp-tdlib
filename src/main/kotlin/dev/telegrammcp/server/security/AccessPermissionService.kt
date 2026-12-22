@@ -67,6 +67,9 @@ class AccessPermissionService(props: McpSecurityProperties, paths: PlatformPaths
             it.client == clientIdentity() && (visibleAccounts == null ||
                 (it.account == "*" && visibleAccounts.isNotEmpty()) || it.account in visibleAccounts)
         }
+        // Dispatch runs these without an account or a grant check, so a client
+        // that holds any grant can call them and should be able to see them.
+        if (tool in ACCOUNT_FREE_TOOLS) return grants.isNotEmpty()
         return grantAllows(tool, grants)
     }
 
@@ -121,10 +124,14 @@ class AccessPermissionService(props: McpSecurityProperties, paths: PlatformPaths
             }
         }
 
+        private val ACCOUNT_FREE_TOOLS = setOf("_manifest", "validate_widget")
+
         // These handlers validate target IDs or filter all returned chat-bearing records.
         // New tools fail closed for chat-scoped grants until explicitly reviewed here.
         val CHAT_SCOPED_TOOLS = setOf("inbox_snapshot", "conversation_bundle", "changes_since", "wait_for_changes", "export_job",
             "translate_message", "prepare_reply", "summarize_message", "get_rich_message",
+            // Style names, account type and build support only; no chats, messages or contacts.
+            "list_text_styles", "get_telegram_capabilities",
             "archive_chat", "unarchive_chat", "mute_chat", "unmute_chat", "ban_user", "unban_user",
             "promote_admin", "demote_admin", "close_forum_topic", "reopen_forum_topic", "create_topic", "edit_forum_topic",
             "delete_chat_photo", "edit_chat_photo", "edit_chat_title", "get_admins", "get_banned_users", "get_chat",

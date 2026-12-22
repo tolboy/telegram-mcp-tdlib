@@ -24,6 +24,18 @@ class SecretResolverTest {
     }
 
     @Test
+    fun `accepts a byte order mark and refuses UTF-16 without echoing the content`() {
+        val file = tempDir.resolve("api-hash")
+        Files.writeString(file, "\uFEFFsecret-value\r\n")
+        assertEquals("secret-value", resolver.resolve("", file.toString(), "test secret"))
+        for (charset in listOf(Charsets.UTF_16, Charsets.UTF_16LE)) {
+            Files.write(file, "secret-value\r\n".toByteArray(charset))
+            val error = assertThrows<IllegalArgumentException> { resolver.resolve("", file.toString(), "test secret") }
+            assertEquals("test secret secret file must be plain UTF-8 text", error.message)
+        }
+    }
+
+    @Test
     fun `rejects simultaneous direct and file secrets`() {
         val file = tempDir.resolve("api-key")
         Files.writeString(file, "from-file")

@@ -64,8 +64,10 @@ class AccessPermissionServiceTest {
             }
             assertFailsWith<PermissionDeniedException> { policy.withPermission(tool, "personal") { fail() } }
         }
-        assertFalse(policy.allowsListedTool("list_text_styles"))
-        assertFalse(policy.allowsListedTool("get_telegram_capabilities"))
+        // Neither returns chat data; without them the documented workflow cannot start.
+        assertTrue(policy.allowsListedTool("list_text_styles"))
+        assertTrue(policy.allowsListedTool("get_telegram_capabilities"))
+        assertTrue(policy.allowsListedTool("validate_widget", setOf("work")))
         assertTrue(policy.allowsListedTool("get_rich_message"))
     }
 

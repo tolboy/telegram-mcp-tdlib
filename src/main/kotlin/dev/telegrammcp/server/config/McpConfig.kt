@@ -80,6 +80,7 @@ class McpConfig {
                 riskPolicy,
             )
             log.info("Registering MCP tool: {} — {}", tool.name(), tool.description())
+            val declaredArguments = (tool.inputSchema()["properties"] as? Map<*, *>).orEmpty()
             SyncToolSpecification(tool) { exchange, request ->
                 val arguments = request.arguments() ?: emptyMap()
                 withToolCall(exchange, request, tool, clientConcurrencyGate, guardrails) {
@@ -102,7 +103,7 @@ class McpConfig {
 
                         handler is AccountAgnosticMcpToolHandler ->
                             auditService.executeWithFallbackAudit(tool.name(), arguments) {
-                                approvalService.requireApproval(exchange, tool.name(), arguments)
+                                approvalService.requireApproval(exchange, tool.name(), arguments, declaredArguments)
                                 handler.execute(exchange, arguments)
                             }
 
@@ -127,7 +128,7 @@ class McpConfig {
                                     // Approval sees the account selector; handlers
                                     // and audit receive only routed arguments.
                                     val invoke = {
-                                        approvalService.requireApproval(exchange, tool.name(), arguments)
+                                        approvalService.requireApproval(exchange, tool.name(), arguments, declaredArguments)
                                         handler.execute(exchange, routedArguments)
                                     }
                                     if (permissions == null) invoke() else permissions.withPermission(tool.name(), account, invoke)

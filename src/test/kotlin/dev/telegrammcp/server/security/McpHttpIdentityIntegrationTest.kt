@@ -97,6 +97,9 @@ class McpHttpIdentityIntegrationTest {
             HttpResponse.BodyHandlers.ofString(),
         )
         assertEquals(404, get("/mcp/", "reader-key").statusCode(), "a trailing slash is not a server fault")
+        assertEquals(400, get("/%6dcp", "reader-key").statusCode(), "an encoded path must not skip the /mcp filters")
+        assertEquals(400, get("/%61uth/state", null).statusCode())
+        assertEquals("none", environment.getProperty("server.forward-headers-strategy"))
         assertEquals(404, get("/.well-known/oauth-protected-resource", "reader-key").statusCode(),
             "API-key mode publishes no protected-resource metadata")
         val unauthenticated = http.send(

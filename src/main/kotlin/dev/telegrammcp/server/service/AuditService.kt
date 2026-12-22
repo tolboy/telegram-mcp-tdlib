@@ -15,6 +15,7 @@ import dev.telegrammcp.server.exception.ReadOnlyModeException
 import dev.telegrammcp.server.model.AuditCategory
 import dev.telegrammcp.server.model.AuditEntry
 import dev.telegrammcp.server.model.AuditOutcome
+import dev.telegrammcp.server.security.AccessPermissionService
 import dev.telegrammcp.server.util.StructuredLogger
 import io.micrometer.core.instrument.MeterRegistry
 import io.modelcontextprotocol.spec.McpSchema
@@ -54,6 +55,7 @@ class AuditService(
     private val meterRegistry: MeterRegistry,
     private val objectMapper: ObjectMapper,
     private val accountContext: TelegramAccountContext? = null,
+    platformPaths: PlatformPaths = PlatformPaths(),
 ) {
 
     private val log = StructuredLogger.forClass<AuditService>()
@@ -62,7 +64,7 @@ class AuditService(
     private val recentEntries = ConcurrentLinkedDeque<AuditEntry>()
     private val auditFile: Path? = props.audit.file.trim()
         .takeIf { it.isNotEmpty() }
-        ?.let { Path.of(it).toAbsolutePath().normalize() }
+        ?.let { platformPaths.resolveApplicationPath(it, "server-mode.audit.file").toAbsolutePath().normalize() }
     private val fileWriteLock = Any()
     private val invocationScope = ThreadLocal<InvocationScope?>()
 
@@ -301,8 +303,7 @@ class AuditService(
             // private message text. Disabled means no argument values at all.
             emptyMap()
         }
-        val sanitizedError = if (privatePayload && error != null) "Tool execution failed"
-            else sanitizeError(error, outcome, arguments)
+        val sanitizedError = sanitizeError(error, outcome, arguments, verbose = props.audit.logArguments && !privatePayload)
 
         val entry = AuditEntry(
             timestamp = Instant.now(),
@@ -311,6 +312,7 @@ class AuditService(
             arguments = sanitizedArgs,
             traceId = MDC.get("traceId"),
             sessionId = MDC.get("sessionId"),
+            client = AccessPermissionService.clientIdentity(),
             account = accountOverride
                 ?: runCatching { accountContext?.currentAccount() }.getOrNull(),
             outcome = outcome,
@@ -447,9 +449,10 @@ class AuditService(
         error: String?,
         outcome: AuditOutcome,
         arguments: Map<String, Any>,
+        verbose: Boolean,
     ): String? {
         if (error == null) return null
-        if (!props.audit.logArguments) {
+        if (!verbose) {
             return when (outcome) {
                 AuditOutcome.ERROR -> "Tool execution failed; see application logs"
                 AuditOutcome.BLOCKED_READONLY -> "Blocked by read-only policy"

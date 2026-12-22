@@ -19,6 +19,7 @@ import org.springframework.security.oauth2.server.resource.authentication.JwtAut
 import org.springframework.security.web.SecurityFilterChain
 import org.springframework.security.web.access.intercept.AuthorizationFilter
 import org.springframework.security.web.csrf.CsrfFilter
+import org.springframework.security.web.session.DisableEncodeUrlFilter
 import org.springframework.security.web.util.matcher.RequestMatcher
 import java.net.InetAddress
 import java.net.URI
@@ -53,6 +54,7 @@ class SecurityConfig(
                 })
             }
             .sessionManagement { it.sessionCreationPolicy(SessionCreationPolicy.STATELESS) }
+            .addFilterBefore(EncodedPathFilter(), DisableEncodeUrlFilter::class.java)
             .addFilterBefore(
                 McpOriginFilter(
                     properties.security.allowedOriginSet(),

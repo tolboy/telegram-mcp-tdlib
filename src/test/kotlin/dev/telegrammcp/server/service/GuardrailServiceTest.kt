@@ -85,9 +85,10 @@ class GuardrailServiceTest {
 
         @Test
         fun `rejects chat not in the allow-list`() {
-            assertThrows<ChatNotAllowedException> {
+            val error = assertThrows<ChatNotAllowedException> {
                 service(allowedChats = listOf(100L)).validateChatAccess(999L)
             }
+            assertFalse(error.message.orEmpty().contains("999"))
         }
 
         @Test

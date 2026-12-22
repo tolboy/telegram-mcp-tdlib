@@ -41,6 +41,9 @@ server:
   address: ${SERVER_ADDRESS:127.0.0.1}
   port: ${SERVER_PORT:8080}
   shutdown: graceful
+  # Spring Boot trusts X-Forwarded-For by itself when it detects Kubernetes and
+  # some other platforms. Login pages rely on the real peer address, so never.
+  forward-headers-strategy: none
 
 # ── TDLib (Telegram Database Library) ─────────────────────────────────────────
 # Primary Telegram client — requires API credentials from https://my.telegram.org.
