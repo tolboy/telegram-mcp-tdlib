@@ -309,9 +309,9 @@ class DestructiveApprovalService(
         val named = TARGET_ARGUMENTS.filter(arguments::containsKey) +
             (arguments.keys - TARGET_ARGUMENTS.toSet() - CONTENT_ARGUMENTS - CALL_ARGUMENTS).sorted()
         val shown = named.take(MAX_DISPLAY_ARGUMENTS).map { key ->
-            val value = displayValue(arguments[key]).ifEmpty { "(empty)" }
+            val value = displayValue(arguments[key])
             val name = normalizeForDisplay(key, MAX_DISPLAY_NAME_LENGTH)
-            if (key in LINK_ARGUMENTS) "$name=${redactLink(value)}" else "$name=$value"
+            if (key in LINK_ARGUMENTS && value != NOT_SET && value != EMPTY) "$name=${redactLink(value)}" else "$name=$value"
         }
         val withheld = CONTENT_ARGUMENTS.filter(arguments::containsKey)
         val notes = buildList {
@@ -326,7 +326,7 @@ class DestructiveApprovalService(
     /** Granted rights come first and long lists say how much was left out. */
     private fun displayValue(value: Any?): String = when (value) {
         // Handlers read null as an omitted argument, not as an erased one.
-        null -> "(not set)"
+        null -> NOT_SET
         is Map<*, *> -> {
             val fields = value.entries.filterNot { it.key.toString() in CONTENT_ARGUMENTS }
             val on = fields.filter { it.value == true }.map { it.key.toString() }
@@ -349,7 +349,7 @@ class DestructiveApprovalService(
                 MAX_DISPLAY_LIST_LENGTH,
             )
         }
-        else -> normalizeForDisplay(value.toString())
+        else -> normalizeForDisplay(value.toString()).ifEmpty { EMPTY }
     }
 
     /**
@@ -444,6 +444,8 @@ class DestructiveApprovalService(
         private const val MAX_DISPLAY_NAME_LENGTH = 64
         private const val MAX_DISPLAY_ARGUMENTS = 32
         private const val MAX_DISPLAY_ITEMS = 10
+        private const val NOT_SET = "(not set)"
+        private const val EMPTY = "(empty)"
         private const val LINK_TOKEN_PREFIX_LENGTH = 8
     }
 }

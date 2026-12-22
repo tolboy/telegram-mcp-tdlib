@@ -121,8 +121,11 @@ class TranslateMessageTool(
             val language = TextInputs.language(arguments)
             val tone = TextInputs.tone(arguments)
             val messageId = TextInputs.messageId(arguments)
+            operationGuardService.checkPolicy(TOOL_NAME, arguments)
+            val chatId = support.chat(arguments)
+            // Also charges the anti-spam quota, so a refused chat costs nothing.
             operationGuardService.checkPermission(TOOL_NAME, arguments)
-            telegramClient.translateMessage(support.chat(arguments), messageId, language, tone)
+            telegramClient.translateMessage(chatId, messageId, language, tone)
         }
 }
 
@@ -143,8 +146,11 @@ class SummarizeMessageTool(
             val language = TextInputs.language(arguments, optional = true)
             val tone = TextInputs.tone(arguments)
             val messageId = TextInputs.messageId(arguments)
+            operationGuardService.checkPolicy(TOOL_NAME, arguments)
+            val chatId = support.chat(arguments)
+            // Also charges the anti-spam quota, so a refused chat costs nothing.
             operationGuardService.checkPermission(TOOL_NAME, arguments)
-            telegramClient.summarizeMessage(support.chat(arguments), messageId, language, tone)
+            telegramClient.summarizeMessage(chatId, messageId, language, tone)
         }
 }
 
@@ -154,7 +160,10 @@ class PrepareReplyTool(
     private val support: TextToolSupport,
     private val operationGuardService: OperationGuardService,
 ) : McpToolHandler {
-    companion object { const val TOOL_NAME = "prepare_reply" }
+    companion object {
+        const val TOOL_NAME = "prepare_reply"
+        private const val MAX_TEXT_LENGTH = 4096
+    }
 
     override fun definition() = ToolSupport.definition(TOOL_NAME,
         "Send text to Telegram for a preview only. Translate with to_language_code and optional tone, fix mistakes, " +
@@ -165,11 +174,16 @@ class PrepareReplyTool(
         support.run(TOOL_NAME, arguments) {
             val text = arguments["text"]
             require(text is String && text.isNotBlank() && '\u0000' !in text) { "Non-empty text without NUL is required" }
+            require(text.length <= MAX_TEXT_LENGTH) { "text must not exceed $MAX_TEXT_LENGTH characters" }
+            // The operator may set a lower limit.
             support.guardrails.validateInput(text)
             val transform = TextInputs.transform(arguments)
             val parseMode = ToolInputParsers.parseMode(arguments)
+            operationGuardService.checkPolicy(TOOL_NAME, arguments)
+            val chatId = support.chat(arguments)
+            // Also charges the anti-spam quota, so a refused chat costs nothing.
             operationGuardService.checkPermission(TOOL_NAME, arguments)
-            telegramClient.prepareReply(support.chat(arguments), text, transform, parseMode)
+            telegramClient.prepareReply(chatId, text, transform, parseMode)
         }
 }
 

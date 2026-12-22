@@ -60,21 +60,21 @@ internal class RichMessageRenderer private constructor(private val limit: Int) {
             if (!accept(depth)) return
             if ((!afterLabel || index > 0) && out.isNotEmpty() && out.last() != '\n') append("\n")
             when (block) {
-                is TdApi.PageBlockTitle -> inline(block.title)
-                is TdApi.PageBlockSubtitle -> inline(block.subtitle)
-                is TdApi.PageBlockHeader -> inline(block.header)
-                is TdApi.PageBlockSubheader -> inline(block.subheader)
-                is TdApi.PageBlockAuthorDate -> inline(block.author)
-                is TdApi.PageBlockSectionHeading -> inline(block.text)
-                is TdApi.PageBlockKicker -> inline(block.kicker)
-                is TdApi.PageBlockParagraph -> inline(block.text)
-                is TdApi.PageBlockPreformatted -> inline(block.text)
-                is TdApi.PageBlockFooter -> inline(block.footer)
+                is TdApi.PageBlockTitle -> inline(block.title, depth + 1)
+                is TdApi.PageBlockSubtitle -> inline(block.subtitle, depth + 1)
+                is TdApi.PageBlockHeader -> inline(block.header, depth + 1)
+                is TdApi.PageBlockSubheader -> inline(block.subheader, depth + 1)
+                is TdApi.PageBlockAuthorDate -> inline(block.author, depth + 1)
+                is TdApi.PageBlockSectionHeading -> inline(block.text, depth + 1)
+                is TdApi.PageBlockKicker -> inline(block.kicker, depth + 1)
+                is TdApi.PageBlockParagraph -> inline(block.text, depth + 1)
+                is TdApi.PageBlockPreformatted -> inline(block.text, depth + 1)
+                is TdApi.PageBlockFooter -> inline(block.footer, depth + 1)
                 is TdApi.PageBlockMathematicalExpression -> append(block.expression)
                 is TdApi.PageBlockDivider -> append("---")
                 is TdApi.PageBlockAnchor -> Unit
                 is TdApi.PageBlockDetails -> {
-                    inline(block.header)
+                    inline(block.header, depth + 1)
                     blocks(block.blocks, depth + 1)
                 }
                 is TdApi.PageBlockList -> for (item in block.items.orEmpty()) {
@@ -90,31 +90,31 @@ internal class RichMessageRenderer private constructor(private val limit: Int) {
                 }
                 is TdApi.PageBlockBlockQuote -> {
                     blocks(block.blocks, depth + 1)
-                    credit(block.credit)
+                    credit(block.credit, depth + 1)
                 }
                 is TdApi.PageBlockExpandableBlockQuote -> {
-                    inline(block.text)
-                    credit(block.credit)
+                    inline(block.text, depth + 1)
+                    credit(block.credit, depth + 1)
                 }
                 is TdApi.PageBlockPullQuote -> {
-                    inline(block.text)
-                    credit(block.credit)
+                    inline(block.text, depth + 1)
+                    credit(block.credit, depth + 1)
                 }
                 is TdApi.PageBlockTable -> table(block, depth)
-                is TdApi.PageBlockPhoto -> media(block.caption)
-                is TdApi.PageBlockAnimation -> media(block.caption)
-                is TdApi.PageBlockAudio -> media(block.caption)
-                is TdApi.PageBlockDocument -> media(block.caption)
-                is TdApi.PageBlockVideo -> media(block.caption)
-                is TdApi.PageBlockVoiceNote -> media(block.caption)
-                is TdApi.PageBlockEmbedded -> media(block.caption)
+                is TdApi.PageBlockPhoto -> media(block.caption, depth + 1)
+                is TdApi.PageBlockAnimation -> media(block.caption, depth + 1)
+                is TdApi.PageBlockAudio -> media(block.caption, depth + 1)
+                is TdApi.PageBlockDocument -> media(block.caption, depth + 1)
+                is TdApi.PageBlockVideo -> media(block.caption, depth + 1)
+                is TdApi.PageBlockVoiceNote -> media(block.caption, depth + 1)
+                is TdApi.PageBlockEmbedded -> media(block.caption, depth + 1)
                 is TdApi.PageBlockSlideshow -> {
                     blocks(block.blocks, depth + 1)
-                    media(block.caption)
+                    media(block.caption, depth + 1)
                 }
                 is TdApi.PageBlockCollage -> {
                     blocks(block.blocks, depth + 1)
-                    media(block.caption)
+                    media(block.caption, depth + 1)
                 }
                 is TdApi.PageBlockCover -> blocks(arrayOf(block.cover), depth + 1)
                 else -> incomplete = true
@@ -124,11 +124,12 @@ internal class RichMessageRenderer private constructor(private val limit: Int) {
 
     /** One tab per column, with empty columns where a cell above or to the left spans into the row. */
     private fun table(block: TdApi.PageBlockTable, depth: Int) {
-        inline(block.caption)
+        inline(block.caption, depth + 1)
         val coveredUntilRow = HashMap<Int, Long>()
         for ((rowIndex, row) in block.cells.orEmpty().withIndex()) {
             if (!accept(depth)) return
-            if (out.isNotEmpty()) append("\n")
+            // Between rows the newline always counts, so that a row of empty cells keeps its line.
+            if (out.isNotEmpty() && (rowIndex > 0 || out.last() != '\n')) append("\n")
             var column = 0
             fun skipCovered() {
                 while ((coveredUntilRow[column] ?: 0) > rowIndex && accept(depth)) {
@@ -136,11 +137,11 @@ internal class RichMessageRenderer private constructor(private val limit: Int) {
                     column++
                 }
             }
-            for (cell in row) {
+            for (cell in row.orEmpty().filterNotNull()) {
                 skipCovered()
                 if (!accept(depth)) return
                 if (column > 0) append("\t")
-                inline(cell.text)
+                inline(cell.text, depth + 1)
                 // The author picks these numbers, so they are bounded like everything else.
                 repeat(cell.colspan.coerceIn(1, MAX_CELL_SPAN)) { index ->
                     if (index > 0) append("\t")
@@ -153,17 +154,17 @@ internal class RichMessageRenderer private constructor(private val limit: Int) {
         }
     }
 
-    private fun credit(value: TdApi.RichText?) {
+    private fun credit(value: TdApi.RichText?, depth: Int) {
         if (value != null) {
             append("\n")
-            inline(value)
+            inline(value, depth)
         }
     }
 
-    private fun media(caption: TdApi.PageBlockCaption?) {
+    private fun media(caption: TdApi.PageBlockCaption?, depth: Int) {
         incomplete = true
-        inline(caption?.text)
-        credit(caption?.credit)
+        inline(caption?.text, depth)
+        credit(caption?.credit, depth)
     }
 
     /** Keeps what the visible text does not show; the same type names as ordinary message entities. */
@@ -179,7 +180,7 @@ internal class RichMessageRenderer private constructor(private val limit: Int) {
         spans += TextSpan(start, out.length - start, type, value)
     }
 
-    private fun inline(value: TdApi.RichText?, depth: Int = 0) {
+    private fun inline(value: TdApi.RichText?, depth: Int) {
         if (value == null || !accept(depth)) return
         when (value) {
             is TdApi.RichTextPlain -> append(value.text)
@@ -203,8 +204,9 @@ internal class RichMessageRenderer private constructor(private val limit: Int) {
             is TdApi.RichTextMarked -> inline(value.text, depth + 1)
             is TdApi.RichTextDateTime -> span(value.text, depth, "DateTime", value.unixTime.toString())
             is TdApi.RichTextMention -> {
-                value.username?.let { mentionedNames += it.removePrefix("@").lowercase() }
-                inline(value.text, depth + 1)
+                val name = value.username?.removePrefix("@")?.takeIf { it.isNotBlank() }
+                name?.let { mentionedNames += it.lowercase() }
+                span(value.text, depth, "Mention", name?.let { "@$it" })
             }
             is TdApi.RichTextHashtag -> inline(value.text, depth + 1)
             is TdApi.RichTextCashtag -> inline(value.text, depth + 1)
@@ -221,8 +223,8 @@ internal class RichMessageRenderer private constructor(private val limit: Int) {
             is TdApi.RichTextPhoneNumber -> inline(value.text, depth + 1)
             is TdApi.RichTextDiff -> inline(value.text, depth + 1)
             is TdApi.RichTextReference -> inline(value.text, depth + 1)
-            is TdApi.RichTextReferenceLink -> inline(value.text, depth + 1)
-            is TdApi.RichTextAnchorLink -> inline(value.text, depth + 1)
+            is TdApi.RichTextReferenceLink -> span(value.text, depth, "TextUrl", value.url)
+            is TdApi.RichTextAnchorLink -> span(value.text, depth, "TextUrl", value.url)
             else -> incomplete = true
         }
     }

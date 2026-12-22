@@ -104,6 +104,7 @@ class McpConfig {
 
                         handler is AccountAgnosticMcpToolHandler ->
                             auditService.executeWithFallbackAudit(tool.name(), arguments) {
+                                permissions?.requireAccountFreeTool(tool.name(), accountAccessPolicy.visibleAccounts().toSet())
                                 approvalService.requireApproval(exchange, tool.name(), arguments, declaredArguments)
                                 handler.execute(exchange, arguments)
                             }

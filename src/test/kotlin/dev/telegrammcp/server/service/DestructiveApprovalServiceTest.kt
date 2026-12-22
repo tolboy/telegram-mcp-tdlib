@@ -540,6 +540,21 @@ class DestructiveApprovalServiceTest {
         assertFalse("SECRET" in description.captured)
     }
 
+    @Test
+    fun `approval descriptions keep empty and missing values readable`() {
+        val loopback = mockk<LoopbackApprovalServer>(relaxed = true)
+        val description = slot<String>()
+        every { loopback.requestApproval(any(), capture(description)) } returns
+            LoopbackApprovalServer.ApprovalResult.APPROVED
+        @Suppress("UNCHECKED_CAST")
+        val arguments = mapOf("link" to null, "invite_link" to "", "rights" to mapOf("label" to "")) as Map<String, Any>
+        service(ServerModeProperties.ApprovalMode.LOOPBACK, loopback = loopback)
+            .requireApproval(null, "join_chat_by_link", arguments)
+        for (expected in listOf("invite_link=(empty)", "link=(not set)", "rights={label=(empty)}")) {
+            assertTrue(expected in description.captured, description.captured)
+        }
+    }
+
     /** A channel to be created has no id yet; its title is the whole target. */
     @Test
     fun `approval descriptions name the chat a create call would produce`() {

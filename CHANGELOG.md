@@ -34,6 +34,9 @@ Notable changes to Telegram MCP Server are documented here. The project follows
 - Telegram quota and Premium refusals of the text tools have their own error
   codes, and a timed-out preview is no longer described as a possible write.
   An unconfigured server answers `AUTH_REQUIRED`, not `TELEGRAM_UNAVAILABLE`.
+- `validate_widget` refuses a client without a permission grant. `list_accounts`
+  is listed for clients whose grants cover only some chats or only quota tools.
+- The text tools charge the anti-spam quota only after the chat check.
 - `wait_for_settled_messages` recognises mentions inside Rich Messages. File
   tools cannot read or overwrite the configured audit file.
 - Percent-encoded request paths get 400 before authentication. Forwarded headers

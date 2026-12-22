@@ -79,10 +79,14 @@ class AccessPermissionService(props: McpSecurityProperties, paths: PlatformPaths
             it.client == clientIdentity() && (visibleAccounts == null ||
                 (it.account == "*" && visibleAccounts.isNotEmpty()) || it.account in visibleAccounts)
         }
-        // Dispatch runs these without an account or a grant check, so a client
-        // that holds any grant can call them and should be able to see them.
+        // These run without an account, so any grant of the client is enough.
         if (tool in ACCOUNT_FREE_TOOLS) return grants.isNotEmpty()
         return grantAllows(tool, grants)
+    }
+
+    /** Call-time check for a tool that runs without an account, by the same rule as its listing. */
+    fun requireAccountFreeTool(tool: String, visibleAccounts: Set<String>) {
+        if (tool !in SELF_FILTERED_TOOLS && !allowsListedTool(tool, visibleAccounts)) throw PermissionDeniedException()
     }
 
     private fun grantAllows(tool: String, grants: List<PermissionGrant>): Boolean {
@@ -145,7 +149,10 @@ class AccessPermissionService(props: McpSecurityProperties, paths: PlatformPaths
             }
         }
 
-        private val ACCOUNT_FREE_TOOLS = setOf("_manifest", "validate_widget")
+        private val ACCOUNT_FREE_TOOLS = setOf("_manifest", "list_accounts", "validate_widget")
+
+        /** Callable without a grant: public metadata, and a listing that is then empty. */
+        private val SELF_FILTERED_TOOLS = setOf("_manifest", "list_accounts")
 
         // These handlers validate target IDs or filter all returned chat-bearing records.
         // New tools fail closed for chat-scoped grants until explicitly reviewed here.

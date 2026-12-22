@@ -72,6 +72,21 @@ class AccessPermissionServiceTest {
     }
 
     @Test
+    fun `account discovery is listed for chat-scoped and quota-only clients`() {
+        val policy = policy(listOf(
+            PermissionGrant("scoped", "work", setOf("read"), setOf(42)),
+            PermissionGrant("quota", "work", setOf("quota"), null),
+        ))
+        for (client in listOf("scoped", "quota")) {
+            SecurityContextHolder.getContext().authentication = ApiKeyAuthToken(client)
+            assertTrue(policy.allowsListedTool("list_accounts", setOf("work")), client)
+            assertFalse(policy.allowsListedTool("list_accounts", emptySet()), client)
+        }
+        SecurityContextHolder.getContext().authentication = ApiKeyAuthToken("stranger")
+        assertFalse(policy.allowsListedTool("list_accounts", setOf("work")))
+    }
+
+    @Test
     fun `listed tools follow the client grants and hide account-wide tools from a chat scope`() {
         val policy = policy(listOf(
             PermissionGrant("reader", "work", setOf("read"), setOf(42)),

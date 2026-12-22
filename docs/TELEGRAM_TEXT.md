@@ -72,7 +72,7 @@ by username, phone or `self`.
   Check `richTextIncomplete` in history and `incomplete` on the explicit read
   or translation. Embedded content, media and unsupported blocks can cause
   partial output. No referenced URLs are fetched. `entities` lists links
-  (`TextUrl`), mentions (`MentionName`) and dates (`DateTime`) whose target the
+  (`TextUrl`), mentions (`Mention`, `MentionName`) and dates (`DateTime`) whose target the
   visible text does not show. Table cells are separated by tabs.
 
 ## Local widget validation

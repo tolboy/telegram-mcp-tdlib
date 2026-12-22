@@ -239,8 +239,9 @@ server-mode:
     # defaults (delete_message, ban_user, leave_chat, ...); never replaces them.
     destructive-tools: []
     # Extra write tools to treat as high-risk, added to the built-in defaults
-    # (forward_message, send_file, promote_admin, demote_admin,
-    # set_privacy_settings, invite_to_group, update_profile,
+    # (forward_message, send_file, send_album, send_voice, send_sticker,
+    # edit_chat_photo, set_profile_photo, promote_admin, demote_admin,
+    # set_privacy_settings, invite_to_group, create_group, update_profile,
     # configure_chat_folder, unban_user, unblock_user, press_inline_button).
     high-risk-tools: []
     # Which tools ask for human approval when `approval` is not off:

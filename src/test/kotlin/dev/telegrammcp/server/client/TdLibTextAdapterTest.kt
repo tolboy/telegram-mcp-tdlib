@@ -258,6 +258,53 @@ class TdLibTextAdapterTest {
     }
 
     @Test
+    fun `mentions references and anchors keep a hidden target`() {
+        val result = render(TdApi.PageBlockParagraph(TdApi.RichTexts(arrayOf(
+            TdApi.RichTextMention().apply { text = plain("Ann"); username = "ann_dev" },
+            plain(" "),
+            TdApi.RichTextMention().apply { text = plain("@bob"); username = "bob" },
+            plain(" "),
+            TdApi.RichTextReferenceLink().apply { text = plain("[1]"); url = "https://example.com/#ref" },
+            plain(" "),
+            TdApi.RichTextAnchorLink().apply { text = plain("top"); url = "https://example.com/#top" },
+        ))))
+        assertEquals("Ann @bob [1] top", result.text)
+        assertEquals(listOf(
+            TextSpan(0, 3, "Mention", "@ann_dev"),
+            TextSpan(9, 3, "TextUrl", "https://example.com/#ref"),
+            TextSpan(13, 3, "TextUrl", "https://example.com/#top"),
+        ), result.entities)
+    }
+
+    @Test
+    fun `tables tolerate missing cells and add no blank line before the first row`() {
+        fun cell(value: String) = TdApi.PageBlockTableCell().apply { text = plain(value); colspan = 1; rowspan = 1 }
+        fun table(vararg rows: Array<TdApi.PageBlockTableCell?>?) = TdApi.PageBlockTable().apply {
+            @Suppress("UNCHECKED_CAST")
+            cells = arrayOf(*rows) as Array<Array<TdApi.PageBlockTableCell>>
+        }
+        val before = TdApi.PageBlockParagraph(plain("before\n"))
+        assertEquals("before\na\nb", render(before, table(arrayOf(cell("a"), null), arrayOf(cell("b")))).text)
+        assertEquals("before\na\n\nb", render(before, table(arrayOf(cell("a")), null, arrayOf(cell("b")))).text)
+        assertEquals("a\n\nb", render(table(arrayOf(cell("a")), arrayOf(cell("")), arrayOf(cell("b")))).text)
+    }
+
+    @Test
+    fun `nested blocks and their text share one depth limit`() {
+        fun nested(levels: Int): TdApi.PageBlock {
+            var text: TdApi.RichText = plain("deep")
+            repeat(20) { val inner = text; text = TdApi.RichTextBold().apply { this.text = inner } }
+            var block: TdApi.PageBlock = TdApi.PageBlockParagraph(text)
+            repeat(levels) { val inner = block; block = TdApi.PageBlockBlockQuote().apply { blocks = arrayOf(inner) } }
+            return block
+        }
+        assertEquals("deep", render(nested(5)).text)
+        val tooDeep = render(nested(20))
+        assertEquals("", tooDeep.text)
+        assertTrue(tooDeep.incomplete)
+    }
+
+    @Test
     fun `table cells stay under their column when cells span rows and columns`() {
         fun cell(value: String, cols: Int = 1, rows: Int = 1) =
             TdApi.PageBlockTableCell().apply { text = plain(value); colspan = cols; rowspan = rows }
