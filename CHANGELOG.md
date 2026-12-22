@@ -5,11 +5,24 @@ Notable changes to Telegram MCP Server are documented here. The project follows
 
 ## Unreleased
 
+## 1.22.0 - 2026-12-22
+
+Adds Telegram text tools with previews and closes gaps found in a review of
+approvals, configuration, logs and paging. Before upgrading:
+
+- If you keep your own `application.yml` in the working directory, point
+  `SPRING_CONFIG_ADDITIONAL_LOCATION` to it.
+- With human approval enabled, expect prompts for every upload and for
+  `create_group`.
+- If `MCP_AUDIT_FILE` is relative, look for the file below the application data
+  directory, or set an absolute path.
+
+Changes:
+
 - Add the Dictator STDIO preset, Telegram translation, summary and reply
   previews, per-session styles and capability reporting, bounded Rich Message
   reading, and local HTML widget validation. The full catalog has 134 tools.
   Remote text transformations require quota permission and write-enabled mode.
-
 - **Behaviour change:** the server reads only its packaged configuration.
   `application.yml` and `config/` in the working directory are ignored, because
   an MCP client starts the server inside whatever project is open. Set
@@ -54,12 +67,9 @@ Notable changes to Telegram MCP Server are documented here. The project follows
   registry publisher by version and checksum.
 - Dependency upgrade: tdlight=3.5.9+td.1.8.68 mcp-sdk=2.2.1. Spring Boot 4.2.0,
   Spring AI MCP 2.1.0, and MCP Java SDK 2.2.1 (tools-list filter race fix and
-  dependency patches). The server stays on the legacy MCP server API and Kotlin
-  remains on 2.4.21 until CodeQL ships 2.5.0 support.
-- Dependency upgrade: tdlight=3.5.9+td.1.8.68 mcp-sdk=2.2.0. The server stays on
-  the legacy (2025-era) MCP server API, which 2.2.0 leaves unchanged; the new
-  2026-07-28 stateless API is not used. The compile produces no new deprecation
-  warnings, and Reactor stays on the Spring Boot managed 3.8.x line.
+  dependency patches). The server stays on the legacy (2025-era) MCP server API;
+  the new 2026-07-28 stateless API is not used. Kotlin remains on 2.4.21 until
+  CodeQL ships 2.5.0 support.
 
 ## 1.21.0 - 2026-11-20
 
