@@ -155,8 +155,8 @@ class CreateSupergroupTool(
         photoPath?.let { fileSecurityService.validateForUpload(it) }
 
         log.withTool(TOOL_NAME).info(
-            "Creating supergroup '{}' (forum={}, topics={}, photo={})",
-            title, enableForumTopics, topics.size, photoPath != null,
+            "Creating supergroup (forum={}, topics={}, photo={})",
+            enableForumTopics, topics.size, photoPath != null,
         )
 
         // 1. Create + verify type. createSupergroupOrChannel re-polls getChat

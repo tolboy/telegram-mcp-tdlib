@@ -66,7 +66,7 @@ class GetHistoryTool(
             },
             "from_message_id": {
               "type": "integer",
-              "description": "Start from this message ID for pagination (0 = latest)"
+              "description": "Oldest message_id already received, to continue with older messages (0 = latest). A page may be shorter than limit; only an empty page means the end"
             }
           },
           "required": ["chat_id"]

@@ -68,7 +68,7 @@ class ListChatsTool(
 
     override fun definition(): McpSchema.Tool = ToolSupport.definition(
         TOOL_NAME,
-        "List Telegram chats with optional filtering by type and unread status",
+        "List Telegram chats with optional filtering by type and unread status. Filters look at the first 200 chats of the main list",
         INPUT_SCHEMA,
         objectMapper,
     )
@@ -92,7 +92,9 @@ class ListChatsTool(
                 "Listing chats (limit={}, filter={}, unreadOnly={})", limit, filter, unreadOnly,
             )
 
-            var chats = telegramClient.getChats(limit)
+            // The type and unread filters apply after loading, so look further than limit.
+            val filtered = filter != null || unreadOnly
+            var chats = telegramClient.getChats(if (filtered) MAX_LIMIT else limit)
                 .filter { guardrailService.isChatAllowed(it.chatId) }
 
             // Apply type filter
@@ -105,7 +107,7 @@ class ListChatsTool(
                 chats = chats.filter { (it.unreadCount ?: 0) > 0 }
             }
 
-            chats
+            chats.take(limit)
     }
 
     private fun extractLimit(args: Map<String, Any>): Int {

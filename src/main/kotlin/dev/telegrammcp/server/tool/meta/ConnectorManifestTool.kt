@@ -56,6 +56,7 @@ class ConnectorManifestTool(
         private val SELF_CHAT_ALIASES = listOf("self")
 
         private val MESSAGE_TOOLS = setOf(
+            "translate_message", "prepare_reply", "summarize_message", "list_text_styles", "get_rich_message",
             "send_message",
             "get_send_operation",
             "edit_message",
@@ -189,6 +190,7 @@ class ConnectorManifestTool(
             TOOL_NAME,
             "list_accounts",
             "register_internal_chat",
+            "get_telegram_capabilities", "validate_widget",
         )
     }
 

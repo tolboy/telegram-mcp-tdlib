@@ -72,7 +72,7 @@ class SubscribePublicChannelTool(
             guardrailService.validateInput(channel)
             val targetChatId = entityResolver.resolve(channel)
             guardrailService.validateDerivedChatAccess(targetChatId)
-            log.withTool(TOOL_NAME).info("Subscribing to public channel @{}", channel.removePrefix("@"))
+            log.withTool(TOOL_NAME).info("Subscribing to a public channel")
 
             val chatInfo = telegramClient.joinPublicChat(channel, targetChatId)
             auditService.record(TOOL_NAME, arguments, AuditOutcome.SUCCESS)
@@ -83,7 +83,7 @@ class SubscribePublicChannelTool(
             val msg = ex.message ?: "Unknown error"
             // Treat "already a participant" as a soft success
             if (msg.contains("already", ignoreCase = true) && msg.contains("participant", ignoreCase = true)) {
-                log.withTool(TOOL_NAME).info("Already a member of @{}", channel(arguments))
+                log.withTool(TOOL_NAME).info("Already a member of the channel")
                 auditService.record(TOOL_NAME, arguments, AuditOutcome.SUCCESS)
                 val json = objectMapper.writeValueAsString(
                     mapOf("channel" to channel(arguments), "already_member" to true),

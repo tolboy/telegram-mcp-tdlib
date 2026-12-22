@@ -60,7 +60,10 @@ class FileSecurityService(
     private val protectedDirectories: List<Path> =
         // Path is Iterable<Path>; adding it directly would append its segments
         // instead of the absolute protected directory.
-        sessionDirectories(tdLibProperties, telegramProperties) + listOf(
+        sessionDirectories(tdLibProperties, telegramProperties) + listOfNotNull(
+            // One file rather than a directory; the overlap check treats both alike.
+            props.audit.file.trim().takeIf { it.isNotEmpty() }
+                ?.let { platformPaths.resolveApplicationPath(it, "server-mode.audit.file") },
             uploadSnapshotDirectory,
             platformPaths.applicationDataDirectory.resolve("tdlib-backups"),
             platformPaths.applicationDataDirectory.resolve("changes"),
@@ -97,10 +100,26 @@ class FileSecurityService(
         validateCharacters(rawPath)
         validateNoTraversal(rawPath)
 
-        val path = canonicalizeForComparison(resolvePath(rawPath))
+        val resolved = resolvePath(rawPath)
+        rejectForeignNetworkShare(resolved)
+        val path = canonicalizeForComparison(resolved)
         validateWithinRoots(path)
 
         return path
+    }
+
+    /**
+     * On Windows even an existence check on `\\host\share` opens a connection to
+     * that host and may offer it the user's credentials. Refuse a share or device
+     * path that no configured root lives on before touching the file system.
+     */
+    private fun rejectForeignNetworkShare(path: Path) {
+        val share = path.root ?: return
+        if (!share.toString().startsWith("\\\\")) return
+        if (allowedRoots.none { it.root == share }) {
+            log.warn("Refused a network path outside allowed roots")
+            throw FileSecurityException("Path is outside allowed file system roots")
+        }
     }
 
     /**
@@ -200,21 +219,7 @@ class FileSecurityService(
      * @throws FileSecurityException if the path fails any check
      */
     fun validateForDownload(rawPath: String): Path {
-        if (allowedRoots.isEmpty()) {
-            throw FileSecurityException(
-                "File operations are disabled: no allowed roots configured.",
-            )
-        }
-
-        if (rawPath.isBlank()) {
-            throw FileSecurityException("Path must not be blank")
-        }
-
-        validateCharacters(rawPath)
-        validateNoTraversal(rawPath)
-
-        val path = canonicalizeForComparison(resolvePath(rawPath))
-        validateWithinRoots(path)
+        val path = validatePath(rawPath)
 
         // Ensure parent directory exists (or create it)
         val parent = path.parent
@@ -295,7 +300,7 @@ class FileSecurityService(
             canonicalPath.startsWith(root)
         }
         if (!isWithinRoots) {
-            log.warn("Path '{}' is outside allowed roots: {}", canonicalPath, allowedRoots)
+            log.warn("Refused a path outside {} allowed root(s)", allowedRoots.size)
             throw FileSecurityException(
                 "Path is outside allowed file system roots",
             )
@@ -304,7 +309,7 @@ class FileSecurityService(
             canonicalPath.startsWith(protected) || protected.startsWith(canonicalPath)
         }
         if (overlapsProtected) {
-            log.warn("Path '{}' overlaps a protected server directory", canonicalPath)
+            log.warn("Refused a path that overlaps a protected server directory")
             throw FileSecurityException(
                 "Path overlaps protected server state (TDLib session data or internal MCP storage)",
             )

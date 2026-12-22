@@ -69,7 +69,7 @@ class SearchPublicChatsTool(
             val limit = ToolNumbers.optionalInt(arguments, "limit")
                 ?: DEFAULT_LIMIT
 
-            log.withTool(TOOL_NAME).info("Searching public chats for '{}'", query)
+            log.withTool(TOOL_NAME).info("Searching public chats ({} characters)", query.length)
             guardrailService.validateInput(query)
             telegramClient.searchPublicChats(query, limit)
                 .filter { guardrailService.isChatAllowed(it.chatId) }

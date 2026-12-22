@@ -42,7 +42,7 @@ class GetMessageContextTool(
           "properties": {
             "chat_id": { "type": ["string", "integer"], "description": "Chat identifier (ID/@username/+phone)" },
             "message_id": { "type": "integer", "description": "Target message ID" },
-            "context_size": { "type": "integer", "description": "Total messages around the target (default 6, max 100)" }
+            "context_size": { "type": "integer", "description": "Messages around the target in total, not on each side (default 6, max 100)" }
           },
           "required": ["chat_id", "message_id"]
         }

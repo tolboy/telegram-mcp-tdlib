@@ -206,6 +206,16 @@ class SessionMaintenanceTest {
     private fun <T> holding(file: Path, action: () -> T): T =
         FileChannel.open(file, StandardOpenOption.WRITE).use { channel -> channel.lock().use { action() } }
 
+    @Test
+    fun `doctor lists the default account next to named ones when it is in use`() {
+        fun labels(vararg extra: Pair<String, String>) =
+            SessionMaintenance(tempDir, mapOf("TELEGRAM_ACCOUNTS_WORK_API_ID" to "1", *extra)).doctor().accounts.map { it.label }
+        assertEquals(listOf("work"), labels())
+        assertEquals(listOf("default", "work"), labels("TDLIB_API_ID" to "1"))
+        Files.createDirectories(tempDir.resolve("tdlib/default"))
+        assertEquals(listOf("default", "work"), labels())
+    }
+
     private fun doctorLock() = SessionMaintenance(tempDir, emptyMap()).doctor().accounts.single().lock
 
     @Test

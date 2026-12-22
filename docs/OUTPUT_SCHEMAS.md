@@ -1,6 +1,6 @@
 # Typed MCP output contracts
 
-All 127 tools advertise explicit JSON Schemas for `structuredContent`. The
+All 134 tools advertise explicit JSON Schemas for `structuredContent`. The
 catalog in `ToolContractCatalog.kt` binds each tool to its wire DTO or named
 response shape. DTO fields, nullability, collections and enums are expanded
 from their declared Kotlin types; map-shaped responses are registered explicitly.
@@ -19,6 +19,12 @@ representations. Objects reject undeclared properties, except explicitly typed
 maps such as manifest tool groups. Schema changes must accompany wire changes.
 
 ## Message context and formatting
+
+`summaryLanguageCode` is populated when Telegram offers a summary. Rich messages
+have a bounded plain text projection with `richTextIncomplete`. A true flag can
+indicate a partial Telegram response, a size limit or omitted content.
+[Text previews](TELEGRAM_TEXT.md) carry UTF-16 formatting spans. Corrections
+include separate `diffText` and `changes` when Telegram provides a diff.
 
 Full message results include `isOutgoing`, `editDate`, `mediaAlbumId`,
 `forwardOrigin`, `replyInChatId`, `replyQuote` and `contentType`. Missing edit,

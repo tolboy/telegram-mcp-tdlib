@@ -223,7 +223,7 @@ class PressInlineButtonToolTest {
     @Test
     fun `chat access is checked before the keyboard is read`() {
         every { entityResolver.resolve(777000 as Any) } returns 777000L
-        every { guardrailService.validateChatAccess(777000L) } throws SensitiveChatBlockedException(777000L)
+        every { guardrailService.validateChatAccess(777000L) } throws SensitiveChatBlockedException()
         val token = buttonTokens.sign(777000, 100, keyboard)[0].token!!
 
         val result = tool.executeChecked(exchange, mapOf("chat_id" to 777000, "message_id" to 100, "button_token" to token))

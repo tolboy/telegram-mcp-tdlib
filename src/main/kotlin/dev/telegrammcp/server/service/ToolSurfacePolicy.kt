@@ -94,9 +94,10 @@ class ToolSurfacePolicy(
     }
 
     companion object {
-        private val META_TOOLS = setOf("_manifest", "list_accounts")
+        private val META_TOOLS = setOf("_manifest", "list_accounts", "get_telegram_capabilities", "validate_widget")
 
         private val MESSAGE_TOOLS = setOf(
+            "translate_message", "prepare_reply", "summarize_message", "list_text_styles", "get_rich_message",
             "inbox_snapshot", "conversation_bundle", "changes_since", "wait_for_changes", "wait_for_settled_messages", "get_send_operation",
             "get_history", "get_messages", "search_messages", "search_global",
             "send_message", "reply_to_message", "edit_message", "delete_message",
@@ -138,6 +139,7 @@ class ToolSurfacePolicy(
         )
 
         private val RESEARCH_TOOL_NAMES = META_TOOLS + setOf(
+            "get_rich_message",
             "get_history", "get_messages", "search_messages", "search_global", "get_message_context",
             "get_pinned_messages", "get_message_reactions", "message_from_link", "get_message_link", "get_media_info",
             "download_media", "list_chats", "get_chat", "get_participants", "get_admins",

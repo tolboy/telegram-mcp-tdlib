@@ -82,7 +82,7 @@ class DiscoverPublicChatsForResearchTool(
         val cappedLimit = limit.coerceIn(1, publicSearchProps.limits.maxChatsPerSearch)
 
         guardrailService.validateInput(query)
-        log.withTool(TOOL_NAME).info("Discovering public chats for '{}', limit={}", query, cappedLimit)
+        log.withTool(TOOL_NAME).info("Discovering public chats ({} characters, limit={})", query.length, cappedLimit)
 
         val raw = telegramClient.searchPublicChats(query, cappedLimit)
         val chatScoped = raw.filter { guardrailService.isChatAllowed(it.chatId) }

@@ -92,7 +92,7 @@ class SendFileTool(
                 ?: throw InvalidToolInputException("file_path is required")
             val caption = arguments["caption"]?.toString()
 
-            log.withTool(TOOL_NAME).info("Sending file '{}' to chat {}", rawFilePath, chatId)
+            log.withTool(TOOL_NAME).info("Sending file to chat {}", chatId)
 
             guardrailService.validateChatAccess(chatId)
             if (caption != null) {

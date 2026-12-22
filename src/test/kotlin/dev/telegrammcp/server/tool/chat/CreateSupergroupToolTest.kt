@@ -2,6 +2,9 @@ package dev.telegrammcp.server.tool.chat
 
 import dev.telegrammcp.server.tool.executeChecked
 
+import ch.qos.logback.classic.Logger
+import ch.qos.logback.classic.spi.ILoggingEvent
+import ch.qos.logback.core.read.ListAppender
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import dev.telegrammcp.server.client.TelegramClientService
@@ -19,6 +22,7 @@ import io.modelcontextprotocol.server.McpSyncServerExchange
 import io.modelcontextprotocol.spec.McpSchema
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.slf4j.LoggerFactory
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -71,6 +75,22 @@ class CreateSupergroupToolTest {
         verify(exactly = 0) { telegramClient.setForumTopicsEnabled(any(), any(), any()) }
         verify(exactly = 0) { telegramClient.setChatPhoto(any(), any()) }
         verify(exactly = 0) { telegramClient.createForumTopic(any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun `the log does not contain the title`() {
+        every { telegramClient.createSupergroupOrChannel(any(), any(), any(), any()) } returns
+            ChatInfo(chatId = -1003L, title = "Private plans", type = ChatType.SUPERGROUP)
+        val logger = LoggerFactory.getLogger(CreateSupergroupTool::class.java) as Logger
+        val appender = ListAppender<ILoggingEvent>().apply { start() }
+        logger.addAppender(appender)
+        try {
+            assertFalse(tool.executeChecked(exchange, mapOf("title" to "Private plans", "confirmed" to true)).isError)
+        } finally {
+            logger.detachAppender(appender)
+        }
+        assertTrue(appender.list.any { "Creating supergroup" in it.formattedMessage })
+        assertFalse(appender.list.any { "Private plans" in it.formattedMessage })
     }
 
     @Test

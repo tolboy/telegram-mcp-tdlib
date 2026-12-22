@@ -210,7 +210,10 @@ class SessionMaintenance internal constructor(
             .distinct()
             .sorted()
             .toList()
-        return labels.ifEmpty { listOf("default") }
+        // The server runs the default account next to named ones when it is configured.
+        val usesDefault = labels.isEmpty() || !environment["TDLIB_API_ID"].isNullOrBlank() ||
+            Files.exists(databaseDirectory("default"), NOFOLLOW_LINKS)
+        return if (usesDefault) (listOf("default") + labels).distinct() else labels
     }
 
     private fun labelFromAccountEnvironmentKey(key: String): String? {

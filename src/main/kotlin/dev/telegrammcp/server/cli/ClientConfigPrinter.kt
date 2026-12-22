@@ -33,6 +33,9 @@ internal object ClientConfigPrinter {
 
         /** Codex reads TOML tables, not JSON. */
         CODEX("codex", Format.TOML),
+
+        /** Dictator for macOS imports one local MCP server from JSON. */
+        DICTATOR("dictator", Format.JSON),
         ;
 
         /** The object that holds server entries, for the JSON clients. */
@@ -141,7 +144,7 @@ ${environmentEntries(options).joinToString(",\n") { (key, value) ->
     private fun wrapJson(client: Client, fields: List<String>): String = """
         |{
         |  "${client.rootKey()}": {
-        |    "telegram": {
+        |    "${if (client == Client.DICTATOR) "telegram_inbox" else "telegram"}": {
         |${fields.joinToString(",\n")}
         |    }
         |  }
@@ -225,6 +228,9 @@ ${environmentEntries(options).joinToString(",\n") { (key, value) ->
         add("TDLIB_API_HASH_FILE" to options.apiHashFile)
         add("MCP_TOOL_PROFILE" to options.profile)
         add("MCP_READ_ONLY" to options.readOnly.toString())
+        if (options.client == Client.DICTATOR && options.profile == "reader" && options.readOnly) {
+            add("MCP_TOOL_ALLOW" to "_manifest,get_me,inbox_snapshot,conversation_bundle,changes_since")
+        }
         // Only meaningful once writes exist; gating tools that are never
         // registered would just be noise. A container gets `elicitation`
         // instead of `auto`: the loopback page would be announced on the
@@ -246,6 +252,12 @@ ${environmentEntries(options).joinToString(",\n") { (key, value) ->
                 "Claude Code: ~/.claude.json for every project, or .mcp.json in one project to share it " +
                     "with the repo. `claude mcp add` writes the same entry.",
             )
+            Client.DICTATOR -> {
+                add("Import the JSON as a local MCP server in Dictator on your Mac. Authorize this server separately.")
+                if (options.profile == "reader" && options.readOnly) {
+                    add("The reader preset limits discovery to five inbox tools. Use --profile inbox for more tools.")
+                }
+            }
             Client.CURSOR -> add("Cursor: ~/.cursor/mcp.json, or Settings > MCP > Add.")
             Client.VSCODE -> add("VS Code: .vscode/mcp.json. The top-level key is `servers`, not `mcpServers`.")
             Client.CODEX -> add("Codex: ~/.codex/config.toml. Codex reads TOML tables, not JSON.")

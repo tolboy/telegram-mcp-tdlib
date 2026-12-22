@@ -112,7 +112,7 @@ class CreateChannelTool(
         if (description.isNotBlank()) guardrailService.validateInput(description)
 
         val kind = if (isForum) "forum supergroup" else if (isSupergroup) "supergroup" else "channel"
-        log.withTool(TOOL_NAME).info("Creating {} '{}'", kind, title)
+        log.withTool(TOOL_NAME).info("Creating {}", kind)
 
         telegramClient.createSupergroupOrChannel(title, description, isSupergroup, isForum)
     }

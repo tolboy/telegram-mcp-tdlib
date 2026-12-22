@@ -459,7 +459,7 @@ class DestructiveApprovalServiceTest {
             "press_inline_button",
             mapOf("account" to "work", "chat_id" to "@target", "button_text" to "caller supplied",
                 "button_token" to "signed-secret", "to_chat_id" to "unexpected target"),
-            DestructiveApprovalService.InlineButtonTarget(-1001, 22L, 1, "Continue\r\n\"now\"\u202E", "callback"),
+            inlineButton = DestructiveApprovalService.InlineButtonTarget(-1001, 22L, 1, "Continue\r\n\"now\"\u202E", "callback"),
         )
 
         val message = description.captured
@@ -498,6 +498,61 @@ class DestructiveApprovalServiceTest {
         assertFalse("SecretInviteToken" in description.captured)
         assertFalse("AnotherSecretToken" in description.captured)
         assertFalse('\r' in description.captured || '\n' in description.captured || '\u202E' in description.captured)
+    }
+
+    @Test
+    fun `approval descriptions show unlisted arguments and name what is withheld or cut`() {
+        val loopback = mockk<LoopbackApprovalServer>(relaxed = true)
+        val description = slot<String>()
+        every { loopback.requestApproval(any(), capture(description)) } returns
+            LoopbackApprovalServer.ApprovalResult.APPROVED
+        val approval = service(ServerModeProperties.ApprovalMode.LOOPBACK, loopback = loopback)
+
+        approval.requireApproval(null, "set_privacy_settings",
+            mapOf("setting" to "show_phone_number", "base_rule" to "restrict_all", "allow_user_ids" to listOf(666L)))
+        assertTrue("allow_user_ids=[666]" in description.captured, description.captured)
+
+        approval.requireApproval(null, "set_admin_rights", mapOf("chat_id" to -1001L, "user_id" to 7L,
+            "rights" to mapOf("can_pin_messages" to false, "can_promote_members" to true)))
+        assertTrue("on: can_promote_members; off: can_pin_messages" in description.captured, description.captured)
+
+        approval.requireApproval(null, "update_profile", mapOf("bio" to "", "first_name" to "\u200B"))
+        assertTrue("first_name=(empty)" in description.captured && "bio=(empty)" in description.captured, description.captured)
+        approval.requireApproval(null, "set_privacy_settings",
+            (1..40).associate { "a$it" to "already approved" } + mapOf("setting" to "show_phone_number", "allow_user_ids" to listOf(666L)),
+            listOf("setting", "base_rule", "allow_user_ids").associateWith { emptyMap<String, Any>() })
+        assertTrue("allow_user_ids=[666]" in description.captured && "40 unknown arguments ignored" in description.captured, description.captured)
+        assertFalse("already approved" in description.captured)
+        val flags = mapOf("properties" to mapOf("can_change_info" to emptyMap<String, Any>()))
+        approval.requireApproval(null, "set_group_permissions",
+            mapOf("permissions" to mapOf("already approved" to true, "can_change_info" to true)), mapOf("permissions" to flags))
+        assertTrue("{on: can_change_info}" in description.captured && "1 unknown arguments" in description.captured, description.captured)
+        val file = mapOf("properties" to mapOf("file_path" to emptyMap<String, Any>()))
+        approval.requireApproval(null, "send_album", mapOf("items" to (1..10).map {
+            mapOf("file_path" to "C:/$it/" + "x".repeat(200), "filler" to "y".repeat(3000)) }), mapOf("items" to mapOf("items" to file)))
+        for (item in 1..10) assertTrue("C:/$item/" in description.captured, description.captured)
+        approval.requireApproval(null, "forward_message", mapOf("message_ids" to (1L..100L).toList()))
+        assertTrue("90 more" in description.captured, description.captured)
+
+        approval.requireApproval(null, "send_album", mapOf("chat_id" to 5L,
+            "items" to listOf(mapOf("file_path" to "C:/a.txt", "caption" to "SECRET"))))
+        assertTrue("file_path=C:/a.txt" in description.captured && "not shown: caption" in description.captured, description.captured)
+        assertFalse("SECRET" in description.captured)
+    }
+
+    @Test
+    fun `approval descriptions keep empty and missing values readable`() {
+        val loopback = mockk<LoopbackApprovalServer>(relaxed = true)
+        val description = slot<String>()
+        every { loopback.requestApproval(any(), capture(description)) } returns
+            LoopbackApprovalServer.ApprovalResult.APPROVED
+        @Suppress("UNCHECKED_CAST")
+        val arguments = mapOf("link" to null, "invite_link" to "", "rights" to mapOf("label" to "")) as Map<String, Any>
+        service(ServerModeProperties.ApprovalMode.LOOPBACK, loopback = loopback)
+            .requireApproval(null, "join_chat_by_link", arguments)
+        for (expected in listOf("invite_link=(empty)", "link=(not set)", "rights={label=(empty)}")) {
+            assertTrue(expected in description.captured, description.captured)
+        }
     }
 
     /** A channel to be created has no id yet; its title is the whole target. */

@@ -75,7 +75,7 @@ class ResolveUsernameTool(
             val raw = arguments["identifier"]
                 ?: throw InvalidToolInputException("identifier is required")
 
-            log.withTool(TOOL_NAME).info("Resolving identifier: {}", raw)
+            log.withTool(TOOL_NAME).info("Resolving an identifier")
 
             val resolvedId = entityResolver.resolve(raw)
             guardrailService.validateDerivedChatAccess(resolvedId)

@@ -63,23 +63,27 @@ class GuardrailService(
      * Ensures the [chatId] is permitted by the current chat policy.
      * @throws ChatNotAllowedException if access to the chat is denied
      */
-    fun validateChatAccess(chatId: Long) = enforceChatAccess(chatId, callerChatId = chatId)
+    fun validateChatAccess(chatId: Long) = enforceChatAccess(chatId)
 
     /** Validates a chat learned from Telegram without returning a rejected ID to the caller. */
-    fun validateDerivedChatAccess(chatId: Long) = enforceChatAccess(chatId, callerChatId = null)
+    fun validateDerivedChatAccess(chatId: Long) = enforceChatAccess(chatId)
 
-    private fun enforceChatAccess(chatId: Long, callerChatId: Long?) {
+    /**
+     * No refusal names [chatId]. The caller may have supplied a phone number or
+     * username, and the ID would answer the lookup that the policy just refused.
+     */
+    private fun enforceChatAccess(chatId: Long) {
         if (chatId in blockedChats) {
             log.warn("Chat {} is blocked by the configured chat deny-list", chatId)
             throw ChatNotAllowedException("Chat access denied by the server's chat policy")
         }
         if (isSensitiveChatBlocked(chatId)) {
             log.warn("Chat {} is a sensitive chat and no opt-in allows it", chatId)
-            throw SensitiveChatBlockedException(callerChatId)
+            throw SensitiveChatBlockedException()
         }
         if (!isWithinReadScope(chatId) || mutationDenied(chatId)) {
             log.warn("Chat {} is outside the current chat scope", chatId)
-            throw callerChatId?.let(::ChatNotAllowedException) ?: ChatNotAllowedException()
+            throw ChatNotAllowedException()
         }
     }
 

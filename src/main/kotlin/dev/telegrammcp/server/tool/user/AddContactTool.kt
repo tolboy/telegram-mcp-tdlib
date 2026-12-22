@@ -89,7 +89,7 @@ class AddContactTool(
             val lastName = arguments["last_name"]?.toString()
             val phoneNumber = arguments["phone_number"]?.toString()
 
-            log.withTool(TOOL_NAME).info("Adding contact: {} {} (userId={})", firstName, lastName ?: "", userId)
+            log.withTool(TOOL_NAME).info("Adding contact (userId={})", userId)
 
             guardrailService.validateInput(firstName)
             if (lastName != null) guardrailService.validateInput(lastName)
