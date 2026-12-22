@@ -110,6 +110,7 @@ internal object TdLibMessageMapper {
 
     private fun mediaType(content: TdApi.MessageContent?): String? = when (content) {
         is TdApi.MessageText, is TdApi.MessageAnimatedEmoji -> null
+        is TdApi.MessageRichMessage -> "rich_message"
         is TdApi.MessagePhoto -> "photo"
         is TdApi.MessageVideo -> "video"
         is TdApi.MessageDocument -> "document"

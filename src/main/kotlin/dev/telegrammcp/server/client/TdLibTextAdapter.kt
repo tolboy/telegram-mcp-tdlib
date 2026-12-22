@@ -4,12 +4,17 @@ import dev.telegrammcp.server.exception.TelegramFeatureException
 import dev.telegrammcp.server.model.*
 import it.tdlight.jni.TdApi
 
-/** A missing first update and an empty set of installed styles are different states. */
+/**
+ * TDLib opens a session by announcing an empty list and only then asks Telegram
+ * for the styles, so an empty first update means "still loading". A list that
+ * becomes empty later stays initialized.
+ */
 class TextStyleState {
     @Volatile private var current = TextStyles(false, emptyList())
 
     fun replace(update: TdApi.UpdateTextCompositionStyles) {
-        current = TextStyles(true, update.styles.orEmpty().map { TextStyle(it.name, it.title) })
+        val styles = update.styles.orEmpty().map { TextStyle(it.name, it.title) }
+        current = TextStyles(current.initialized || styles.isNotEmpty(), styles)
     }
 
     fun snapshot(): TextStyles = current
@@ -69,11 +74,13 @@ internal class TdLibTextAdapter(
     fun translateMessage(chatId: Long, messageId: Long, language: String, tone: String): TextPreview {
         checkChat(chatId)
         val message = request("getMessage", TdApi.GetMessage(chatId, messageId))
-        if (message.content is TdApi.MessageRichMessage) {
+        val source = message.content
+        if (source is TdApi.MessageRichMessage) {
             val rich = request("translateMessageRichMessage",
                 TdApi.TranslateMessageRichMessage(chatId, messageId, language, tone))
             val result = RichMessageRenderer.render(rich, RichMessageRenderer.FULL_LIMIT)
-            return TextPreview(result.text, emptyList(), incomplete = result.incomplete)
+            // TDLib translates the blocks it holds, so a partial source stays partial.
+            return TextPreview(result.text, result.entities, incomplete = result.incomplete || source.message?.isFull != true)
         }
         return request("translateMessageText", TdApi.TranslateMessageText(chatId, messageId, language, tone)).preview()
     }

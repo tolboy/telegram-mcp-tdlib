@@ -116,6 +116,10 @@ class TdLibTextAdapterTest {
         }
         assertFalse(service.listTextStyles().initialized)
         assertFailsWith<TelegramFeatureException> { service.prepareReply(42, "hi", transform) }
+        // TDLib's opening update is empty while it still asks Telegram for the list.
+        styles.replace(TdApi.UpdateTextCompositionStyles(emptyArray()))
+        assertFalse(service.listTextStyles().initialized)
+        styles.replace(update("other"))
         styles.replace(TdApi.UpdateTextCompositionStyles(emptyArray()))
         assertTrue(service.listTextStyles().initialized)
         assertFailsWith<IllegalArgumentException> { service.prepareReply(42, "hi", transform) }
@@ -215,8 +219,93 @@ class TdLibTextAdapterTest {
         }
         assertFalse(service.getRichMessage(42, 77).incomplete)
         assertTrue(TelegramReadRequests.isSafeRead(calls.last()))
-        assertEquals(mapped.text, service.translateMessage(42, 77, "fr", "neutral").text)
+        assertEquals("rich_message", mapped.mediaType)
+        val whole = service.translateMessage(42, 77, "fr", "neutral")
+        assertEquals(mapped.text, whole.text)
+        assertFalse(whole.incomplete)
         assertFalse(TelegramReadRequests.isSafeRead(calls.last()))
+        // Telegram translates only the part it already holds, and marks the result full.
+        message.content = TdApi.MessageRichMessage(TdApi.RichMessage(rich.blocks, false, false))
+        assertTrue(service.translateMessage(42, 77, "fr", "neutral").incomplete)
+    }
+
+    private fun plain(text: String) = TdApi.RichTextPlain(text)
+    private fun render(vararg blocks: TdApi.PageBlock) =
+        RichMessageRenderer.render(TdApi.RichMessage(arrayOf(*blocks), false, true))
+
+    @Test
+    fun `rich text keeps the targets that its visible text hides`() {
+        val result = render(TdApi.PageBlockParagraph(TdApi.RichTexts(arrayOf(
+            plain("🙂 "),
+            TdApi.RichTextUrl().apply { text = plain("docs"); url = "https://example.com/a" },
+            plain(" "),
+            TdApi.RichTextUrl().apply { text = plain("https://same.example"); url = "https://same.example" },
+            plain(" "),
+            TdApi.RichTextMentionName().apply { text = plain("Ann"); userId = 9007199254740993 },
+            plain(" "),
+            TdApi.RichTextDateTime().apply { text = plain("soon"); unixTime = 1800000000 },
+        ))))
+        assertFalse(result.incomplete)
+        assertEquals(listOf(
+            TextSpan(3, 4, "TextUrl", "https://example.com/a"),
+            TextSpan(29, 3, "MentionName", "9007199254740993"),
+            TextSpan(33, 4, "DateTime", "1800000000"),
+        ), result.entities)
+        val oversized = render(TdApi.PageBlockParagraph(
+            TdApi.RichTextUrl().apply { text = plain("x"); url = "https://e.example/" + "a".repeat(5000) }))
+        assertTrue(oversized.incomplete)
+        assertTrue(oversized.entities.isEmpty())
+    }
+
+    @Test
+    fun `table cells stay under their column when cells span rows and columns`() {
+        fun cell(value: String, cols: Int = 1, rows: Int = 1) =
+            TdApi.PageBlockTableCell().apply { text = plain(value); colspan = cols; rowspan = rows }
+        val table = TdApi.PageBlockTable().apply {
+            cells = arrayOf(
+                arrayOf(cell("a", rows = 2), cell("b", cols = 2), cell("c")),
+                arrayOf(cell("d"), cell("e"), cell("f")),
+                arrayOf(cell("g"), cell("h")),
+            )
+        }
+        assertEquals("a\tb\t\tc\n\td\te\tf\ng\th", render(table).text)
+        // A short row does not carry the span of a column it never reached further down.
+        table.cells = arrayOf(arrayOf(cell("a"), cell("b"), cell("c", rows = 2)), arrayOf(cell("x")),
+            arrayOf(cell("d"), cell("e"), cell("f")))
+        assertEquals("a\tb\tc\nx\nd\te\tf", render(table).text)
+        table.cells = arrayOf(arrayOf(cell("a"), cell("b", rows = 4)), arrayOf(cell("c", cols = 2)), arrayOf(cell("d"), cell("e")))
+        assertEquals("a\tb\nc\t\nd\t\te", render(table).text)
+        table.cells = Array(120) { if (it == 0) arrayOf(cell("k", rows = 120), cell("0")) else arrayOf(cell("$it")) }
+        assertTrue(render(table).text.endsWith("\n\t119"))
+        table.cells = arrayOf(arrayOf(cell("a", cols = Int.MAX_VALUE, rows = Int.MAX_VALUE)), arrayOf(cell("b")))
+        assertTrue(render(table).text.length <= 4096)
+    }
+
+    @Test
+    fun `drafts include rich messages`() {
+        respond {
+            assertTrue(it is TdApi.GetChats)
+            TdApi.Chats(1, longArrayOf(5))
+        }
+        chat.id = 5
+        chat.title = "Chat"
+        chat.draftMessage = TdApi.DraftMessage().apply {
+            content = TdApi.DraftMessageContentRichMessage(
+                TdApi.RichMessage(arrayOf(TdApi.PageBlockParagraph(plain("draft body"))), false, true))
+        }
+        assertEquals("draft body", service.getDrafts().single().text)
+    }
+
+    @Test
+    fun `text quota errors explain whether the account or the service is the limit`() {
+        fun code(message: String) = ToolError.from(TelegramApiException(400, message))
+        for (message in listOf("SUMMARY_FLOOD_PREMIUM", "AICOMPOSE_FLOOD_PREMIUM")) {
+            assertEquals("TELEGRAM_PREMIUM_REQUIRED", code(message).code, message)
+        }
+        for (message in listOf("TRANSLATE_REQ_QUOTA_EXCEEDED", "TRANSLATIONS_DISABLED")) {
+            assertEquals("TEXT_PROCESSING_UNAVAILABLE", code(message).code, message)
+            assertFalse(code(message).retryable, message)
+        }
     }
 
     @Test

@@ -1,21 +1,32 @@
 package dev.telegrammcp.server.client
 
 import dev.telegrammcp.server.model.RichMessageText
+import dev.telegrammcp.server.model.TextSpan
 import it.tdlight.jni.TdApi
 
-/** Plain text only. Never dereference an embedded resource or include raw HTML or button actions. */
+/**
+ * Plain text, plus the targets of links, mentions and dates as spans. Never
+ * dereference an embedded resource or include raw HTML or button actions.
+ */
 internal class RichMessageRenderer private constructor(private val limit: Int) {
     companion object {
         const val FULL_LIMIT = 32768
+        private const val MAX_CELL_SPAN = 100
 
         fun render(message: TdApi.RichMessage?, limit: Int = 4096): RichMessageText {
             val renderer = RichMessageRenderer(limit)
             renderer.blocks(message?.blocks, 0)
-            return RichMessageText(renderer.out.toString().trimEnd(), message?.isFull != true || renderer.incomplete)
+            val text = renderer.out.toString().trimEnd()
+            val entities = renderer.spans.mapNotNull { span ->
+                span.copy(length = minOf(span.length, text.length - span.offset)).takeIf { it.length > 0 }
+            }
+            return RichMessageText(text, message?.isFull != true || renderer.incomplete, entities)
         }
     }
 
     private val out = StringBuilder()
+    private val spans = mutableListOf<TextSpan>()
+    private var spanValueBudget = limit
     private var budget = 4096
     private var incomplete = false
 
@@ -80,18 +91,7 @@ internal class RichMessageRenderer private constructor(private val limit: Int) {
                     inline(block.text)
                     credit(block.credit)
                 }
-                is TdApi.PageBlockTable -> {
-                    inline(block.caption)
-                    for (row in block.cells.orEmpty()) {
-                        if (!accept(depth)) return
-                        if (out.isNotEmpty()) append("\n")
-                        for ((i, cell) in row.withIndex()) {
-                            if (!accept(depth)) return
-                            if (i > 0) append("\t")
-                            inline(cell.text)
-                        }
-                    }
-                }
+                is TdApi.PageBlockTable -> table(block, depth)
                 is TdApi.PageBlockPhoto -> media(block.caption)
                 is TdApi.PageBlockAnimation -> media(block.caption)
                 is TdApi.PageBlockAudio -> media(block.caption)
@@ -113,6 +113,37 @@ internal class RichMessageRenderer private constructor(private val limit: Int) {
         }
     }
 
+    /** One tab per column, with empty columns where a cell above or to the left spans into the row. */
+    private fun table(block: TdApi.PageBlockTable, depth: Int) {
+        inline(block.caption)
+        val coveredUntilRow = HashMap<Int, Long>()
+        for ((rowIndex, row) in block.cells.orEmpty().withIndex()) {
+            if (!accept(depth)) return
+            if (out.isNotEmpty()) append("\n")
+            var column = 0
+            fun skipCovered() {
+                while ((coveredUntilRow[column] ?: 0) > rowIndex && accept(depth)) {
+                    if (column > 0) append("\t")
+                    column++
+                }
+            }
+            for (cell in row) {
+                skipCovered()
+                if (!accept(depth)) return
+                if (column > 0) append("\t")
+                inline(cell.text)
+                // The author picks these numbers, so they are bounded like everything else.
+                repeat(cell.colspan.coerceIn(1, MAX_CELL_SPAN)) { index ->
+                    if (index > 0) append("\t")
+                    val until = rowIndex.toLong() + cell.rowspan.coerceAtLeast(1)
+                    coveredUntilRow[column] = maxOf(coveredUntilRow[column] ?: 0, until)
+                    column++
+                }
+            }
+            skipCovered()
+        }
+    }
+
     private fun credit(value: TdApi.RichText?) {
         if (value != null) {
             append("\n")
@@ -124,6 +155,19 @@ internal class RichMessageRenderer private constructor(private val limit: Int) {
         incomplete = true
         inline(caption?.text)
         credit(caption?.credit)
+    }
+
+    /** Keeps what the visible text does not show; the same type names as ordinary message entities. */
+    private fun span(text: TdApi.RichText?, depth: Int, type: String, value: String?) {
+        val start = out.length
+        inline(text, depth + 1)
+        if (value.isNullOrEmpty() || out.length == start || out.substring(start) == value) return
+        if (value.length > spanValueBudget) {
+            incomplete = true
+            return
+        }
+        spanValueBudget -= value.length
+        spans += TextSpan(start, out.length - start, type, value)
     }
 
     private fun inline(value: TdApi.RichText?, depth: Int = 0) {
@@ -148,7 +192,7 @@ internal class RichMessageRenderer private constructor(private val limit: Int) {
             is TdApi.RichTextSubscript -> inline(value.text, depth + 1)
             is TdApi.RichTextSuperscript -> inline(value.text, depth + 1)
             is TdApi.RichTextMarked -> inline(value.text, depth + 1)
-            is TdApi.RichTextDateTime -> inline(value.text, depth + 1)
+            is TdApi.RichTextDateTime -> span(value.text, depth, "DateTime", value.unixTime.toString())
             is TdApi.RichTextMention -> inline(value.text, depth + 1)
             is TdApi.RichTextHashtag -> inline(value.text, depth + 1)
             is TdApi.RichTextCashtag -> inline(value.text, depth + 1)
@@ -156,8 +200,8 @@ internal class RichMessageRenderer private constructor(private val limit: Int) {
             is TdApi.RichTextTonAddress -> inline(value.text, depth + 1)
             is TdApi.RichTextBotCommand -> inline(value.text, depth + 1)
             is TdApi.RichTextFixed -> inline(value.text, depth + 1)
-            is TdApi.RichTextMentionName -> inline(value.text, depth + 1)
-            is TdApi.RichTextUrl -> inline(value.text, depth + 1)
+            is TdApi.RichTextMentionName -> span(value.text, depth, "MentionName", value.userId.toString())
+            is TdApi.RichTextUrl -> span(value.text, depth, "TextUrl", value.url)
             is TdApi.RichTextEmailAddress -> inline(value.text, depth + 1)
             is TdApi.RichTextPhoneNumber -> inline(value.text, depth + 1)
             is TdApi.RichTextDiff -> inline(value.text, depth + 1)

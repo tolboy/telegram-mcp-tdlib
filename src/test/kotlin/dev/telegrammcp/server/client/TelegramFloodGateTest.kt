@@ -123,6 +123,10 @@ class TelegramFloodGateTest {
         assertEquals("method JoinChatByInviteLink", TelegramFloodGate.scopeOf(TdApi.JoinChatByInviteLink("https://t.me/+x")))
         assertEquals("method AddChatMember", TelegramFloodGate.scopeOf(TdApi.AddChatMember(5, 1, 0)))
         assertEquals("method AddChatMembers", TelegramFloodGate.scopeOf(TdApi.AddChatMembers(5, longArrayOf(1))))
+        for (request in listOf(TdApi.TranslateMessageText().apply { chatId = 5 },
+            TdApi.TranslateMessageRichMessage().apply { chatId = 5 }, TdApi.SummarizeMessage().apply { chatId = 5 })) {
+            assertEquals("method ${request.javaClass.simpleName}", TelegramFloodGate.scopeOf(request))
+        }
         assertEquals("method DownloadFile file 7", TelegramFloodGate.scopeOf(TdApi.DownloadFile(7, 1, 0, 0, true)))
         assertEquals("method DownloadFile file 8", TelegramFloodGate.scopeOf(TdApi.DownloadFile(8, 1, 0, 0, true)))
     }

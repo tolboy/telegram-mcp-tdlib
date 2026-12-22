@@ -26,7 +26,12 @@ sealed interface ReplyTransform {
     data class Compose(val style: String, val language: String, val addEmojis: Boolean) : ReplyTransform
 }
 
-data class RichMessageText(val text: String, val incomplete: Boolean)
+data class RichMessageText(
+    val text: String,
+    val incomplete: Boolean,
+    /** Links, mentions and dates whose target the visible text does not show. */
+    val entities: List<TextSpan> = emptyList(),
+)
 
 data class TelegramCapabilities(
     val accountType: String,

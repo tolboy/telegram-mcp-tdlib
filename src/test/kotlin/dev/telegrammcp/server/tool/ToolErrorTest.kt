@@ -26,6 +26,14 @@ class ToolErrorTest {
     }
 
     @Test
+    fun `a timed-out preview is not described as a write`() {
+        val timeout = ToolError.from(dev.telegrammcp.server.exception.TelegramTimeoutException("FixTextWithAi",
+            dev.telegrammcp.server.exception.TelegramTimeoutException.Reason.REQUEST_TIMEOUT, true, false, 30_000))
+        assertFalse(timeout.retryable)
+        assertTrue(timeout.next_action.orEmpty().contains("Nothing was posted"))
+    }
+
+    @Test
     fun `retry delay rounds up and unknown daily delays do not invite retries`() {
         val limited = ToolError.from(AntiSpamException("send_message", "window", 1001))
         assertEquals(2L, limited.retry_after_seconds)

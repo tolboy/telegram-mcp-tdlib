@@ -33,7 +33,7 @@ private object TextInputs {
         "tone" to mapOf("type" to "string", "enum" to tones, "description" to "Optional translation or summary tone, defaults to neutral"),
     )
     val reply = chat + translation + mapOf(
-        "text" to mapOf("type" to "string", "minLength" to 1, "description" to "Text for Telegram to process"),
+        "text" to mapOf("type" to "string", "minLength" to 1, "description" to "Text for Telegram to process (max 4096 characters)"),
         "parse_mode" to mapOf("type" to "string", "enum" to listOf("plain", "html", "markdown")),
         "action" to mapOf("type" to "string", "enum" to listOf("translate", "fix", "compose")),
         "style_name" to mapOf("type" to "string", "description" to "Exact name from list_text_styles, for compose"),

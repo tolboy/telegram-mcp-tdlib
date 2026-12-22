@@ -47,6 +47,7 @@ internal object TelegramReadRequests {
         TdApi.GetMessages::class.java,
         TdApi.GetSupergroup::class.java,
         TdApi.GetSupergroupFullInfo::class.java,
+        TdApi.GetSupergroupMembers::class.java,
         TdApi.GetUser::class.java,
         TdApi.GetUserFullInfo::class.java,
         TdApi.GetUserPrivacySettingRules::class.java,

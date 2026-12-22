@@ -43,7 +43,31 @@ class ValidateWidgetTool(
 
 /** Static checks only. Telegram performs the authoritative validation. */
 internal object WidgetValidator {
-    private val network = Regex("""(?i)\b(?:fetch\s*\(|XMLHttpRequest|WebSocket)|(?:https?:)?//[a-z0-9]""")
+    // Calls that throw in Telegram's sandbox and resources it never loads. Plain
+    // addresses are fine: openLink, SVG namespaces and comments contain them too.
+    private val network = listOf(
+        """(?i)\b(?:fetch|importScripts|sendBeacon)\s*\(""",
+        """\b(?:XMLHttpRequest|WebSocket|EventSource|RTCPeerConnection|SharedWorker)\b""",
+        """\bnew\s+[\w.]*\bWorker\b""",
+        // Possessive whitespace: the check after it reads the same run again.
+        """(?i)<[a-z][^<>]*\s(?:src|srcset|poster)\s*+=\s*+(?!["']?\s*+(?:data:|blob:|#))["']?[^\s"'>]""",
+        """(?i)<(?:link|image|use)\b[^<>]*\s(?:xlink:)?href\s*+=\s*+(?!["']?\s*+(?:data:|blob:|#))["']?[^\s"'>]""",
+        """\burl\(\s*+(?!["']?\s*+(?:data:|blob:|#))["']?[^\s"')]""",
+        """(?i)@import\b""",
+        """\bimport(?:\s*+[("']|(?:\s++\w|\s*+[*{])[^;'"<>]{0,500}\bfrom\s*+["'])""",
+        """\bexport\s*+[*{][^;'"<>]{0,500}\bfrom\s*+["']""",
+        """$ASSIGNED_SOURCE["'`](?!data:|blob:|#|["'`]|\$\{)""",
+    ).map(::Regex)
+
+    // A source taken from a variable loads something only if the page also names a remote address.
+    private val assignedSource = Regex("""$ASSIGNED_SOURCE(?!=)""")
+    private val remoteAddress = Regex("""(?i)["'`](?:https?:|wss?:)?//[a-z0-9]""")
+    private const val SVG_NAMESPACE = "http://www.w3.org/"
+    private const val ASSIGNED_SOURCE =
+        """(?:\.(?:src|srcset|poster)\s*+=\s*+|\bsetAttribute\s*+\(\s*+["'](?:src|srcset|poster)["']\s*+,\s*+)"""
+
+    private fun mayUseNetwork(html: String): Boolean = network.any { it.containsMatchIn(html) } ||
+        assignedSource.containsMatchIn(html) && remoteAddress.containsMatchIn(html.replace(SVG_NAMESPACE, ""))
 
     fun validate(args: Map<String, Any>): WidgetValidation {
         val errors = mutableListOf<String>()
@@ -72,7 +96,7 @@ internal object WidgetValidator {
             if ((ToolNumbers.optionalInt(args, field) ?: 0) < 0) errors += "$field must be non-negative"
         }
         if (publicBytes > 0) warnings += "Public state can be shared. Keep private data out of public_data."
-        if (network.containsMatchIn(html)) warnings += "Possible external resource or network call. Widgets run offline."
+        if (compressed != null && mayUseNetwork(html)) warnings += "Possible external resource or network call. Widgets run offline."
         return WidgetValidation(errors.isEmpty(), bytes.size, compressed, publicBytes, chatBytes, errors, warnings)
     }
 

@@ -56,6 +56,31 @@ class ValidateWidgetToolTest {
         assertFalse(validate("x", "chat_data" to "\u0000").valid)
         val html = "<script>fetch('https://example.invalid/private')</script>"
         assertTrue(validate(html).warnings.isNotEmpty())
+        for (blocked in listOf("<script src=\"app.js\"></script>", "<img src='logo.png'>", "<script>new EventSource('/x')</script>",
+            "<script>importScripts('a.js')</script>", "<script type=module>import * as T from 'https://e.example/t'</script>",
+            "<script type=module>import './a.js'</script>", "<script type=module>export {a} from './a.js'</script>",
+            "<script>const i=new Image();i.src='https://e.example/x.png'</script>",
+            "<script>i.setAttribute('src', '/x.png')</script>", "<script>new window.WebSocket(u)</script>", "<style>a{background:url(x.png)}</style>")) {
+            assertTrue(validate(blocked).warnings.isNotEmpty(), blocked)
+        }
+        for (allowed in listOf("<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>", "<script>//draw</script>",
+            "<button onclick=\"TelegramWidget.openLink('https://example.com/a')\">x</button>", "<img src=\"data:image/png;base64,//8=\">")) {
+            assertTrue(validate(allowed).warnings.isEmpty(), allowed)
+        }
+        assertTrue(validate("<script>i.src='data:image/png;base64,AA';if(i.src=='x')important='y'</script>").warnings.isEmpty())
+        // Long repetitive input must not exhaust the stack of the pattern matcher.
+        for (unit in listOf("a.", "import a ", "<a ", "export {")) assertTrue(validate("new " + unit.repeat(3500)).valid)
+        org.junit.jupiter.api.assertTimeoutPreemptively(java.time.Duration.ofSeconds(5)) {
+            for (start in listOf("<a src=", "<a src", "<use href=", "url(", "i.src=", "import", "import a", "export", "new", "setAttribute(")) {
+                assertTrue(validate(start + " ".repeat(32700)).valid, start)
+            }
+        }
+        for (allowed in listOf("<p>This is important news from \"Telegram\"</p>", "<script>i.src='';j.src=`\${uri}`;k.src=u</script>",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg><script>i.src=c.toDataURL()</script>")) {
+            assertTrue(validate(allowed).warnings.isEmpty(), allowed)
+        }
+        for (blocked in listOf("<script>const u='https://e.example/x.png';i.src=u</script>",
+            "<script>const X=window.WebSocket;new X(u)</script>")) assertTrue(validate(blocked).warnings.isNotEmpty(), blocked)
         val tool = ValidateWidgetTool(jacksonObjectMapper(), SimpleMeterRegistry(), mockk(relaxed = true))
         val result = tool.executeChecked(mockk(), mapOf("html" to html))
         assertFalse(result.isError)
