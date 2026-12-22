@@ -5,6 +5,10 @@ Notable changes to Telegram MCP Server are documented here. The project follows
 
 ## Unreleased
 
+- Dependency upgrade: tdlight=3.5.9+td.1.8.68 mcp-sdk=2.2.1. Spring Boot 4.2.0,
+  Spring AI MCP 2.1.0, and MCP Java SDK 2.2.1 (tools-list filter race fix and
+  dependency patches). The server stays on the legacy MCP server API and Kotlin
+  remains on 2.4.21 until CodeQL ships 2.5.0 support.
 - Dependency upgrade: tdlight=3.5.9+td.1.8.68 mcp-sdk=2.2.0. The server stays on
   the legacy (2025-era) MCP server API, which 2.2.0 leaves unchanged; the new
   2026-07-28 stateless API is not used. The compile produces no new deprecation
