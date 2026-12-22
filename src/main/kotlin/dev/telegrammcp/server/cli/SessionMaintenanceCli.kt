@@ -1,32 +1,58 @@
 package dev.telegrammcp.server.cli
 
 import dev.telegrammcp.server.client.AccountCheckRecord
+import kotlin.system.exitProcess
 
 /** Command-line entry point for offline-safe TDLib session inspection. */
 object SessionMaintenanceCli {
+    private data class ClearRequest(val account: String, val confirmed: Boolean, val keepBackup: Boolean)
+
     fun tryRun(args: Array<String>): Boolean {
         if (args.firstOrNull() != "session") return false
         val command = args.getOrNull(1) ?: "help"
-        val maintenance = SessionMaintenance.fromEnvironment()
+        if (command == "doctor" || command == "logout") TelegramMcpCli.usage {
+            require(args.size == 2) { "session $command takes no arguments" }
+        }
         when (command) {
-            "doctor" -> printDoctor(maintenance.doctor())
+            "doctor" -> maintain { printDoctor(it.doctor()) }
             "clear" -> {
-                val accountIndex = args.indexOf("--account")
-                val account = args.getOrNull(accountIndex + 1)?.takeIf { accountIndex >= 2 && !it.startsWith("--") }
-                    ?: error("session clear requires --account <label>")
-                val flags = args.drop(2).filterIndexed { index, _ -> index + 2 !in accountIndex..accountIndex + 1 }
-                require(flags.all { it == "--yes" || it == "--no-backup" }) {
-                    "session clear accepts only --account <label>, --yes and --no-backup"
+                val request = TelegramMcpCli.usage { parseClear(args) }
+                maintain {
+                    val result = it.clear(request.account, request.confirmed, request.keepBackup)
+                    println("${result.message}: account=${result.label}, directory=${result.databaseDirectory}, deleted=${result.deleted}")
                 }
-                val result = maintenance.clear(account, "--yes" in flags, keepBackup = "--no-backup" !in flags)
-                println("${result.message}: account=${result.label}, directory=${result.databaseDirectory}, deleted=${result.deleted}")
             }
-            "logout" -> println(maintenance.doctor().logoutInstruction)
+            "logout" -> maintain { println(it.doctor().logoutInstruction) }
             "help", "--help", "-h" -> printUsage()
-            else -> error("Unknown session command '$command'. Use 'session help'.")
+            else -> TelegramMcpCli.usage { error("Unknown session command '$command'. Use 'session help'.") }
         }
         return true
     }
+
+    private fun parseClear(args: Array<String>): ClearRequest {
+        val accountIndex = args.indexOf("--account")
+        val account = args.getOrNull(accountIndex + 1)?.takeIf { accountIndex >= 2 && !it.startsWith("--") }
+            ?: error("session clear requires --account <label>")
+        val flags = args.drop(2).filterIndexed { index, _ -> index + 2 !in accountIndex..accountIndex + 1 }
+        require(flags.all { it == "--yes" || it == "--no-backup" }) {
+            "session clear accepts only --account <label>, --yes and --no-backup"
+        }
+        return ClearRequest(account, "--yes" in flags, "--no-backup" !in flags)
+    }
+
+    /** Refusals name what to do next. The causes stay, because they name the file the system refused to touch. */
+    private fun maintain(action: (SessionMaintenance) -> Unit) = try {
+        action(SessionMaintenance.fromEnvironment())
+    } catch (failure: Exception) {
+        System.err.println("error: ${failure.message ?: failure.javaClass.simpleName}")
+        generateSequence<Throwable>(failure) { it.cause }.take(5).forEach { error ->
+            if (error !== failure) System.err.println("  caused by: $error")
+            error.suppressed.forEach { System.err.println("  also failed: $it") }
+        }
+        exitProcess(FAILURE_EXIT_CODE)
+    }
+
+    private const val FAILURE_EXIT_CODE = 1
 
     private fun printDoctor(report: SessionDoctorReport) {
         println("Telegram MCP session doctor")
@@ -42,6 +68,7 @@ object SessionMaintenanceCli {
                 println("  staged_directory=$staged (requires manual recovery; stop the owner first)")
             }
         }
+        println("login=not checked with Telegram; account_check shows the last sign-in this server recorded, if any")
         println("logout=${report.logoutInstruction}")
         println("clear=${report.clearInstruction}")
     }

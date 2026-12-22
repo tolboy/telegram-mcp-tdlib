@@ -32,6 +32,18 @@ class TelegramMcpCliTest {
     }
 
     @Test
+    fun `a mistyped server argument is refused instead of being ignored by Spring`() {
+        for (arguments in listOf(listOf("stdio"), listOf("--transprot", "stdio"), listOf("--transprot"), listOf("-x"))) {
+            assertFailsWith<IllegalArgumentException>(arguments.toString()) {
+                TelegramMcpCli.resolveServerInvocation(arguments, null)
+            }
+        }
+        assertEquals(TelegramMcpCli.Transport.HTTP, TelegramMcpCli.resolveServerInvocation(emptyList(), " ").transport)
+        val spring = listOf("--debug", "--server.port=1", "--spring.main.lazy-initialization", "--daemon.instance=a b")
+        assertEquals(spring, TelegramMcpCli.resolveServerInvocation(spring, null).remaining)
+    }
+
+    @Test
     fun `unknown transport fails closed`() {
         assertFailsWith<IllegalStateException> {
             TelegramMcpCli.resolveServerInvocation(listOf("--transport=websocket"), null)

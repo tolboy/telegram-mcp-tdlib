@@ -43,11 +43,30 @@ class ClientConfigPrinterTest {
                         root[client.rootKey()] as Map<*, *>
                     }
                     assertTrue(
-                        container.containsKey("telegram"),
+                        container.containsKey(if (client == ClientConfigPrinter.Client.DICTATOR) "telegram_inbox" else "telegram"),
                         "${client.id} (docker=$image, readOnly=$readOnly) must define the server entry",
                     )
                 }
             }
+        }
+    }
+
+    @Test
+    fun `dictator config isolates read only inbox and rejects discarded HTTP headers`() {
+        val args = listOf("--client", "dictator")
+        fun env(extra: List<String>): Map<*, *> {
+            val root = parse(TelegramMcpCli.resolveConfigOptions(args + extra))
+            val entry = (root["mcpServers"] as Map<*, *>)["telegram_inbox"] as Map<*, *>
+            assertEquals(listOf("serve", "--transport", "stdio"), entry["args"])
+            return entry["env"] as Map<*, *>
+        }
+        val reader = env(emptyList())
+        assertEquals("true", reader["MCP_READ_ONLY"])
+        assertEquals("reader", reader["MCP_TOOL_PROFILE"])
+        assertEquals("_manifest,get_me,inbox_snapshot,conversation_bundle,changes_since", reader["MCP_TOOL_ALLOW"])
+        assertFalse(env(listOf("--profile", "inbox")).containsKey("MCP_TOOL_ALLOW"))
+        kotlin.test.assertFailsWith<IllegalArgumentException> {
+            TelegramMcpCli.resolveConfigOptions(args + listOf("--http", "default"))
         }
     }
 

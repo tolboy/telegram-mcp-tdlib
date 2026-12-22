@@ -100,7 +100,7 @@ class SendFileToolTest {
             (secondArg<Any>() as (Path) -> Any?).invoke(Path.of("/data/example.jpg"))
         }
         every {
-            telegramClient.sendFile(42L, "/data/example.jpg", "Example", 123L, AlbumItemType.PHOTO)
+            telegramClient.sendFile(42L, Path.of("/data/example.jpg").toString(), "Example", 123L, AlbumItemType.PHOTO)
         } returns photo
 
         val result = tool.executeChecked(

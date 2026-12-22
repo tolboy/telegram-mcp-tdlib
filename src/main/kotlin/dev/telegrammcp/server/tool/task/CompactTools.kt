@@ -82,7 +82,8 @@ class ConversationBundleTool(private val client: TelegramClientService, private 
         for (message in raw.filter { cursor == 0L || it.messageId < cursor }.distinctBy { it.messageId }.sortedByDescending(TelegramMessage::messageId)) {
             var text = message.text?.take(500)
             var candidate = CompactMessage(message.messageId, message.senderName.take(80), text, message.mediaType?.take(40),
-                text != message.text || message.senderName.length > 80 || (message.mediaType?.length ?: 0) > 40)
+                text != message.text || message.richTextIncomplete == true ||
+                    message.senderName.length > 80 || (message.mediaType?.length ?: 0) > 40)
             var next = result.copy(messages = rows + candidate, nextMessageId = message.messageId)
             while (jsonSize(next, mapper) > budget && !text.isNullOrEmpty()) {
                 text = text.take(text.length / 2)

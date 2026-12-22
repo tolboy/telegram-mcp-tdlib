@@ -7,6 +7,7 @@ import dev.telegrammcp.server.auth.AuthState
 import dev.telegrammcp.server.auth.TelegramAuthStateHolder
 import dev.telegrammcp.server.auth.TelegramAuthOrchestrator
 import dev.telegrammcp.server.client.TelegramAccountRegistry
+import dev.telegrammcp.server.runtime.PACKAGED_CONFIG_ONLY
 import dev.telegrammcp.server.runtime.ServerShutdown
 import dev.telegrammcp.server.runtime.installSignalShutdownHook
 import dev.telegrammcp.server.runtime.installStdinCloseWatcher
@@ -25,6 +26,9 @@ import kotlin.system.exitProcess
 
 /** Stable command line shared by the JAR and runtime-inclusive launchers. */
 object TelegramMcpCli {
+
+    /** `--name=value`, or a bare switch that is either dotted or one of Spring Boot's own two. */
+    private val SPRING_OPTION = Regex("--(?:[^=\\s]+=.*|[^=\\s.]+\\.[^=\\s]+|debug|trace)", RegexOption.DOT_MATCHES_ALL)
 
     fun run(args: Array<String>): Boolean {
         val command = args.firstOrNull()
@@ -50,11 +54,7 @@ object TelegramMcpCli {
                 true
             }
             "config" -> {
-                try {
-                    printClientConfig(args.drop(1))
-                } catch (invalid: IllegalArgumentException) {
-                    failUsage(invalid.message)
-                }
+                usage { printClientConfig(args.drop(1)) }
                 true
             }
             "version", "--version", "-V" -> {
@@ -65,7 +65,13 @@ object TelegramMcpCli {
                 printUsage()
                 true
             }
-            else -> false
+            // Options may stand without `serve`. Anything else is a mistyped command,
+            // which must not start a server that takes the session lock.
+            else -> {
+                if (!command.startsWith("-")) failUsage("Unknown command '$command'")
+                runServer(args.toList())
+                true
+            }
         }
     }
 
@@ -81,12 +87,18 @@ object TelegramMcpCli {
         exitProcess(USAGE_EXIT_CODE)
     }
 
+    /** For argument parsing only, so a failure of the command itself is not reported as wrong usage. */
+    internal fun <T> usage(parse: () -> T): T = try {
+        parse()
+    } catch (invalid: IllegalArgumentException) {
+        failUsage(invalid.message)
+    } catch (invalid: IllegalStateException) {
+        // An unknown --client and an option without its value.
+        failUsage(invalid.message)
+    }
+
     private fun runServer(arguments: List<String>) {
-        val invocation = try {
-            resolveServerInvocation(arguments, System.getenv("MCP_TRANSPORT"))
-        } catch (invalid: IllegalStateException) {
-            failUsage(invalid.message)
-        }
+        val invocation = usage { resolveServerInvocation(arguments, System.getenv("MCP_TRANSPORT")) }
         // Termination belongs to ServerShutdown alone; Spring's late hook
         // registration would fail if a signal lands during startup.
         val builder = serverApplicationBuilder(TelegramMcpApplication::class.java)
@@ -124,8 +136,14 @@ object TelegramMcpCli {
         environmentTransport: String?,
     ): ServerInvocation {
         val parsed = extractOption(arguments, "--transport")
+        val unknown = parsed.remaining.filterNot(SPRING_OPTION::matches)
+        require(unknown.isEmpty()) {
+            "Unknown server argument(s): ${unknown.joinToString(" ")}. Spring options take the form --name=value"
+        }
         return ServerInvocation(
-            transport = normalizeTransport(parsed.value ?: environmentTransport ?: "streamable-http"),
+            transport = normalizeTransport(
+                parsed.value ?: environmentTransport?.takeIf(String::isNotBlank) ?: "streamable-http",
+            ),
             remaining = parsed.remaining,
         )
     }
@@ -153,6 +171,9 @@ object TelegramMcpCli {
         ) {
             "--http cannot be combined with --writes, --profile, or --api-id; configure the tool surface " +
                 "and Telegram credentials on the running daemon instead."
+        }
+        require(httpOption.value == null || client != ClientConfigPrinter.Client.DICTATOR) {
+            "Dictator's JSON importer does not retain HTTP authorization headers. Omit --http to generate STDIO config."
         }
         require(httpOption.value == null || client != ClientConfigPrinter.Client.CLAUDE) {
             "--client claude cannot emit an HTTP entry. In Claude Desktop, add the daemon under " +
@@ -220,7 +241,9 @@ object TelegramMcpCli {
         ClientConfigPrinter.notes(options).forEach { note -> stderr("# $note") }
     }
 
-    private fun runAuthWizard(arguments: List<String>) {
+    private data class AuthInvocation(val account: String, val method: String, val noBrowser: Boolean)
+
+    private fun resolveAuthInvocation(arguments: List<String>): AuthInvocation {
         val accountOption = extractOption(arguments, "--account")
         val methodOption = extractOption(accountOption.remaining, "--method")
         val noBrowser = "--no-browser" in methodOption.remaining
@@ -232,28 +255,18 @@ object TelegramMcpCli {
         val account = TelegramAccountRegistry.normalizeLabel(accountOption.value ?: "default")
         val method = (methodOption.value ?: "qr").lowercase()
         require(method in setOf("qr", "phone")) { "--method must be qr or phone" }
+        return AuthInvocation(account, method, noBrowser)
+    }
 
+    private fun runAuthWizard(arguments: List<String>) {
+        val (account, method, noBrowser) = usage { resolveAuthInvocation(arguments) }
         val port = ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress()).use { it.localPort }
         val nonce = randomNonce()
         val context = SpringApplicationBuilder(TelegramMcpApplication::class.java)
             .web(WebApplicationType.SERVLET)
             .profiles("auth-wizard")
-            .properties(
-                "server.address=127.0.0.1",
-                "server.port=$port",
-                "spring.ai.mcp.server.enabled=false",
-                "management.endpoints.enabled-by-default=false",
-                "auth-wizard.enabled=true",
-                "auth-wizard.nonce=$nonce",
-                "auth-wizard.account-label=$account",
-                "auth-wizard.method=$method",
-            )
-            .run(
-                "--mcp.security.mode=api-key",
-                "--mcp.security.oauth.issuer-uri=",
-                "--mcp.security.oauth.jwk-set-uri=",
-                "--mcp.security.oauth.resource-uri=",
-            )
+            .properties(PACKAGED_CONFIG_ONLY)
+            .run(*authWizardArguments(port, nonce, account, method))
 
         val url = URI("http://127.0.0.1:$port/setup?nonce=$nonce")
         println("Account: $account; method: $method")
@@ -265,6 +278,25 @@ object TelegramMcpCli {
             waitForCompletion(context)
         }
     }
+
+    /**
+     * Arguments, not default properties: application.yml sets the address and
+     * port too and would win, leaving the printed URL without a listener.
+     */
+    internal fun authWizardArguments(port: Int, nonce: String, account: String, method: String): Array<String> = arrayOf(
+        "--server.address=127.0.0.1",
+        "--server.port=$port",
+        "--spring.ai.mcp.server.enabled=false",
+        "--management.endpoints.enabled-by-default=false",
+        "--auth-wizard.enabled=true",
+        "--auth-wizard.nonce=$nonce",
+        "--auth-wizard.account-label=$account",
+        "--auth-wizard.method=$method",
+        "--mcp.security.mode=api-key",
+        "--mcp.security.oauth.issuer-uri=",
+        "--mcp.security.oauth.jwk-set-uri=",
+        "--mcp.security.oauth.resource-uri=",
+    )
 
     private fun runConsoleAuth(context: ConfigurableApplicationContext, method: String) {
         val orchestrator = context.getBean(TelegramAuthOrchestrator::class.java)
@@ -488,7 +520,7 @@ object TelegramMcpCli {
         println("Usage:")
         println("  telegram-mcp serve [--transport streamable-http|stdio] [Spring options]")
         println("  telegram-mcp auth [--account <label>] [--method qr|phone] [--no-browser]")
-        println("  telegram-mcp config [--client claude|claude-code|cursor|vscode|codex] [--profile <name>]")
+        println("  telegram-mcp config [--client claude|claude-code|cursor|vscode|codex|dictator] [--profile <name>]")
         println("                      [--writes] [--api-id <id>] [--docker default|<image>]")
         println("                      [--http default|<url>]")
         println("  telegram-mcp session <doctor|logout|clear> [options]")

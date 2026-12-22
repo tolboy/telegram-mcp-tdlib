@@ -72,7 +72,7 @@ class EditChatPhotoTool(
 
             guardrailService.validateChatAccess(chatId)
 
-            log.withTool(TOOL_NAME).info("Setting chat photo for {} from '{}'", chatId, rawPath)
+            log.withTool(TOOL_NAME).info("Setting chat photo for {}", chatId)
             fileSecurityService.withStagedUpload(rawPath) { staged ->
                 telegramClient.setChatPhoto(chatId, staged.toString())
             }

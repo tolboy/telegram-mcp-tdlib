@@ -1,5 +1,50 @@
 # MCP Client Compatibility
 
+## Dictator for macOS
+
+Authorize the local server with `telegram-mcp auth` first. Import the JSON
+printed by the following command as an external MCP server in Dictator.
+
+```bash
+telegram-mcp config --client dictator --api-id 123456
+```
+
+Replace the example API ID and hash file path with the settings used for
+that login. Set an absolute executable path if the launcher is outside the
+Mac app's PATH. The generated entry looks like this.
+
+```json
+{
+  "mcpServers": {
+    "telegram_inbox": {
+      "command": "telegram-mcp",
+      "args": ["serve", "--transport", "stdio"],
+      "env": {
+        "TDLIB_API_ID": "123456",
+        "TDLIB_API_HASH_FILE": "/absolute/path/to/telegram-api-hash",
+        "MCP_TOOL_PROFILE": "reader",
+        "MCP_READ_ONLY": "true",
+        "MCP_TOOL_ALLOW": "_manifest,get_me,inbox_snapshot,conversation_bundle,changes_since"
+      }
+    }
+  }
+}
+```
+
+The server owns an independent TDLib session. Configure [chat grants](PERMISSIONS.md)
+for `stdio` separately. Chat-only grants can hide account-wide tools. For
+[Telegram text previews](TELEGRAM_TEXT.md) use a separate reviewed allow-list.
+The Dictator JSON importer reads command, args and env, but does not import
+HTTP authorization headers. The generator therefore supports local STDIO for
+this client. Only one local process can own a given session.
+
+Run `python3 scripts/dictator-stdio-smoke.py --jar /path/to/telegram-mcp-server.jar`
+to exercise the generated preset with the Dictator handshake (`2024-11-05`),
+listing, manifest and denied send without Telegram credentials. This simulates
+the wire protocol. Verify the Mac import and access to a permitted chat separately.
+
+## Transport and schema compatibility
+
 The server supports local STDIO and a standards-based Streamable HTTP endpoint:
 `POST /mcp`.
 It implements the MCP `2025-06-18` lifecycle and requires `Mcp-Session-Id`

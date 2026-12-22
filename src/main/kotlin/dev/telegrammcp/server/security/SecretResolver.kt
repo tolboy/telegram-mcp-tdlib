@@ -3,6 +3,7 @@ package dev.telegrammcp.server.security
 import dev.telegrammcp.server.service.PlatformPaths
 import org.slf4j.LoggerFactory
 import org.springframework.stereotype.Component
+import java.nio.charset.CharacterCodingException
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -59,7 +60,15 @@ class SecretResolver(
 
         // A final line break is customary for Docker/Kubernetes secret mounts;
         // it is not part of the credential. Other whitespace is retained.
-        return Files.readString(path, StandardCharsets.UTF_8).removeSuffix("\r\n").removeSuffix("\n")
+        val text = try {
+            Files.readString(path, StandardCharsets.UTF_8)
+        } catch (_: CharacterCodingException) {
+            null
+        }
+        // Windows PowerShell 5 writes UTF-16 from `>` and a byte order mark from
+        // `Set-Content -Encoding UTF8`; both would only surface as a refused credential.
+        require(text != null && '\u0000' !in text) { "$settingName secret file must be plain UTF-8 text" }
+        return text.removePrefix("\uFEFF").removeSuffix("\r\n").removeSuffix("\n")
     }
 
     private fun warnOnSharedRead(path: Path, settingName: String) {

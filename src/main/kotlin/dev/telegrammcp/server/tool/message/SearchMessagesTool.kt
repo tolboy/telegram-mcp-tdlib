@@ -66,7 +66,7 @@ class SearchMessagesTool(
             },
             "offset": {
               "type": "integer",
-              "description": "Pagination offset message ID (default 0)"
+              "description": "message_id of the last result already received, to continue with older matches (default 0: newest)"
             }
           },
           "required": ["chat_id", "query"]
@@ -98,7 +98,7 @@ class SearchMessagesTool(
             val offset = extractOffset(arguments)
 
             log.withTool(TOOL_NAME).info(
-                "Searching '{}' in chat {} (offset={}, limit={})", query, chatId, offset, limit,
+                "Searching chat {} ({} characters, offset={}, limit={})", chatId, query.length, offset, limit,
             )
 
             guardrailService.validateInput(query)

@@ -85,7 +85,7 @@ class ListTopicsTool(
 
             guardrailService.validateChatAccess(chatId)
             log.withTool(TOOL_NAME).info(
-                "Listing forum topics in chat {} (query='{}', limit={})", chatId, query, limit,
+                "Listing forum topics in chat {} (filtered={}, limit={})", chatId, !query.isNullOrEmpty(), limit,
             )
             telegramClient.listForumTopics(chatId, query, limit)
         }

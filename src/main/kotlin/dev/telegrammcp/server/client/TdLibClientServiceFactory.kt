@@ -6,6 +6,7 @@ import io.github.resilience4j.ratelimiter.RateLimiter
 import io.micrometer.core.instrument.MeterRegistry
 import it.tdlight.client.SimpleTelegramClient
 import it.tdlight.client.SimpleTelegramClientBuilder
+import it.tdlight.jni.TdApi
 import org.springframework.stereotype.Component
 
 /**
@@ -24,8 +25,13 @@ class TdLibClientServiceFactory(
     private val meterRegistry: MeterRegistry,
 ) {
     /** Feeds the connection state of the client built from [builder] into [account]'s health. */
-    fun attach(builder: SimpleTelegramClientBuilder, account: String) {
+    fun attach(builder: SimpleTelegramClientBuilder, account: String): TextStyleState {
         connectionStates.attach(builder, account)
+        // Keep the snapshot with the builder. A late update from a previous login
+        // can then only touch the retired service, even if its label is reused.
+        val styles = TextStyleState()
+        builder.addUpdateHandler(TdApi.UpdateTextCompositionStyles::class.java, styles::replace)
+        return styles
     }
 
     /** Forgets [account]'s connection state; call it when the account's client closes. */
@@ -43,6 +49,7 @@ class TdLibClientServiceFactory(
         bulkheadName: String,
         chatFolderState: ChatFolderState = ChatFolderState(),
         messageSendTracker: MessageSendTracker? = null,
+        textStyles: TextStyleState = TextStyleState(),
     ): TdLibClientService = TdLibClientService(
         client,
         rateLimiter,
@@ -56,6 +63,7 @@ class TdLibClientServiceFactory(
         // A flood-waited chat must not open the account's breaker,
         // a disconnected or hung TDLib must.
         timeoutHealth = timeoutHealth(account, requests),
+        textStyles = textStyles,
     )
 
     /** The breaker health of [account], read from its last reported connection state. */

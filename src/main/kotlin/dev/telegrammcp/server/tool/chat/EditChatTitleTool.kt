@@ -75,7 +75,7 @@ class EditChatTitleTool(
                 ?: throw InvalidToolInputException("title is required")
             if (title.isBlank()) throw InvalidToolInputException("title must not be blank")
 
-            log.withTool(TOOL_NAME).info("Changing title of chat {} to '{}'", chatId, title)
+            log.withTool(TOOL_NAME).info("Changing title of chat {}", chatId)
 
             guardrailService.validateChatAccess(chatId)
             guardrailService.validateInput(title)

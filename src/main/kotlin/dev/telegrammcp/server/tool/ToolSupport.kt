@@ -106,10 +106,12 @@ object ToolSupport {
         return try {
             // The tool call's ToolCallDeadline is opened once, around the
             // whole handler, by the MCP tool callback (McpConfig).
-            val payload = block()
+            // Build the wire result first, so a failure here is one ERROR record
+            // instead of a SUCCESS followed by an ERROR for the same call.
+            val result = toResult(block(), objectMapper)
             val durationMs = elapsedMillis(startNanos)
             auditService?.record(toolName, arguments, AuditOutcome.SUCCESS, durationMs = durationMs)
-            toResult(payload, objectMapper)
+            result
         } catch (ex: Exception) {
             val durationMs = elapsedMillis(startNanos)
             log.withTool(toolName).error("{}: {}", failureMessage, ex.message, ex)

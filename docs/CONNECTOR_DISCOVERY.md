@@ -47,7 +47,7 @@ Example shape:
     ]
   },
   "capabilities": {
-    "toolCount": 126,
+    "toolCount": 134,
     "toolNames": ["get_history", "send_message"]
   },
   "toolProfile": "all",

@@ -27,22 +27,45 @@ import java.util.concurrent.TimeUnit
 internal class TdLibReadAdapter(
     private val support: TdLibClientSupport,
 ) {
+    private companion object {
+        /** One cached message, then two server pages, fill the largest limit (100) in three. */
+        const val MAX_HISTORY_REQUESTS = 5
+        const val MAX_BASIC_GROUP_MEMBERS = 200
+    }
+
     // ── Messages ────────────────────────────────────────────────────────────
     fun getHistory(chatId: Long, fromMessageId: Long, offset: Int, limit: Int): List<TelegramMessage> = with(support) {
                 log.info("Getting history for chat {} (from={}, offset={}, limit={})", chatId, fromMessageId, offset, limit)
 
-                val messages = withResilience("getChatHistory") {
-                    send<TdApi.Messages>(TdApi.GetChatHistory(chatId, fromMessageId, offset, limit, false))
+                val rows = LinkedHashMap<Long, TdApi.Message>()
+                fun load(from: Long, count: Int): Boolean {
+                    val page = withResilience("getChatHistory") {
+                        send<TdApi.Messages>(TdApi.GetChatHistory(chatId, from, offset, count, false))
+                    }.messages.orEmpty().filterNotNull()
+                    val known = rows.size
+                    page.forEach { rows.putIfAbsent(it.id, it) }
+                    return rows.size > known
+                }
+
+                // TDLib picks the page size: the first read of a chat returns only the
+                // locally known last message, later ones about 50. Without a refill the
+                // caller sees one message and takes it for the whole conversation.
+                // A window around an anchor (negative offset) stays as TDLib built it.
+                var advanced = load(fromMessageId, limit)
+                var requests = 1
+                while (advanced && offset == 0 && rows.size < limit && requests < MAX_HISTORY_REQUESTS) {
+                    advanced = load(rows.keys.min(), limit - rows.size)
+                    requests++
                 }
 
                 val chatTitle = getChatTitleSafe(chatId)
-                return messages.messages?.map { it.toTelegramMessage(chatTitle) } ?: emptyList()
+                return rows.values.map { it.toTelegramMessage(chatTitle) }
 
     }
 
 
     fun searchMessages(chatId: Long, query: String, offset: Long, limit: Int): List<TelegramMessage> = with(support) {
-                log.info("Searching '{}' in chat {} (offset={}, limit={})", query, chatId, offset, limit)
+                log.info("Searching chat {} ({} characters, offset={}, limit={})", chatId, query.length, offset, limit)
 
                 // Use empty constructor + property assignment for API compatibility
                 val request = TdApi.SearchChatMessages().apply {
@@ -137,13 +160,25 @@ internal class TdLibReadAdapter(
 
 
     fun getChatMembers(chatId: Long, query: String, offset: Int, limit: Int): List<ChatMember> = with(support) {
-                log.info("Getting members of chat {} (query='{}', offset={}, limit={})", chatId, query, offset, limit)
+                log.info("Getting members of chat {} (filtered={}, offset={}, limit={})", chatId, !query.isNullOrEmpty(), offset, limit)
 
+                val type = withResilience("getChat") { send<TdApi.Chat>(TdApi.GetChat(chatId)) }.type
+                if (type is TdApi.ChatTypeSupergroup) {
+                    // SearchChatMembers has no offset. This is the request it makes for
+                    // a supergroup, so every page, the first included, shares one order.
+                    val page = withResilience("getSupergroupMembers") {
+                        send<TdApi.ChatMembers>(TdApi.GetSupergroupMembers(
+                            type.supergroupId, TdApi.SupergroupMembersFilterSearch(query), offset, limit,
+                        ))
+                    }
+                    return page.members?.map { it.toChatMember() } ?: emptyList()
+                }
+                // Basic groups hold at most 200 members, which one search returns.
                 val members = withResilience("searchChatMembers") {
-                    send<TdApi.ChatMembers>(TdApi.SearchChatMembers(chatId, query, limit, null))
+                    send<TdApi.ChatMembers>(TdApi.SearchChatMembers(chatId, query, MAX_BASIC_GROUP_MEMBERS, null))
                 }
 
-                return members.members?.map { it.toChatMember() } ?: emptyList()
+                return members.members.orEmpty().drop(offset).take(limit).map { it.toChatMember() }
 
     }
 
@@ -320,7 +355,7 @@ internal class TdLibReadAdapter(
 
 
     fun searchGlobal(query: String, limit: Int): List<TelegramMessage> = with(support) {
-                log.info("Global search for '{}' (limit={})", query, limit)
+                log.info("Global search ({} characters, limit={})", query.length, limit)
 
                 val request = TdApi.SearchMessages().apply {
                     this.query = query
@@ -380,7 +415,7 @@ internal class TdLibReadAdapter(
 
     // ── Entity resolution ───────────────────────────────────────────────────
     fun resolveUsername(username: String): Long = with(support) {
-                log.info("Resolving username: @{}", username)
+                log.info("Resolving username")
 
                 val chat = withResilience("searchPublicChat") {
                     send<TdApi.Chat>(TdApi.SearchPublicChat(username))
@@ -589,7 +624,7 @@ internal class TdLibReadAdapter(
 
 
     fun listForumTopics(chatId: Long, query: String, limit: Int): List<ForumTopicInfoModel> = with(support) {
-                log.info("Listing forum topics in chat {} (query='{}', limit={})", chatId, query, limit)
+                log.info("Listing forum topics in chat {} (filtered={}, limit={})", chatId, !query.isNullOrEmpty(), limit)
 
                 val request = TdApi.GetForumTopics().apply {
                     this.chatId = chatId
@@ -691,7 +726,11 @@ internal class TdLibReadAdapter(
                         return@mapNotNull null
                     }
                     val draft = chat.draftMessage ?: return@mapNotNull null
-                    val text = (draft.content as? TdApi.DraftMessageContentText)?.text?.text ?: return@mapNotNull null
+                    val text = when (val content = draft.content) {
+                        is TdApi.DraftMessageContentText -> content.text?.text
+                        is TdApi.DraftMessageContentRichMessage -> RichMessageRenderer.render(content.message).text
+                        else -> null
+                    } ?: return@mapNotNull null
                     if (text.isBlank()) return@mapNotNull null
                     val replyTo = (draft.replyTo as? TdApi.InputMessageReplyToMessage)?.messageId
                     DraftInfo(
@@ -730,7 +769,7 @@ internal class TdLibReadAdapter(
 
     // ── Extended search, contacts & administration ────────────────────────
     fun searchPublicChats(query: String, limit: Int): List<ChatInfo> = with(support) {
-                log.info("Searching public chats for '{}' (limit={})", query, limit)
+                log.info("Searching public chats ({} characters, limit={})", query.length, limit)
 
                 val chats = withResilience("searchPublicChats") {
                     send<TdApi.Chats>(TdApi.SearchPublicChats(query, null))
@@ -766,7 +805,7 @@ internal class TdLibReadAdapter(
 
 
     fun searchContactsByQuery(query: String, limit: Int): List<ContactInfo> = with(support) {
-                log.info("Searching contacts for '{}' (limit={})", query, limit)
+                log.info("Searching contacts ({} characters, limit={})", query.length, limit)
 
                 val capped = limit.coerceIn(1, 200)
                 val users = withResilience("searchContacts") {

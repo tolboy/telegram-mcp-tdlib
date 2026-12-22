@@ -110,7 +110,10 @@ class TelegramFloodGate(
             TdApi.SendBotStartMessage::class.java,
         )
 
-        /** Writes Telegram limits per account rather than per target chat (joins, invites, group creation). */
+        /**
+         * Writes Telegram limits per account rather than per target chat: joins,
+         * invites, group creation, and text processing that spends account quota.
+         */
         private val ACCOUNT_WIDE_WRITES: Set<Class<out TdApi.Function<*>>> = setOf(
             TdApi.JoinChat::class.java,
             TdApi.JoinChatByInviteLink::class.java,
@@ -120,6 +123,9 @@ class TelegramFloodGate(
             TdApi.CreateNewSupergroupChat::class.java,
             TdApi.AddContact::class.java,
             TdApi.ImportContacts::class.java,
+            TdApi.TranslateMessageText::class.java,
+            TdApi.TranslateMessageRichMessage::class.java,
+            TdApi.SummarizeMessage::class.java,
         )
 
         private val chatIdFields = ConcurrentHashMap<Class<*>, java.util.Optional<Field>>()

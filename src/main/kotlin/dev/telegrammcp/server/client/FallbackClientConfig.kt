@@ -1,6 +1,6 @@
 ﻿package dev.telegrammcp.server.client
 
-import dev.telegrammcp.server.exception.TelegramUnavailableException
+import dev.telegrammcp.server.exception.TdLibAuthException
 import dev.telegrammcp.server.model.*
 import dev.telegrammcp.server.util.StructuredLogger
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
@@ -12,7 +12,7 @@ import org.springframework.context.annotation.Configuration
  *
  * This bean is created only when no other [TelegramClientService] exists in the
  * context (i.e. when `tdlib.api.id` is not set). All methods throw
- * [TelegramUnavailableException] — the tools will report meaningful errors
+ * [TdLibAuthException] — the tools will report meaningful errors
  * instead of crashing on a missing bean.
  *
  * A [DelegatingTelegramClientService] wraps the initial implementation so that
@@ -48,9 +48,8 @@ class FallbackClientConfig {
 private class NoOpTelegramClientService : TelegramClientService {
 
     private fun unavailable(): Nothing =
-        throw TelegramUnavailableException(
-            IllegalStateException("TDLib client is not configured. Set tdlib.api.id and tdlib.api.hash."),
-        )
+        // Not "unavailable": that reads as an outage and invites retries.
+        throw TdLibAuthException("Telegram is not configured. Set TDLIB_API_ID and TDLIB_API_HASH and restart the server.")
 
     override fun getHistory(chatId: Long, fromMessageId: Long, offset: Int, limit: Int) = unavailable()
     override fun searchMessages(chatId: Long, query: String, offset: Long, limit: Int) = unavailable()
@@ -72,6 +71,12 @@ private class NoOpTelegramClientService : TelegramClientService {
     override fun getMediaInfo(chatId: Long, messageId: Long) = unavailable()
     override fun downloadMedia(chatId: Long, messageId: Long) = unavailable()
     override fun transcribeVoiceNote(chatId: Long, messageId: Long) = unavailable()
+    override fun translateMessage(chatId: Long, messageId: Long, language: String, tone: String) = unavailable()
+    override fun summarizeMessage(chatId: Long, messageId: Long, language: String, tone: String) = unavailable()
+    override fun prepareReply(chatId: Long, text: String, transform: ReplyTransform, parseMode: ParseMode) = unavailable()
+    override fun listTextStyles() = unavailable()
+    override fun getRichMessage(chatId: Long, messageId: Long) = unavailable()
+    override fun getTelegramCapabilities() = unavailable()
     override fun sendFile(chatId: Long, filePath: String, caption: String?, messageThreadId: Long?, mediaType: AlbumItemType) =
         unavailable()
     override fun deleteMessages(chatId: Long, messageIds: List<Long>, revoke: Boolean) = unavailable()

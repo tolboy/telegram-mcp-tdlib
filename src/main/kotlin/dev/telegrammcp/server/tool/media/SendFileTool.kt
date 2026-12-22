@@ -112,7 +112,7 @@ class SendFileTool(
                 else -> throw InvalidToolInputException("media_type must be document or photo")
             }
 
-            log.withTool(TOOL_NAME).info("Sending file '{}' to chat {}", rawFilePath, chatId)
+            log.withTool(TOOL_NAME).info("Sending file to chat {}", chatId)
 
             guardrailService.validateChatAccess(chatId)
             if (caption != null) {

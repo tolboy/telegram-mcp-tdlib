@@ -12,6 +12,8 @@ data class AuditEntry(
     val arguments: Map<String, Any>,
     val traceId: String?,
     val sessionId: String?,
+    /** Authenticated client id, unlike the caller-supplied trace and session ids; "stdio" without HTTP. */
+    val client: String? = null,
     /** Stable routing label, never a Telegram profile name or phone number. */
     val account: String? = null,
     val outcome: AuditOutcome,
@@ -24,6 +26,7 @@ data class AuditEntry(
  */
 enum class AuditCategory {
     READ_MESSAGE,
+    TEXT_PROCESSING,
     SEND_MESSAGE,
     EDIT_MESSAGE,
     READ_CHAT,

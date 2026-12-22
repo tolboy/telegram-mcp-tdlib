@@ -65,7 +65,7 @@ class GetParticipantsTool(
             },
             "offset": {
               "type": "integer",
-              "description": "Pagination offset (default 0)"
+              "description": "Number of members to skip (default 0)"
             }
           },
           "required": ["chat_id"]
@@ -97,8 +97,8 @@ class GetParticipantsTool(
             val offset = extractOffset(arguments)
 
             log.withTool(TOOL_NAME).info(
-                "Getting participants of chat {} (query='{}', offset={}, limit={})",
-                chatId, query, offset, limit,
+                "Getting participants of chat {} (filtered={}, offset={}, limit={})",
+                chatId, query.isNotEmpty(), offset, limit,
             )
 
             guardrailService.validateChatAccess(chatId)
@@ -116,7 +116,9 @@ class GetParticipantsTool(
     }
 
     private fun extractOffset(args: Map<String, Any>): Int {
-        return ToolNumbers.optionalInt(args, "offset") ?: 0
+        val offset = ToolNumbers.optionalInt(args, "offset") ?: 0
+        if (offset < 0) throw InvalidToolInputException("offset must not be negative")
+        return offset
     }
 }
 

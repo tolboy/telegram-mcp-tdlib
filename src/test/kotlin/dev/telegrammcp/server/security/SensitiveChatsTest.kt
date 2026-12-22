@@ -68,7 +68,7 @@ class SensitiveChatsTest {
         sensitive.forEach { chat ->
             assertFalse(guard.isChatAllowed(chat), "chat $chat")
             val error = assertFailsWith<SensitiveChatBlockedException> { guard.validateChatAccess(chat) }
-            assertTrue("$chat" in error.message, error.message)
+            assertFalse("$chat" in error.message, error.message)
             assertTrue("TELEGRAM_ALLOW_SENSITIVE_CHATS" in error.message, error.message)
         }
         assertTrue(guard.isChatAllowed(42))

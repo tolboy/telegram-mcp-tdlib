@@ -69,7 +69,7 @@ class SearchContactsTool(
             val limit = ToolNumbers.optionalInt(arguments, "limit")
                 ?: DEFAULT_LIMIT
 
-            log.withTool(TOOL_NAME).info("Searching contacts for '{}' (limit={})", query, limit)
+            log.withTool(TOOL_NAME).info("Searching contacts ({} characters, limit={})", query.length, limit)
             guardrailService.validateInput(query)
             telegramClient.searchContactsByQuery(query, limit)
         }

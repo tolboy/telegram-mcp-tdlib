@@ -6,6 +6,7 @@ import dev.telegrammcp.server.config.ServerModeProperties
 import dev.telegrammcp.server.config.ServerModeProperties.ApprovalMode
 import dev.telegrammcp.server.exception.ApprovalDeniedException
 import dev.telegrammcp.server.exception.ApprovalUnavailableException
+import dev.telegrammcp.server.security.AccountAccessPolicy
 import dev.telegrammcp.server.util.StructuredLogger
 import io.modelcontextprotocol.server.McpSyncServerExchange
 import io.modelcontextprotocol.spec.McpSchema
@@ -111,6 +112,7 @@ class DestructiveApprovalService(
     /**
      * Blocks until the operator answers, and returns normally only on approval.
      *
+     * @param declaredArguments properties of the tool's input schema; null means unknown, and shows every argument
      * @throws ApprovalUnavailableException when nobody can be asked
      * @throws ApprovalDeniedException when the answer is no, or never comes
      */
@@ -118,6 +120,7 @@ class DestructiveApprovalService(
         exchange: McpSyncServerExchange?,
         toolName: String,
         arguments: Map<String, Any>,
+        declaredArguments: Map<*, *>? = null,
         inlineButton: InlineButtonTarget? = null,
     ) {
         if (!isEnabled()) return
@@ -125,7 +128,7 @@ class DestructiveApprovalService(
         // admin rights needs a person's answer as much as a delete does.
         if (!operationGuardService.requiresHumanApproval(toolName)) return
 
-        val description = if (inlineButton == null) describe(arguments) else describeInlineButton(arguments, inlineButton)
+        val description = if (inlineButton == null) describe(arguments, declaredArguments) else describeInlineButton(arguments, inlineButton)
         // Waiting for a human must not use up the Telegram request budget of the call.
         dev.telegrammcp.server.client.ToolCallDeadline.excluding { requireMode(exchange, toolName, description) }
         log.info("{} tool '{}' approved by the operator", riskWord(toolName), toolName)
@@ -276,20 +279,77 @@ class DestructiveApprovalService(
      * specific chat is. Message text is deliberately absent: it can be
      * attacker-controlled content arriving from the very chat that provoked the
      * call, and it has no place in the dialog that decides whether to trust it.
+     *
+     * Everything else is shown, and what is withheld or cut is named. An
+     * unlisted argument used to disappear silently, so a privacy rule could
+     * read as a tightening while its exception list opened the setting. An empty
+     * value is shown too: it is how a caller erases a field.
      */
-    private fun describe(arguments: Map<String, Any>): String {
-        val target = TARGET_ARGUMENTS
-            .mapNotNull { key ->
-                arguments[key]
-                    ?.toString()
-                    ?.let(::normalizeForDisplay)
-                    ?.takeIf(String::isNotEmpty)
-                    ?.let { value ->
-                        if (key in LINK_ARGUMENTS) "$key=${redactLink(value)}" else "$key=$value"
-                    }
+    private fun describe(received: Map<String, Any>, declared: Map<*, *>?): String {
+        var undeclared = 0
+        /** A handler ignores names its schema lacks. Shown, they would let the caller write into the question. */
+        fun known(value: Any?, schema: Any?): Any? {
+            val fields = schema as? Map<*, *> ?: return value
+            return when (value) {
+                is Map<*, *> -> {
+                    val properties = fields["properties"] as? Map<*, *> ?: return value
+                    val kept = value.filterKeys { it in properties }
+                    undeclared += value.size - kept.size
+                    kept.mapValues { (name, field) -> known(field, properties[name]) }
+                }
+                is Iterable<*> -> value.map { known(it, fields["items"]) }
+                else -> value
             }
-            .joinToString(", ")
-        return target.ifEmpty { "no identifying arguments" }
+        }
+        val callArguments = CALL_ARGUMENTS + AccountAccessPolicy.ACCOUNT_ARGUMENT
+        val arguments = if (declared == null) received else received
+            .filterKeys { it in declared || it in callArguments }
+            .also { undeclared += received.size - it.size }
+            .mapValues { (name, value) -> known(value, declared[name]) }
+        val named = TARGET_ARGUMENTS.filter(arguments::containsKey) +
+            (arguments.keys - TARGET_ARGUMENTS.toSet() - CONTENT_ARGUMENTS - CALL_ARGUMENTS).sorted()
+        val shown = named.take(MAX_DISPLAY_ARGUMENTS).map { key ->
+            val value = displayValue(arguments[key])
+            val name = normalizeForDisplay(key, MAX_DISPLAY_NAME_LENGTH)
+            if (key in LINK_ARGUMENTS && value != NOT_SET && value != EMPTY) "$name=${redactLink(value)}" else "$name=$value"
+        }
+        val withheld = CONTENT_ARGUMENTS.filter(arguments::containsKey)
+        val notes = buildList {
+            if (named.size > MAX_DISPLAY_ARGUMENTS) add("${named.size - MAX_DISPLAY_ARGUMENTS} more arguments not shown")
+            if (withheld.isNotEmpty()) add("not shown: ${withheld.joinToString(", ")}")
+            if (undeclared > 0) add("$undeclared unknown arguments ignored")
+        }
+        val target = shown.joinToString(", ").ifEmpty { "no identifying arguments" }
+        return if (notes.isEmpty()) target else "$target; ${notes.joinToString("; ")}"
+    }
+
+    /** Granted rights come first and long lists say how much was left out. */
+    private fun displayValue(value: Any?): String = when (value) {
+        // Handlers read null as an omitted argument, not as an erased one.
+        null -> NOT_SET
+        is Map<*, *> -> {
+            val fields = value.entries.filterNot { it.key.toString() in CONTENT_ARGUMENTS }
+            val on = fields.filter { it.value == true }.map { it.key.toString() }
+            val off = fields.filter { it.value == false }.map { it.key.toString() }
+            val rest = fields.filterNot { it.value is Boolean }.map { "${it.key}=${displayValue(it.value)}" }
+            val hidden = value.keys.map(Any?::toString).filter { it in CONTENT_ARGUMENTS }
+            val parts = buildList {
+                if (on.isNotEmpty()) add("on: ${on.joinToString(", ")}")
+                addAll(rest)
+                if (off.isNotEmpty()) add("off: ${off.joinToString(", ")}")
+                if (hidden.isNotEmpty()) add("not shown: ${hidden.joinToString(", ")}")
+            }
+            normalizeForDisplay("{${parts.joinToString("; ")}}", MAX_DISPLAY_OBJECT_LENGTH)
+        }
+        is Iterable<*> -> {
+            val items = value.toList()
+            val more = items.size - MAX_DISPLAY_ITEMS
+            normalizeForDisplay(
+                items.take(MAX_DISPLAY_ITEMS).joinToString(", ", "[", if (more > 0) ", … $more more]" else "]", transform = ::displayValue),
+                MAX_DISPLAY_LIST_LENGTH,
+            )
+        }
+        else -> normalizeForDisplay(value.toString()).ifEmpty { EMPTY }
     }
 
     /**
@@ -315,21 +375,19 @@ class DestructiveApprovalService(
      * characters so an argument cannot forge terminal lines or reorder text,
      * and bound each displayed value independently.
      */
-    private fun normalizeForDisplay(value: String): String = value
-        .map { character ->
-            when (Character.getType(character)) {
-                Character.CONTROL.toInt(),
-                Character.FORMAT.toInt(),
-                Character.LINE_SEPARATOR.toInt(),
-                Character.PARAGRAPH_SEPARATOR.toInt(),
-                -> ' '
-                else -> character
+    private fun normalizeForDisplay(value: String, limit: Int = MAX_DISPLAY_VALUE_LENGTH): String = value
+        .codePoints()
+        .toArray()
+        .joinToString("") { codePoint ->
+            when (Character.getType(codePoint).toByte()) {
+                Character.CONTROL, Character.FORMAT, Character.LINE_SEPARATOR, Character.PARAGRAPH_SEPARATOR -> " "
+                // Tag characters and supplementary selectors: invisible, and outside one UTF-16 unit.
+                else -> if (codePoint in 0xE0000..0xE0FFF) " " else Character.toString(codePoint)
             }
         }
-        .joinToString("")
         .trim()
         .replace(WHITESPACE, " ")
-        .take(MAX_DISPLAY_VALUE_LENGTH)
+        .let { if (it.length <= limit) it else "${it.take(limit)}… (${it.length - limit} more characters)" }
 
     @PreDestroy
     fun shutdown() {
@@ -338,8 +396,16 @@ class DestructiveApprovalService(
         elicitationExecutor.close()
     }
 
-    private companion object {
-        /** Arguments worth showing an operator, most identifying first. */
+    internal companion object {
+        /** Message content: named in the prompt, never quoted. */
+        val CONTENT_ARGUMENTS = setOf(
+            "text", "caption", "message", "new_text", "question", "options", "comment", "vcard", "phone_number",
+        )
+
+        /** Belong to the call itself and say nothing about its effect. */
+        val CALL_ARGUMENTS = setOf("confirmed", "idempotency_key")
+
+        /** Shown first, most identifying first. Every other argument follows by name. */
         private val TARGET_ARGUMENTS = listOf(
             "account",
             "chat_id",
@@ -372,6 +438,14 @@ class DestructiveApprovalService(
         private val LINK_ARGUMENTS = setOf("link", "invite_link")
         private val WHITESPACE = Regex("\\s+")
         private const val MAX_DISPLAY_VALUE_LENGTH = 256
+        private const val MAX_DISPLAY_OBJECT_LENGTH = 1_024
+        /** Room for every shown item at its own limit, so one item cannot push out the next. */
+        private const val MAX_DISPLAY_LIST_LENGTH = 12_000
+        private const val MAX_DISPLAY_NAME_LENGTH = 64
+        private const val MAX_DISPLAY_ARGUMENTS = 32
+        private const val MAX_DISPLAY_ITEMS = 10
+        private const val NOT_SET = "(not set)"
+        private const val EMPTY = "(empty)"
         private const val LINK_TOKEN_PREFIX_LENGTH = 8
     }
 }

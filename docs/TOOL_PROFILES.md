@@ -20,6 +20,11 @@ requests to classify message addressing. See
 | `community-admin` | Group/channel moderation, permissions, topics, and bot commands | Yes, when `MCP_READ_ONLY=false` |
 | `research` | Evidence-based account/public-chat discovery | Only local downloads, when explicitly enabled |
 
+[Telegram text tools](TELEGRAM_TEXT.md) that use quota require `all`, `inbox`
+or `community-admin` with read-only disabled. All profiles include the local
+widget validator, capability check and rich message reader. The styles list
+is available in every profile except `research`.
+
 Profiles compose with the safety model. `MCP_READ_ONLY=true` removes
 write and quota-consuming operations, even from `inbox` and `community-admin`.
 The optional `MCP_READ_ONLY_ALLOW_DOWNLOADS=true` exception permits only
@@ -52,8 +57,10 @@ so a generated Docker entry with `--writes` pins `elicitation` instead of `auto`
 and refuses destructive tools on clients that cannot ask.
 
 Approval covers high-risk tools too unless `MCP_APPROVAL_SCOPE=destructive`:
-`forward_message`, `send_file`, `promote_admin`, `demote_admin`,
-`set_privacy_settings`, `invite_to_group`, `update_profile`,
+`forward_message`, every upload (`send_file`, `send_album`, `send_voice`,
+`send_sticker`, `edit_chat_photo`, `set_profile_photo`), `promote_admin`,
+`demote_admin`, `set_privacy_settings`, `invite_to_group`, `create_group`,
+`update_profile`,
 `configure_chat_folder`, `unban_user`, `unblock_user`, and
 `press_inline_button`. `MCP_APPROVAL_SCOPE=all-writes` extends it to every write.
 

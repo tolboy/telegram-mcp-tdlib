@@ -237,6 +237,19 @@ class FileSecurityServiceTest {
     }
 
     @Test
+    fun `the audit file is private while its neighbours stay available`() {
+        val audit = Files.writeString(tempDir.resolve("mcp-audit.jsonl"), "synthetic record")
+        val report = Files.writeString(tempDir.resolve("report.txt"), "synthetic report")
+        val service = FileSecurityService(ServerModeProperties(
+            fileSecurity = ServerModeProperties.FileSecurityProps(allowedRoots = listOf(tempDir.toString())),
+            audit = ServerModeProperties.AuditProps(file = audit.toString()),
+        ))
+        assertThrows<FileSecurityException> { service.validateForUpload(audit.toString()) }
+        assertThrows<FileSecurityException> { service.validateForDownload(audit.toString()) }
+        service.validateForUpload(report.toString())
+    }
+
+    @Test
     fun `internal MCP state is private when its parent is allowed for file operations`() {
         val state = Files.createDirectory(tempDir.resolve("state"))
         val paths = mockk<PlatformPaths> {

@@ -114,7 +114,7 @@ class CreateTopicTool(
 
         guardrailService.validateInput(name)
         guardrailService.validateChatAccess(chatId)
-        log.withTool(TOOL_NAME).info("Creating forum topic '{}' in chat {}", name, chatId)
+        log.withTool(TOOL_NAME).info("Creating forum topic in chat {}", chatId)
 
         telegramClient.createForumTopic(chatId, name, iconColor, customEmojiId)
     }

@@ -26,9 +26,9 @@ class MdcFilter : OncePerRequestFilter() {
         response: HttpServletResponse,
         filterChain: FilterChain,
     ) {
-        val traceId = request.getHeader("X-Trace-Id")
+        val traceId = correlationId(request, "X-Trace-Id")
             ?: UUID.randomUUID().toString().replace("-", "").take(16)
-        val sessionId = request.getHeader("X-Session-Id")
+        val sessionId = correlationId(request, "X-Session-Id")
 
         try {
             MDC.put(StructuredLogger.KEY_TRACE_ID, traceId)
@@ -43,5 +43,13 @@ class MdcFilter : OncePerRequestFilter() {
             MDC.remove(StructuredLogger.KEY_SESSION_ID)
             MDC.remove(StructuredLogger.KEY_TOOL_NAME)
         }
+    }
+
+    /** These values reach log lines, the audit file and a response header, so free text is ignored. */
+    private fun correlationId(request: HttpServletRequest, header: String): String? =
+        request.getHeader(header)?.takeIf(CORRELATION_ID::matches)
+
+    private companion object {
+        val CORRELATION_ID = Regex("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
     }
 }

@@ -86,7 +86,7 @@ class CreateGroupTool(
 
             if (userIds.isEmpty()) throw InvalidToolInputException("user_ids must not be empty")
 
-            log.withTool(TOOL_NAME).info("Creating group '{}' with {} members", title, userIds.size)
+            log.withTool(TOOL_NAME).info("Creating group with {} members", userIds.size)
 
             val chatInfo = telegramClient.createBasicGroup(title, userIds)
             val json = objectMapper.writeValueAsString(chatInfo)

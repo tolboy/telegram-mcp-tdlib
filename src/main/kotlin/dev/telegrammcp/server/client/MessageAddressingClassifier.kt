@@ -36,6 +36,7 @@ internal object MessageAddressingClassifier {
             (names.activeUsernames.orEmpty().asSequence() + sequenceOf(names.editableUsername))
                 .filterNotNull().filter { it.isNotBlank() }.map { it.lowercase() }.toSet()
         }.orEmpty()
+        if (content is TdApi.MessageRichMessage) return RichMessageRenderer.mentions(content.message, me.id, usernames)
         return formattedTexts(content).filterNotNull().any { text ->
             text.entities.orEmpty().any { entity ->
                 when (val type = entity.type) {

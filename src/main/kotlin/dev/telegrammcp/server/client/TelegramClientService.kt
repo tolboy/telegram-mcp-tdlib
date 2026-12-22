@@ -180,6 +180,13 @@ interface TelegramClientService {
      */
     fun transcribeVoiceNote(chatId: Long, messageId: Long): VoiceTranscription
 
+    fun translateMessage(chatId: Long, messageId: Long, language: String, tone: String): TextPreview
+    fun summarizeMessage(chatId: Long, messageId: Long, language: String, tone: String): TextPreview
+    fun prepareReply(chatId: Long, text: String, transform: ReplyTransform, parseMode: ParseMode = ParseMode.PLAIN): TextPreview
+    fun listTextStyles(): TextStyles
+    fun getRichMessage(chatId: Long, messageId: Long): RichMessageText
+    fun getTelegramCapabilities(): TelegramCapabilities
+
     /**
      * Sends a file to a chat.
      *

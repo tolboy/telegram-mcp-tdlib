@@ -56,7 +56,8 @@ class SearchGlobalTool(
 
     override fun definition(): McpSchema.Tool = ToolSupport.definition(
         name = TOOL_NAME,
-        description = "Search messages across all Telegram chats",
+        description = "Search messages across all Telegram chats. Returns one page without continuation; " +
+            "use search_messages to go through a chat",
         inputSchema = INPUT_SCHEMA,
         objectMapper = objectMapper,
     )
@@ -82,7 +83,7 @@ class SearchGlobalTool(
 
             val limit = (ToolNumbers.optionalInt(arguments, "limit") ?: 20).coerceIn(1, MAX_LIMIT)
 
-            log.withTool(TOOL_NAME).info("Global search for '{}' (limit={})", query, limit)
+            log.withTool(TOOL_NAME).info("Global search ({} characters, limit={})", query.length, limit)
 
             guardrailService.validateInput(query)
             telegramClient.searchGlobal(query, limit)

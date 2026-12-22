@@ -22,6 +22,13 @@ data class ToolError(
 ) {
     companion object {
         fun from(error: Exception): ToolError {
+            if (error is TelegramFeatureException) return ToolError(
+                error.code, error.message.orEmpty(), next_action = when (error.code) {
+                    "STYLES_UNAVAILABLE" -> "Check list_text_styles after Telegram finishes synchronizing."
+                    "SUMMARY_UNAVAILABLE" -> "Choose another message or read the permitted original."
+                    else -> "Check get_telegram_capabilities and choose a compatible account and chat."
+                },
+            )
             if (error is TelegramApiException) return fromTelegram(error)
             if (error is TelegramFloodGateException) return ToolError(
                 FLOOD_WAIT, error.message, retryable = error.isRetryable,
@@ -39,6 +46,7 @@ data class ToolError(
                 TELEGRAM_TIMEOUT, error.message ?: "Telegram request timed out", retryable = error.retryable,
                 retry_after_seconds = error.retryAfterHint,
                 next_action = when {
+                    error.requestSent && error.request in PREVIEW_REQUESTS -> PREVIEW_TIMEOUT_ACTION
                     error.reason == TelegramTimeoutException.Reason.LOCAL_CANCEL && !error.requestSent && error.retryable ->
                         "The local wait was cancelled before dispatch; nothing was sent. Start a new call only if it is still needed."
                     error.reason == TelegramTimeoutException.Reason.LOCAL_CANCEL && error.retryable ->
@@ -136,6 +144,16 @@ data class ToolError(
         private const val TIMEOUT_WRITE_ACTION = "Telegram did not answer in time; the write may still take " +
             "effect. Check its result before calling again; do not automatically retry."
 
+        /** Text processing that posts and saves nothing, but may already have spent quota. */
+        private val PREVIEW_REQUESTS = setOf(
+            "TranslateText", "TranslateMessageText", "TranslateMessageRichMessage",
+            "SummarizeMessage", "FixTextWithAi", "ComposeTextWithAi",
+        )
+        private const val PREVIEW_TIMEOUT_ACTION = "Telegram did not return the text in time. Nothing was posted or " +
+            "saved, so there is no result to check. The request may have used quota; repeat it only if still needed."
+        private val PREMIUM_LIMITS = setOf("AICOMPOSE_FLOOD_PREMIUM", "SUMMARY_FLOOD_PREMIUM")
+        private val TEXT_SERVICE_OUTAGES = setOf("TRANSLATE_REQ_QUOTA_EXCEEDED", "TRANSLATIONS_DISABLED")
+
         const val TELEGRAM_BUSY = "TELEGRAM_BUSY"
         private const val BUSY_ACTION = "Too many concurrent calls for this Telegram account; this request was " +
             "not sent. Retry the unchanged call after retry_after_seconds, or reduce parallel calls."
@@ -153,6 +171,14 @@ data class ToolError(
          */
         private fun fromTelegram(error: TelegramApiException): ToolError {
             val message = error.message
+            if (error.errorMessage in PREMIUM_LIMITS) return ToolError(
+                "TELEGRAM_PREMIUM_REQUIRED", "Telegram requires Premium for further text processing requests",
+                next_action = "Check the selected account's Premium status before making another request.",
+            )
+            if (error.errorMessage in TEXT_SERVICE_OUTAGES) return ToolError(
+                "TEXT_PROCESSING_UNAVAILABLE", "Telegram is not accepting translation requests right now",
+                next_action = "The arguments are valid, so changing them will not help. Try again later.",
+            )
             return when (error.kind) {
                 TelegramErrorKind.FLOOD_WAIT -> ToolError(
                     FLOOD_WAIT, message, retryable = error.isRetryable,

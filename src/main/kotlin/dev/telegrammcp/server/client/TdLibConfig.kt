@@ -241,7 +241,7 @@ class TdLibConfig(
             val builder: SimpleTelegramClientBuilder = factory.builder(buildSettings(config))
             // With an expected account, nothing is journaled until the check accepts the session.
             val journal = changeJournal?.attach(builder, config.label, recording = !config.expectedAccount.configured)
-            clientServices.attach(builder, config.label)
+            val textStyles = clientServices.attach(builder, config.label)
             val authGate = TelegramAuthGate(config.label, config.authReadyTimeout)
             val chatFolderState = ChatFolderState()
             // READY can arrive before builder.build returns, so the check reaches the client through this.
@@ -319,6 +319,7 @@ class TdLibConfig(
                         requests = defaultProperties.requests,
                         bulkheadName = "telegram-${config.label}",
                         chatFolderState = chatFolderState,
+                        textStyles = textStyles,
                         messageSendTracker = messageSendTracker,
                     ),
                 ),

@@ -81,6 +81,7 @@ class McpConfig {
                 riskPolicy,
             )
             log.info("Registering MCP tool: {} — {}", tool.name(), tool.description())
+            val declaredArguments = (tool.inputSchema()["properties"] as? Map<*, *>).orEmpty()
             SyncToolSpecification(tool) { exchange, request ->
                 val arguments = request.arguments() ?: emptyMap()
                 withToolCall(exchange, request, tool, clientConcurrencyGate, guardrails) {
@@ -103,7 +104,8 @@ class McpConfig {
 
                         handler is AccountAgnosticMcpToolHandler ->
                             auditService.executeWithFallbackAudit(tool.name(), arguments) {
-                                approvalService.requireApproval(exchange, tool.name(), arguments)
+                                permissions?.requireAccountFreeTool(tool.name(), accountAccessPolicy.visibleAccounts().toSet())
+                                approvalService.requireApproval(exchange, tool.name(), arguments, declaredArguments)
                                 handler.execute(exchange, arguments)
                             }
 
@@ -132,7 +134,7 @@ class McpConfig {
                                         val verification = registry.expectedAccountGate(account)
                                         verification?.awaitReady()
                                         val approve = { button: DestructiveApprovalService.InlineButtonTarget? ->
-                                            approvalService.requireApproval(exchange, tool.name(), arguments, button)
+                                            approvalService.requireApproval(exchange, tool.name(), arguments, declaredArguments, button)
                                             verification?.awaitReady()
                                             Unit
                                         }
