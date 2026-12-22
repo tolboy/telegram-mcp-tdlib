@@ -77,7 +77,8 @@ private class NoOpTelegramClientService : TelegramClientService {
     override fun listTextStyles() = unavailable()
     override fun getRichMessage(chatId: Long, messageId: Long) = unavailable()
     override fun getTelegramCapabilities() = unavailable()
-    override fun sendFile(chatId: Long, filePath: String, caption: String?) = unavailable()
+    override fun sendFile(chatId: Long, filePath: String, caption: String?, messageThreadId: Long?, mediaType: AlbumItemType) =
+        unavailable()
     override fun deleteMessages(chatId: Long, messageIds: List<Long>, revoke: Boolean) = unavailable()
     override fun forwardMessages(fromChatId: Long, toChatId: Long, messageIds: List<Long>) = unavailable()
     override fun pinMessage(chatId: Long, messageId: Long, disableNotification: Boolean) = unavailable()

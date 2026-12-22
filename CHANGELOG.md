@@ -23,6 +23,8 @@ Changes:
   previews, per-session styles and capability reporting, bounded Rich Message
   reading, and local HTML widget validation. The full catalog has 134 tools.
   Remote text transformations require quota permission and write-enabled mode.
+- `send_file` accepts `message_thread_id` for forum topics and `media_type: photo`
+  for image attachments. The default remains a document.
 - **Behaviour change:** the server reads only its packaged configuration.
   `application.yml` and `config/` in the working directory are ignored, because
   an MCP client starts the server inside whatever project is open. Set

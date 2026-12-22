@@ -5,6 +5,9 @@ import dev.telegrammcp.server.model.AlbumItemType
 import dev.telegrammcp.server.model.ChatActionType
 import dev.telegrammcp.server.model.ContactSpec
 import dev.telegrammcp.server.model.VenueSpec
+import io.mockk.every
+import io.mockk.mockk
+import io.mockk.slot
 import it.tdlight.jni.TdApi
 import org.junit.jupiter.api.Test
 import java.time.Instant
@@ -14,6 +17,23 @@ import kotlin.test.assertNull
 
 /** TDLib 1.8.68 request shapes for albums, rich sends, chat actions and moderation. */
 class TdLibMediaModerationBuildersTest {
+
+    @Test
+    fun `single photo send builds a TDLib request with the forum topic and caption`() {
+        val request = slot<TdApi.SendMessage>()
+        val support = mockk<TdLibClientSupport>(relaxed = true)
+        every { support.forumThreadTopic(123L) } returns TdApi.MessageTopicForum(123)
+        every { support.sendAndAwaitFinal("sendMessage", capture(request)) } returns TdApi.Message()
+        val adapter = TdLibMessageAdapter(support, mockk())
+
+        adapter.sendFile(42L, "/tmp/example.jpg", "Example", 123L, AlbumItemType.PHOTO)
+
+        assertEquals(42L, request.captured.chatId)
+        assertEquals(123, assertIs<TdApi.MessageTopicForum>(request.captured.topicId).forumTopicId)
+        val photo = assertIs<TdApi.InputMessagePhoto>(request.captured.inputMessageContent)
+        assertEquals("/tmp/example.jpg", assertIs<TdApi.InputFileLocal>(photo.photo.photo).path)
+        assertEquals("Example", photo.caption.text)
+    }
 
     @Test
     fun `album request wraps each item in its input type and keeps order`() {
