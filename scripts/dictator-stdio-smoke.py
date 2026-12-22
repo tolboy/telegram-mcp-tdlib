@@ -14,7 +14,9 @@ EXPECTED = {"_manifest", "get_me", "inbox_snapshot", "conversation_bundle", "cha
 def check(command, cwd):
     # No inherited login, project .env, network endpoint or interactive auth.
     env = {k: v for k, v in os.environ.items()
-           if not k.upper().startswith(("TDLIB_", "TELEGRAM_", "MCP_", "SPRING_"))}
+           if not k.upper().startswith(("TDLIB_", "TELEGRAM_", "MCP_", "SPRING_", "SERVER_", "AUTH_", "ANTI_SPAM_"))}
+    # Keep a live installation's overrides and sessions out of the check.
+    env.update(TELEGRAM_MCP_DATA_DIR=str(Path(cwd) / "data"), TDLIB_DATA_DIR=str(Path(cwd) / "tdlib"))
     config = subprocess.check_output(
         command + ["config", "--client", "dictator"], cwd=cwd, env=env, timeout=30,
     )
@@ -63,9 +65,12 @@ def check(command, cwd):
                 raise RuntimeError("manifest differs from tools/list")
             if "structuredContent" in result and result["structuredContent"]["data"] != manifest:
                 raise RuntimeError("text and structured manifest differ")
-            denied = rpc("tools/call", {"name": "send_message", "arguments": {}}, 4)
-            if "error" not in denied and not denied["result"].get("isError"):
-                raise RuntimeError("unexpected access to send_message")
+            # Without a login every send fails, so only an unknown-tool protocol
+            # error proves that the preset does not register the write tool.
+            denied = rpc("tools/call", {"name": "send_message", "arguments": {
+                "chat_id": 42, "text": "must not be sent"}}, 4)
+            if "send_message" not in json.dumps(denied.get("error", "")):
+                raise RuntimeError(f"send_message is registered: {denied}")
             process.stdin.close()
             if process.wait(timeout=15) != 0:
                 raise RuntimeError("unclean server exit")
