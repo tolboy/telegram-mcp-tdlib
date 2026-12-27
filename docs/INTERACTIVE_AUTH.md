@@ -16,6 +16,12 @@ The standalone CLI accepts a named account label. The long-running server's
 `/auth/**` API remains limited to the default single-account setup so it cannot
 replace an already running isolated account registry.
 
+If `default` was started from server configuration, `POST /auth/credentials` and
+`POST /auth/request-qr` answer `409 Conflict` with
+`state: "configured_account_active"` and leave its client running. To sign that
+account in, stop the server, run the CLI wizard above and start the server
+again. To use other API credentials, change the configuration and restart.
+
 ## Network boundary
 
 - All `/auth/**` endpoints, including state, require a request arriving directly
