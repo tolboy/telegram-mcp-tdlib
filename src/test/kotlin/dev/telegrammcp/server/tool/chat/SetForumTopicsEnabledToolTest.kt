@@ -66,7 +66,7 @@ class SetForumTopicsEnabledToolTest {
         val result = tool.executeChecked(exchange, mapOf("chat_id" to 42))
 
         assertFalse(result.isError)
-        verify { operationGuardService.checkPermission("set_forum_topics_enabled", mapOf("chat_id" to 42)) }
+        verify { operationGuardService.checkPermission("set_forum_topics_enabled", mapOf("chat_id" to 42L)) }
         verify { guardrailService.validateChatAccess(42L) }
         verify { telegramClient.setForumTopicsEnabled(42L, true, true) }
     }
