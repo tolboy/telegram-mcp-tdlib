@@ -62,7 +62,7 @@ data class ToolError(
             if (error is TelegramBusyException) return ToolError(
                 TELEGRAM_BUSY, error.message ?: "Telegram account busy", retryable = error.retryable,
                 retry_after_seconds = if (error.retryable) 1 else null,
-                next_action = if (error.retryable) BUSY_ACTION else BUSY_AFTER_WRITE_ACTION,
+                next_action = error.nextAction ?: if (error.retryable) BUSY_ACTION else BUSY_AFTER_WRITE_ACTION,
             )
             val code = when (error) {
                 is dev.telegrammcp.server.security.PermissionDeniedException -> "PERMISSION_DENIED"

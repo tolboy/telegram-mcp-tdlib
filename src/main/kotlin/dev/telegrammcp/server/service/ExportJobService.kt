@@ -45,6 +45,9 @@ class ExportJobService(private val paths: PlatformPaths, private val mapper: Obj
         guard.validateChatAccess(chatId)
         val root = directory()
         return DurableFiles.locked(root) {
+            // Access can change while this call waits for store.lock, for example when a
+            // chat is registered as sensitive. Recheck before the job consumes a slot.
+            guard.validateChatAccess(chatId)
             require(Files.list(root).use { it.filter { p -> p.fileName.toString().endsWith(".json") }.count() } < 100) {
                 "Export job limit reached (100); remove old jobs with action=delete"
             }
@@ -118,7 +121,8 @@ class ExportJobService(private val paths: PlatformPaths, private val mapper: Obj
                 if (current != snapshot) {
                     throw resumeBusy(
                         id,
-                        "Export job '$id' state changed while resume was in progress; retry resume",
+                        "Export job '$id' changed after history was fetched; another resume committed first",
+                        STALE_RESUME_NEXT_ACTION,
                     )
                 }
                 if (raw.isEmpty()) {
@@ -154,11 +158,12 @@ class ExportJobService(private val paths: PlatformPaths, private val mapper: Obj
         return file to job
     }
 
-    private fun resumeBusy(id: String, message: String) = TelegramBusyException(
+    private fun resumeBusy(id: String, message: String, nextAction: String? = null) = TelegramBusyException(
         account = "export-job:$id",
         maxConcurrentCalls = 1,
         retryable = !ToolCallDeadline.writeDispatched(),
         message = message,
+        nextAction = nextAction,
     )
 
     private fun save(root: Path, job: ExportJob) =
@@ -166,5 +171,8 @@ class ExportJobService(private val paths: PlatformPaths, private val mapper: Obj
 
     companion object {
         private val JOB_ID_PATTERN = Regex("[a-f0-9-]{36}")
+        private const val STALE_RESUME_NEXT_ACTION =
+            "History was fetched, then another resume updated this job, so this result was not saved. " +
+                "Check status before retrying resume."
     }
 }

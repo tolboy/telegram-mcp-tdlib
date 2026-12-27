@@ -201,6 +201,7 @@ class TelegramBusyException(
     val maxConcurrentCalls: Int,
     val retryable: Boolean,
     message: String,
+    val nextAction: String? = null,
 ) : McpException(message) {
     constructor(
         account: String,

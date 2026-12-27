@@ -13,6 +13,7 @@ import dev.telegrammcp.server.tool.executeChecked
 import dev.telegrammcp.server.tool.task.ExportJobTool
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import io.mockk.*
+import io.modelcontextprotocol.spec.McpSchema
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken
@@ -303,6 +304,7 @@ class ExportJobServiceTest {
             val toolError = ToolError.from(busy)
             assertEquals(ToolError.TELEGRAM_BUSY, toolError.code)
             assertTrue(toolError.retryable)
+            assertTrue("not sent" in toolError.next_action, toolError.next_action)
             assertEquals(1, calls.get(), "Concurrent resume must not start a duplicate Telegram fetch")
 
             release.countDown()
@@ -605,6 +607,111 @@ class ExportJobServiceTest {
             first.get(5, TimeUnit.SECONDS)
         } finally {
             release.countDown()
+            executor.shutdownNow()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test fun `create rechecks chat access inside the store lock before saving a job`() {
+        val dynamicGuard = mockk<GuardrailService>()
+        every { dynamicGuard.validateChatAccess(7) } answers { }
+        val passedOuter = CountDownLatch(1)
+        val allow42 = AtomicBoolean(true)
+        every { dynamicGuard.validateChatAccess(42) } answers {
+            if (passedOuter.count > 0L) {
+                passedOuter.countDown()
+                return@answers
+            }
+            if (!allow42.get()) throw ChatNotAllowedException(42)
+        }
+        val jobs = service(dynamicGuard)
+        accounts.withAccount("default") { jobs.create(7) }
+        val scopeDir = Files.list(root.resolve("exports")).use { it.findFirst().orElseThrow() }
+        val before = Files.list(scopeDir).use { stream ->
+            stream.filter { it.fileName.toString().endsWith(".json") }.count()
+        }
+        val held = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val holder = executor.submit {
+                DurableFiles.locked(scopeDir) {
+                    held.countDown()
+                    assertTrue(release.await(10, TimeUnit.SECONDS))
+                }
+            }
+            assertTrue(held.await(5, TimeUnit.SECONDS))
+            val creating = executor.submit<Result<ExportJobResult>> {
+                runCatching { accounts.withAccount("default") { jobs.create(42) } }
+            }
+            assertTrue(passedOuter.await(5, TimeUnit.SECONDS))
+            allow42.set(false)
+            release.countDown()
+            val outcome = creating.get(5, TimeUnit.SECONDS)
+            assertIs<ChatNotAllowedException>(outcome.exceptionOrNull())
+            val after = Files.list(scopeDir).use { stream ->
+                stream.filter { it.fileName.toString().endsWith(".json") }.count()
+            }
+            assertEquals(before, after, "A job must not be saved after access is revoked")
+            holder.get(5, TimeUnit.SECONDS)
+        } finally {
+            release.countDown()
+            executor.shutdownNow()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test fun `stale resume commit says the fetch ran and status must be checked`() {
+        val bothInFetch = CountDownLatch(2)
+        val releaseFirst = CountDownLatch(1)
+        val releaseSecond = CountDownLatch(1)
+        val clientOne = mockk<TelegramClientService>()
+        val clientTwo = mockk<TelegramClientService>()
+        every { clientOne.getHistory(42, 0, 0, 100) } answers {
+            bothInFetch.countDown()
+            assertTrue(releaseFirst.await(10, TimeUnit.SECONDS))
+            listOf(message(300), message(200))
+        }
+        every { clientTwo.getHistory(42, 0, 0, 100) } answers {
+            bothInFetch.countDown()
+            assertTrue(releaseSecond.await(10, TimeUnit.SECONDS))
+            listOf(message(999))
+        }
+        val processOne = service(c = clientOne)
+        val processTwo = service(c = clientTwo)
+        val resolver = mockk<EntityResolverService>()
+        every { resolver.resolve(42L) } returns 42L
+        val tool = ExportJobTool(processTwo, resolver, mapper, SimpleMeterRegistry())
+        val id = accounts.withAccount("default") { processOne.create(42).job.jobId }
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val first = executor.submit<Result<ExportJobResult>> {
+                runCatching { accounts.withAccount("default") { processOne.operate(id, "resume") } }
+            }
+            val second = executor.submit<Result<McpSchema.CallToolResult>> {
+                runCatching {
+                    accounts.withAccount("default") {
+                        tool.executeChecked(mockk(), mapOf("action" to "resume", "job_id" to id))
+                    }
+                }
+            }
+            assertTrue(bothInFetch.await(5, TimeUnit.SECONDS))
+            releaseFirst.countDown()
+            assertEquals(1, first.get(5, TimeUnit.SECONDS).getOrThrow().job.pages)
+            releaseSecond.countDown()
+            val result = second.get(5, TimeUnit.SECONDS).getOrThrow()
+            assertTrue(result.isError == true)
+            val envelope = result.structuredContent() as Map<*, *>
+            val error = (envelope["data"] as Map<*, *>)["error"] as Map<*, *>
+            val nextAction = error["next_action"].toString()
+            assertEquals(ToolError.TELEGRAM_BUSY, error["code"])
+            assertEquals(true, error["retryable"])
+            assertTrue("fetched" in nextAction.lowercase(), nextAction)
+            assertTrue("status" in nextAction.lowercase(), nextAction)
+            assertFalse("not sent" in nextAction.lowercase(), nextAction)
+        } finally {
+            releaseFirst.countDown()
+            releaseSecond.countDown()
             executor.shutdownNow()
             executor.awaitTermination(5, TimeUnit.SECONDS)
         }
