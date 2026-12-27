@@ -951,9 +951,10 @@ a known folder ID. Scheduled timestamps accept a future ISO-8601 instant or
 Unix epoch seconds; Telegram applies any product/account restrictions to
 repeating schedules. The 20-second minimum lead time is measured by Telegram's
 time as TDLib reports it for the sending account, not by the server's own clock;
-the local clock is used only until the first value arrives. When the two differ by
-5 seconds or more, the server logs a warning: synchronise the clock (NTP), because
-the anti-spam windows, the daily cap and the audit log still use it.
+until Telegram has answered after a start, the later of that time and the local
+clock counts. When the two differ by 5 seconds or more, the server logs a warning:
+synchronise the clock (NTP), because the anti-spam windows, the daily cap and the
+audit log still use it.
 
 ### Account Privacy & Bot Commands (4 tools)
 

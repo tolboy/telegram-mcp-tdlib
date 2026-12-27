@@ -40,6 +40,7 @@ import kotlin.math.abs
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class TelegramTimeTest {
@@ -67,13 +68,31 @@ class TelegramTimeTest {
 
     private fun warnings() = logs.list.filter { it.level == Level.WARN }.map { it.formattedMessage }
 
-    /** Builds a client for [account]; the result reports Telegram time to it as TDLib would, cut to whole seconds. */
-    private fun attach(account: String): (Instant) -> Unit {
+    /** A client as TDLib drives it: it reports Telegram time cut to whole seconds, and its connection state. */
+    private class FakeClient(
+        private val option: GenericUpdateHandler<TdApi.UpdateOption>,
+        private val connection: List<GenericUpdateHandler<TdApi.UpdateConnectionState>>,
+    ) {
+        fun report(time: Instant) =
+            option.onUpdate(TdApi.UpdateOption("unix_time", TdApi.OptionValueInteger(time.epochSecond)))
+
+        fun state(state: TdApi.ConnectionState) = connection.forEach { it.onUpdate(TdApi.UpdateConnectionState(state)) }
+    }
+
+    private fun attach(account: String): FakeClient {
         val builder = mockk<SimpleTelegramClientBuilder>(relaxed = true)
-        val handler = slot<GenericUpdateHandler<TdApi.UpdateOption>>()
-        every { builder.addUpdateHandler(TdApi.UpdateOption::class.java, capture(handler)) } returns Unit
+        val option = slot<GenericUpdateHandler<TdApi.UpdateOption>>()
+        val connection = mutableListOf<GenericUpdateHandler<TdApi.UpdateConnectionState>>()
+        every { builder.addUpdateHandler(TdApi.UpdateOption::class.java, capture(option)) } returns Unit
+        every { builder.addUpdateHandler(TdApi.UpdateConnectionState::class.java, capture(connection)) } returns Unit
         factory.attach(builder, account)
-        return { handler.captured.onUpdate(TdApi.UpdateOption("unix_time", TdApi.OptionValueInteger(it.epochSecond))) }
+        return FakeClient(option.captured, connection)
+    }
+
+    /** A client that has heard from Telegram, which says it is [time]. */
+    private fun connected(account: String, time: Instant): FakeClient = attach(account).apply {
+        report(time)
+        state(TdApi.ConnectionStateReady())
     }
 
     private fun pass(duration: Duration) {
@@ -100,8 +119,8 @@ class TelegramTimeTest {
     @Test
     fun `the check before dispatch uses the time of the sending account`() {
         val sent = mutableListOf<TdApi.Function<*>>()
-        attach("lagging")(start.plusSeconds(30))
-        attach("fast")(start.minusSeconds(30))
+        connected("lagging", start.plusSeconds(30))
+        connected("fast", start.minusSeconds(30))
         val lagging = service("lagging", sent)
         val fast = service("fast", sent)
         val unknown = service("unknown", sent)
@@ -126,8 +145,8 @@ class TelegramTimeTest {
         val context = TelegramAccountContext(registry)
         val telegram = AccountRoutingTelegramClientService(registry, context).proxy
         val sent = mutableListOf<TdApi.Function<*>>()
-        attach("lagging")(start.plusSeconds(30))
-        attach("fast")(start.minusSeconds(30))
+        connected("lagging", start.plusSeconds(30))
+        connected("fast", start.minusSeconds(30))
         for (label in listOf("lagging", "fast", "unknown")) {
             registry.register(TelegramAccountRegistry.AccountHandle(label, service(label, sent)))
         }
@@ -164,7 +183,7 @@ class TelegramTimeTest {
 
     @Test
     fun `a jump of the local clock does not move the time of an account`() {
-        attach("work")(start)
+        connected("work", start)
         pass(Duration.ofSeconds(100))
         for (jump in listOf(30L, -60L)) {
             local = local.plusSeconds(jump)
@@ -175,34 +194,98 @@ class TelegramTimeTest {
 
     @Test
     fun `time spent asleep counts although the local clock is still behind`() {
-        attach("work")(start.plusSeconds(30))
+        connected("work", start.plusSeconds(30))
         // The monotonic clock keeps counting during the sleep; the local one is wrong after it.
         nanos += Duration.ofHours(8).toNanos()
         assertEquals(start.plusSeconds(30).plus(Duration.ofHours(8)), now("work"))
     }
 
     @Test
-    fun `a replaced or closed client leaves no time behind`() {
-        val old = attach("work")
-        old(start.plusSeconds(30))
+    fun `a difference saved before the clock was corrected does not relax the check`() {
+        val sent = mutableListOf<TdApi.Function<*>>()
+        val service = service("work", sent)
+        // The local clock was 60 s fast on the last run and is correct now; TDLib still subtracts the 60 s.
+        val client = attach("work")
+        client.report(start.minusSeconds(60))
+        client.state(TdApi.ConnectionStateConnecting())
+
+        assertFailsWith<InvalidToolInputException> { service.scheduleMessage(42, "x", start.plusLead(5)) }
+        assertFailsWith<InvalidToolInputException> { service.scheduleMessage(42, "x", start.plusLead(-30)) }
+        assertEquals(0, sent.size)
+        assertEquals(emptyList(), warnings(), "a value without an answer from Telegram proves nothing about the clock")
+
+        client.report(start)
+        client.state(TdApi.ConnectionStateUpdating())
+        assertEquals(start, now("work"))
+        assertEquals(emptyList(), warnings())
+    }
+
+    @Test
+    fun `a clock corrected before the connection does not relax the check`() {
+        val sent = mutableListOf<TdApi.Function<*>>()
+        val service = service("work", sent)
+        // Started five minutes slow without a saved difference, then set by NTP while still connecting.
+        val client = attach("work")
+        client.report(local)
+        pass(Duration.ofSeconds(2))
+        local += Duration.ofMinutes(5)
+
+        assertFailsWith<InvalidToolInputException> { service.scheduleMessage(42, "x", local.plusLead(3)) }
+        // The same value again is no answer from Telegram either.
+        client.report(local.minus(Duration.ofMinutes(5)))
+        assertFailsWith<InvalidToolInputException> { service.scheduleMessage(42, "x", local.plusLead(3)) }
+        assertEquals(0, sent.size)
+        assertEquals(emptyList(), warnings())
+    }
+
+    @Test
+    fun `a lagging clock is covered before and after Telegram answered`() {
+        val client = attach("work")
+        client.report(start.plusSeconds(30)) // from the difference saved on the last run
+        for (state in listOf(TdApi.ConnectionStateWaitingForNetwork(), TdApi.ConnectionStateConnectingToProxy(), TdApi.ConnectionStateConnecting())) {
+            client.state(state)
+            assertEquals(start.plusSeconds(30), now("work"))
+        }
+        assertEquals(emptyList(), warnings())
+
+        // TDLib sends no second value when the first one was right within half a second.
+        client.state(TdApi.ConnectionStateUpdating())
         assertEquals(start.plusSeconds(30), now("work"))
+        assertEquals(1, warnings().size)
+
+        client.state(TdApi.ConnectionStateConnecting())
+        local = start.plusSeconds(90)
+        assertEquals(start.plusSeconds(30), now("work"), "a confirmed time stays valid while offline")
+    }
+
+    @Test
+    fun `a replaced or closed client leaves no time behind and does not confirm the new one`() {
+        val old = connected("work", start.plusSeconds(3))
+        assertEquals(start.plusSeconds(3), now("work"))
 
         val fresh = attach("work")
         assertEquals(local, now("work"))
-        old(start.plusSeconds(30))
+        old.report(start.plusSeconds(30))
+        old.state(TdApi.ConnectionStateReady())
         assertEquals(local, now("work"), "a late report of the old client must be ignored")
-        fresh(start.minusSeconds(2))
-        assertEquals(start.minusSeconds(2), now("work"))
+        fresh.report(start.minusSeconds(30))
+        old.state(TdApi.ConnectionStateReady())
+        assertEquals(local, now("work"), "only the new client's own connection confirms its time")
+        assertEquals(emptyList(), warnings())
+        fresh.state(TdApi.ConnectionStateReady())
+        assertEquals(start.minusSeconds(30), now("work"))
+        assertEquals(1, warnings().size)
 
         factory.release("work")
-        fresh(start.minusSeconds(2))
+        fresh.report(start.plusSeconds(60))
         assertEquals(local, now("work"))
+        assertEquals(1, warnings().size, "a closed client must not warn")
     }
 
     @Test
     fun `the local clock is used when the monotonic clock cannot be read`() {
         time.monotonicNanos = { null }
-        attach("work")(start.plusSeconds(30))
+        connected("work", start.plusSeconds(30))
         assertEquals(local, now("work"))
     }
 
@@ -224,8 +307,7 @@ class TelegramTimeTest {
         fun warnsAt(offsetMillis: Long): Boolean {
             logs.list.clear()
             local = start.plusMillis(offsetMillis)
-            attach("work")(start)
-            now("work")
+            connected("work", start)
             return warnings().isNotEmpty()
         }
         assertEquals(listOf(false, true), listOf(-4_999L, -5_000L).map(::warnsAt))
@@ -233,26 +315,21 @@ class TelegramTimeTest {
         // True difference 4.9 s, reported as 5.8 s because Telegram's 0.9 s were cut off.
         local = start.plusMillis(900 + 4_900)
         logs.list.clear()
-        attach("work")(start.plusMillis(900))
+        connected("work", start.plusMillis(900))
         now("work")
         assertEquals(emptyList(), warnings())
     }
 
     @Test
     fun `one warning per account until the clocks agree again or the difference changes a lot`() {
-        val work = attach("work")
-        val home = attach("home")
-        // The first value may stem from the last run, so it is not reported on its own.
-        work(start.plusSeconds(30))
-        assertEquals(emptyList(), warnings())
-        work(start.plusSeconds(30))
+        val work = connected("work", start.plusSeconds(30))
+        work.report(start.plusSeconds(30))
         repeat(3) { now("work"); pass(Duration.ofMinutes(1)) }
         assertEquals(1, warnings().size)
         assertTrue(warnings().single().contains("at least 30 seconds behind Telegram time (account 'work')"), warnings().single())
         assertTrue(warnings().single().contains("NTP"))
 
-        home(local.minusSeconds(31))
-        now("home")
+        connected("home", local.minusSeconds(31))
         assertEquals(2, warnings().size)
         assertTrue(warnings().last().contains("at least 30 seconds ahead of Telegram time (account 'home')"), warnings().last())
 
@@ -281,6 +358,19 @@ class TelegramTimeTest {
         Thread.sleep(50)
         val elapsed = assertNotNull(SuspendAwareClock.nanos()) - first
         assertTrue(elapsed in 50_000_000L..(System.nanoTime() - before + 1_000_000), "elapsed $elapsed ns")
+    }
+
+    @Test
+    fun `a clock that cannot be read is reported once`() {
+        val logger = LoggerFactory.getLogger(SuspendAwareClock::class.java) as Logger
+        logger.addAppender(logs)
+        try {
+            // No such clock on Linux and macOS, no such function on Windows.
+            repeat(3) { assertNull(SuspendAwareClock.read(9_999)) }
+        } finally {
+            logger.detachAppender(logs)
+        }
+        assertEquals(1, warnings().size)
     }
 
     @Test
