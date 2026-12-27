@@ -65,7 +65,7 @@ An invalid HTML/Markdown parse explicitly verified before any write is also
 saved as `REJECTED`. Its `INVALID_INPUT` error is not retryable: correct the
 formatting and use a new key for the changed request. Parser failures after an
 earlier write remain `UNKNOWN`; other parser errors keep their normal policies.
-A keyed `schedule_message` whose `send_at` falls below the 15-second minimum
+A keyed `schedule_message` whose `send_at` falls below the 20-second minimum
 lead time before dispatch is saved as `REJECTED` the same way; use a new key
 with a later `send_at`.
 A send that was handed to

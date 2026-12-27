@@ -195,9 +195,10 @@ internal object ScheduledMessageInputs {
     /**
      * Telegram sends a scheduled message immediately when send_at is less than
      * 10 seconds in the future (https://core.telegram.org/api/scheduled-messages).
-     * Keep a small margin above 10 seconds for dispatch latency and clock skew.
+     * Keep a margin above 10 seconds for dispatch latency and clock skew.
+     * TdLibRequestExecutor checks it once more directly before dispatch.
      */
-    const val MIN_LEAD_TIME_SECONDS: Long = 15L
+    const val MIN_LEAD_TIME_SECONDS: Long = 20L
 
     fun resolveChat(arguments: Map<String, Any>, resolver: EntityResolverService, guardrails: GuardrailService): Long {
         val chatId = resolver.resolve(arguments["chat_id"] ?: throw InvalidToolInputException("chat_id is required"))

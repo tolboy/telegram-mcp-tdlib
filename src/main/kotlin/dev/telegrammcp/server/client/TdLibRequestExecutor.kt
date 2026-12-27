@@ -6,6 +6,7 @@ import dev.telegrammcp.server.exception.TelegramApiException
 import dev.telegrammcp.server.exception.TelegramBusyException
 import dev.telegrammcp.server.exception.TelegramTimeoutException
 import dev.telegrammcp.server.exception.TelegramUnavailableException
+import dev.telegrammcp.server.tool.message.ScheduledMessageInputs
 import dev.telegrammcp.server.util.StructuredLogger
 import io.github.resilience4j.bulkhead.Bulkhead
 import io.github.resilience4j.circuitbreaker.CircuitBreaker
@@ -95,6 +96,7 @@ internal class TdLibRequestExecutor(
         val observer = if (function is TdApi.SendMessage || function is TdApi.SendMessageAlbum || function is TdApi.ForwardMessages)
             SendObservationContext.capture() else null
         TdLibRequestAwaiter.ensureNotCancelled(function)
+        ensureScheduleLeadTime(function)
         if (!TdLibRequestAwaiter.isReadOnly(function)) ToolCallDeadline.markWriteDispatched()
         timeoutHealth.onDispatch()
         client.send(function) { result ->
@@ -118,6 +120,24 @@ internal class TdLibRequestExecutor(
                 error.healthFailure = timeoutHealth.countsTowardBreaker(scopeOf(function))
             }
             throw error
+        }
+    }
+
+    /**
+     * Last lead-time check of a request that sets a schedule. It runs after every
+     * local wait (earlier reads, rate limiter), because Telegram sends the message
+     * immediately when its time is too close.
+     */
+    private fun ensureScheduleLeadTime(function: TdApi.Function<*>) {
+        val state = when (function) {
+            is TdApi.SendMessage -> function.options?.schedulingState
+            is TdApi.EditMessageSchedulingState -> function.schedulingState
+            else -> null
+        }
+        if (state is TdApi.MessageSchedulingStateSendAtDate) {
+            ScheduledMessageInputs.requireLeadTime(
+                state.sendDate, "send_at", preWriteValidationFailed = !ToolCallDeadline.writeDispatched(),
+            )
         }
     }
 
