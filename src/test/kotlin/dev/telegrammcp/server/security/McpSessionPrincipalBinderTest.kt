@@ -1,6 +1,7 @@
 package dev.telegrammcp.server.security
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import jakarta.servlet.ServletOutputStream
+import jakarta.servlet.WriteListener
 import jakarta.servlet.http.HttpServletResponse
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
@@ -9,11 +10,15 @@ import org.springframework.mock.web.MockAsyncContext
 import org.springframework.mock.web.MockHttpServletRequest
 import org.springframework.mock.web.MockHttpServletResponse
 import org.springframework.security.core.context.SecurityContextHolder
+import tools.jackson.databind.json.JsonMapper
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.time.Duration
 import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
@@ -283,17 +288,25 @@ class McpSessionPrincipalBinderTest {
         assertEquals(256, defaults.maxPerPrincipal)
         assertEquals(Duration.ofMinutes(30), defaults.idleTimeout)
         assertEquals(Duration.ofSeconds(30), defaults.sweepInterval())
+        assertEquals(Duration.ofSeconds(5), defaults.probeTimeout())
         assertEquals(Duration.ofMillis(50), McpSessionProperties(idleTimeout = Duration.ofMillis(200)).sweepInterval())
+        assertEquals(Duration.ofMillis(1_400), McpSessionProperties(idleTimeout = Duration.ofMillis(350)).probeTimeout())
 
         assertThrows<IllegalArgumentException> { McpSessionProperties(maxSessions = 0) }
         assertThrows<IllegalArgumentException> { McpSessionProperties(maxSessions = 4, maxPerPrincipal = 5) }
         assertThrows<IllegalArgumentException> { McpSessionProperties(idleTimeout = Duration.ZERO) }
         assertThrows<IllegalArgumentException> { McpSessionProperties(idleTimeout = Duration.ofHours(25)) }
 
-        val mapper = ObjectMapper()
+        val mapper = JsonMapper.builder().build()
         assertTrue(
             McpHttpSecurityConfiguration.isInvalidInitializeRequest(
                 """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}""".toByteArray(),
+                mapper,
+            ),
+        )
+        assertTrue(
+            McpHttpSecurityConfiguration.isInvalidInitializeRequest(
+                """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":null}}""".toByteArray(),
                 mapper,
             ),
         )
@@ -315,5 +328,215 @@ class McpSessionPrincipalBinderTest {
                 mapper,
             ),
         )
+    }
+
+    @Test fun `bounded async probes enforce global and per-principal caps and schedule fairly across principals`() {
+        var now = 0L
+        val dispatched = ArrayList<Runnable>()
+        val probedSessions = ArrayList<String>()
+        val binder = McpSessionPrincipalBinder(
+            maxSessions = 20,
+            maxSessionsPerPrincipal = 10,
+            idleTimeout = Duration.ofSeconds(30),
+            probeTimeout = Duration.ofSeconds(5),
+            maxInFlightProbes = 3,
+            maxInFlightProbesPerPrincipal = 2,
+            nanoTime = { now },
+        )
+        for (i in 1..4) {
+            val id = "alice-$i"
+            assertNotNull(binder.reserve("alice")).use { it.bind(id) }
+            assertNotNull(binder.streamOpenedWithResult(id, probe = {
+                probedSessions += id
+                McpSessionPrincipalBinder.ProbeResult.ALIVE
+            }))
+        }
+        assertNotNull(binder.reserve("bob")).use { it.bind("bob-1") }
+        assertNotNull(binder.streamOpenedWithResult("bob-1", probe = {
+            probedSessions += "bob-1"
+            McpSessionPrincipalBinder.ProbeResult.ALIVE
+        }))
+
+        // Single sweep dispatches at most maxInFlightProbes (3), with at most 2 for alice
+        // and fair round-robin ensuring bob-1 gets probed alongside alice.
+        binder.reclaimIdleSessions(probeDispatcher = { dispatched += it })
+        assertEquals(3, dispatched.size)
+        assertEquals(3, binder.inFlightProbeCount())
+        assertEquals(2, binder.inFlightProbeCount("alice"))
+        assertEquals(1, binder.inFlightProbeCount("bob"))
+
+        // While those 3 probes are still in flight, another sweep dispatches nothing extra.
+        val secondSweep = ArrayList<Runnable>()
+        binder.reclaimIdleSessions(probeDispatcher = { secondSweep += it })
+        assertTrue(secondSweep.isEmpty())
+        assertEquals(3, binder.inFlightProbeCount())
+
+        // Complete the in-flight probes; bob-1 was included in the first batch.
+        dispatched.forEach { it.run() }
+        assertEquals(0, binder.inFlightProbeCount())
+        assertTrue("bob-1" in probedSessions)
+        assertEquals(2, probedSessions.count { it.startsWith("alice-") })
+
+        // Next sweep picks the unprobed alice sessions first (oldest lastProbeAttempt).
+        dispatched.clear()
+        probedSessions.clear()
+        now = TimeUnit.SECONDS.toNanos(1)
+        binder.reclaimIdleSessions(probeDispatcher = { dispatched += it })
+        dispatched.forEach { it.run() }
+        assertTrue("alice-3" in probedSessions && "alice-4" in probedSessions)
+    }
+
+    @Test fun `stuck async probe times out without refreshing touched and keeps task slot bounded until exit`() {
+        var now = 0L
+        val stalledCalls = AtomicInteger(0)
+        val deadCalls = AtomicInteger(0)
+        val expired = ArrayList<String>()
+        val probeEntered = CountDownLatch(1)
+        val releaseProbe = CountDownLatch(1)
+        val pool = Executors.newCachedThreadPool()
+        try {
+            val binder = McpSessionPrincipalBinder(
+                maxSessions = 4,
+                maxSessionsPerPrincipal = 2,
+                idleTimeout = Duration.ofMillis(100),
+                probeTimeout = Duration.ofMillis(200),
+                maxInFlightProbes = 4,
+                maxInFlightProbesPerPrincipal = 2,
+                nanoTime = { now },
+                onSessionExpired = { id -> expired += id; true },
+            )
+            assertNotNull(binder.reserve("alice")).use { it.bind("stalled") }
+            assertNotNull(binder.reserve("bob")).use { it.bind("idle-bob") }
+            assertNotNull(
+                binder.streamOpenedWithResult(
+                    sessionId = "stalled",
+                    probe = {
+                        probeEntered.countDown()
+                        releaseProbe.await(5, TimeUnit.SECONDS)
+                        McpSessionPrincipalBinder.ProbeResult.ALIVE
+                    },
+                    onStalled = { stalledCalls.incrementAndGet() },
+                    onDead = { deadCalls.incrementAndGet() },
+                ),
+            )
+
+            // Sweep 1 dispatches the probe for `stalled` without blocking the caller.
+            binder.reclaimIdleSessions(probeDispatcher = { pool.execute(it) })
+            assertTrue(probeEntered.await(2, TimeUnit.SECONDS))
+            assertEquals(1, binder.inFlightProbeCount("alice"))
+
+            // At t=120ms, idle-bob expires while `stalled`'s probe is still blocked.
+            now = TimeUnit.MILLISECONDS.toNanos(120)
+            assertEquals(1, binder.reclaimIdleSessions(probeDispatcher = { pool.execute(it) }))
+            assertEquals(listOf("idle-bob"), expired)
+            assertEquals(1, binder.sessionCount("alice"))
+
+            // At t=250ms (>= probeTimeout 200ms), watchdog removes `stalled`'s stream without
+            // refreshing `touched`, triggers onStalled, keeps the in-flight slot held until exit,
+            // and dispatches async eviction for `stalled`.
+            now = TimeUnit.MILLISECONDS.toNanos(250)
+            binder.reclaimIdleSessions(probeDispatcher = { pool.execute(it) })
+            assertEquals(1, stalledCalls.get())
+            assertEquals(1, binder.inFlightProbeCount("alice"))
+
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while ("stalled" !in expired && System.nanoTime() < deadline) Thread.sleep(10)
+            assertTrue("stalled" in expired)
+            assertEquals(0, binder.sessionCount("alice"))
+
+            // Once the blocked probe finally returns, it calls onDead and releases its slot.
+            releaseProbe.countDown()
+            val slotDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (binder.inFlightProbeCount() > 0 && System.nanoTime() < slotDeadline) Thread.sleep(10)
+            assertEquals(0, binder.inFlightProbeCount())
+            assertEquals(1, deadCalls.get())
+        } finally {
+            releaseProbe.countDown()
+            pool.shutdownNow()
+        }
+    }
+
+    @Test fun `LockingSseResponse bounds write and flush waits, never interleaves mid-frame, and markClosed never blocks`() {
+        val blockedInFlush = CountDownLatch(1)
+        val releaseFlush = CountDownLatch(1)
+        val sink = ByteArrayOutputStream()
+        val blockingDelegate = object : ServletOutputStream() {
+            @Volatile var blockNextFlush = false
+            override fun write(b: Int) = synchronized(sink) { sink.write(b) }
+            override fun write(b: ByteArray, off: Int, len: Int) = synchronized(sink) { sink.write(b, off, len) }
+            override fun flush() {
+                if (blockNextFlush) {
+                    blockedInFlush.countDown()
+                    releaseFlush.await(5, TimeUnit.SECONDS)
+                }
+            }
+            override fun isReady(): Boolean = true
+            override fun setWriteListener(writeListener: WriteListener?) {}
+        }
+        val mockRes = object : MockHttpServletResponse() {
+            override fun getOutputStream(): ServletOutputStream = blockingDelegate
+        }.apply { contentType = "text/event-stream" }
+
+        var now = 0L
+        val sse = McpSessionPrincipalFilter.LockingSseResponse(
+            response = mockRes,
+            probeTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(200),
+            nanoTime = { now },
+        )
+
+        // Mid-frame partial write: sendHeartbeat must return BUSY and never insert keep-alive mid-frame.
+        val out = sse.outputStream
+        out.write("event: message\ndata: {\"a\":1}".toByteArray(Charsets.UTF_8))
+        assertEquals(McpSessionPrincipalBinder.ProbeResult.BUSY, sse.sendHeartbeat())
+        out.write("\n\n".toByteArray(Charsets.UTF_8))
+        assertEquals(McpSessionPrincipalBinder.ProbeResult.ALIVE, sse.sendHeartbeat())
+        assertEquals("event: message\ndata: {\"a\":1}\n\n: keep-alive\n\n", sink.toString(Charsets.UTF_8))
+
+        // Block a heartbeat inside flush() and verify flush(), write(), and markClosed() do not hang.
+        blockingDelegate.blockNextFlush = true
+        val pool = Executors.newSingleThreadExecutor()
+        try {
+            val probeFuture = pool.submit(Callable { sse.sendHeartbeat() })
+            assertTrue(blockedInFlush.await(2, TimeUnit.SECONDS))
+
+            // Concurrent flush() and flushBuffer() (used by DELETE / DefaultSseBuilder.complete())
+            // must return promptly instead of waiting on the stuck heartbeat lock.
+            val flushStart = System.nanoTime()
+            sse.flushBuffer()
+            out.flush()
+            val flushMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - flushStart)
+            assertTrue(flushMs < 500, "flushBuffer()/flush() waited ${flushMs}ms on stuck heartbeat lock")
+            assertTrue(sse.isBroken())
+
+            // Concurrent write() (Spring SSE event) must throw IOException immediately once broken.
+            val writeStart = System.nanoTime()
+            assertThrows<IOException> { out.write("data: next\n\n".toByteArray(Charsets.UTF_8)) }
+            val writeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - writeStart)
+            assertTrue(writeMs < 500, "write() waited ${writeMs}ms on stuck heartbeat lock")
+
+            // markClosed() is lock-free and never waits.
+            sse.markClosed()
+
+            releaseFlush.countDown()
+            probeFuture.get(2, TimeUnit.SECONDS)
+        } finally {
+            releaseFlush.countDown()
+            pool.shutdownNow()
+        }
+    }
+
+    @Test fun `evictOrphanSession cleans up unowned SDK sessions without touching owned sessions`() {
+        val evicted = ArrayList<String>()
+        val binder = McpSessionPrincipalBinder(
+            maxSessions = 2,
+            maxSessionsPerPrincipal = 2,
+            onSessionExpired = { id -> evicted += id; true },
+        )
+        assertNotNull(binder.reserve("alice")).use { it.bind("owned-1") }
+        assertFalse(binder.evictOrphanSession("owned-1"))
+        assertTrue(evicted.isEmpty())
+        assertTrue(binder.evictOrphanSession("orphan-99"))
+        assertEquals(listOf("orphan-99"), evicted)
+        assertNull(binder.decide("owned-1", "alice"))
     }
 }

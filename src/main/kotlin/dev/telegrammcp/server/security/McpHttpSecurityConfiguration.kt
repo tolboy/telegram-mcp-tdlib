@@ -1,11 +1,11 @@
 package dev.telegrammcp.server.security
 
-import com.fasterxml.jackson.databind.ObjectMapper
 import dev.telegrammcp.server.resource.ResourceSubscriptionRegistry
 import io.modelcontextprotocol.common.McpTransportContext
 import io.modelcontextprotocol.json.jackson3.JacksonMcpJsonMapper
 import io.modelcontextprotocol.spec.McpError
 import io.modelcontextprotocol.spec.McpSchema
+import io.modelcontextprotocol.spec.McpStreamableServerSession
 import jakarta.servlet.ServletRequest
 import jakarta.servlet.ServletRequestWrapper
 import jakarta.servlet.http.Cookie
@@ -18,6 +18,7 @@ import org.springframework.ai.mcp.customizer.McpSyncServerCustomizer
 import org.springframework.ai.mcp.server.common.autoconfigure.properties.McpServerStreamableHttpProperties
 import org.springframework.ai.mcp.server.webmvc.transport.WebMvcStreamableServerTransportProvider
 import org.springframework.beans.factory.ObjectProvider
+import org.springframework.beans.factory.SmartInitializingSingleton
 import org.springframework.beans.factory.annotation.Qualifier
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
 import org.springframework.boot.context.properties.ConfigurationProperties
@@ -57,6 +58,7 @@ import java.time.Duration
 import java.util.Locale
 import java.util.Optional
 import java.util.OptionalLong
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
@@ -91,17 +93,34 @@ data class McpSessionProperties(
         }
     }
 
+    /**
+     * Write/probe timeout for stalled SSE streams: 5s at the default 30m idle timeout,
+     * scaled down proportionally for short test idle timeouts while remaining above
+     * [idleTimeout] so unrelated sessions visibly expire while a sibling stream stalls.
+     */
+    fun probeTimeout(): Duration {
+        val scaled = idleTimeout.multipliedBy(4)
+        return when {
+            scaled < MIN_PROBE_TIMEOUT -> MIN_PROBE_TIMEOUT
+            scaled > MAX_PROBE_TIMEOUT -> MAX_PROBE_TIMEOUT
+            else -> scaled
+        }
+    }
+
     companion object {
         const val MAX_SESSIONS_CEILING = 65_536
         val MAX_IDLE_TIMEOUT: Duration = Duration.ofHours(24)
         val MIN_SWEEP_INTERVAL: Duration = Duration.ofMillis(25)
         val MAX_SWEEP_INTERVAL: Duration = Duration.ofSeconds(30)
+        val MIN_PROBE_TIMEOUT: Duration = Duration.ofSeconds(1)
+        val MAX_PROBE_TIMEOUT: Duration = McpSessionPrincipalBinder.DEFAULT_PROBE_TIMEOUT
     }
 }
 
 @Configuration
 class McpHttpSecurityConfiguration {
     private val log = LoggerFactory.getLogger(McpHttpSecurityConfiguration::class.java)
+    private val initSessionTracker = ThreadLocal<String?>()
 
     @Bean
     @Profile("!stdio")
@@ -132,50 +151,89 @@ class McpHttpSecurityConfiguration {
     @Bean
     @Profile("!stdio")
     @ConditionalOnProperty(prefix = "spring.ai.mcp.server", name = ["enabled"], havingValue = "true", matchIfMissing = true)
+    fun mcpSessionFactoryTrackingInitializer(
+        transport: WebMvcStreamableServerTransportProvider,
+    ): SmartInitializingSingleton = SmartInitializingSingleton {
+        installInitSessionTracker(transport)
+    }
+
+    @Bean
+    @Profile("!stdio")
+    @ConditionalOnProperty(prefix = "spring.ai.mcp.server", name = ["enabled"], havingValue = "true", matchIfMissing = true)
     fun webMvcStreamableServerRouterFunction(
         transport: WebMvcStreamableServerTransportProvider,
+        @Qualifier("mcpServerJsonMapper") mcpJsonMapper: JsonMapper,
         properties: McpServerStreamableHttpProperties,
-    ): RouterFunction<ServerResponse> {
-        val bodyMapper = ObjectMapper()
-        return transport.routerFunction.filter { request, next ->
-            if (properties.isDisallowDelete && request.method() == HttpMethod.DELETE) {
-                return@filter ServerResponse.status(HttpStatus.METHOD_NOT_ALLOWED).build()
-            }
-            if (request.method() == HttpMethod.POST &&
-                request.headers().header(McpSessionPrincipalBinder.HEADER).isEmpty()
-            ) {
-                val cached = findCachedBody(request.servletRequest())
-                val (bytes, forwarded) = if (cached != null) {
-                    cached to request
-                } else if (request.servletRequest().contentLengthLong > McpRoutingHeaderPolicy.MAX_BODY_BYTES) {
-                    return@filter next.handle(request)
-                } else {
-                    val read = request.servletRequest().inputStream.readNBytes(McpRoutingHeaderPolicy.MAX_BODY_BYTES + 1)
-                    if (read.size > McpRoutingHeaderPolicy.MAX_BODY_BYTES) {
-                        return@filter ServerResponse.status(HttpServletResponse.SC_REQUEST_ENTITY_TOO_LARGE)
-                            .body(
-                                McpError.builder(McpSchema.ErrorCodes.INVALID_REQUEST)
-                                    .message("Request body exceeds 1 MiB")
-                                    .build(),
-                            )
-                    }
-                    read to ServerRequest.from(request).body(read).build()
-                }
-                // Spring AI 2.1.0 + MCP SDK 2.2.1 insert the session into transport.sessions
-                // before initResult.block(), where List.of(...).contains(null) throws NPE on
-                // missing protocolVersion and leaks an unowned session. Reject early with 400.
-                if (isInvalidInitializeRequest(bytes, bodyMapper)) {
-                    return@filter ServerResponse.badRequest()
-                        .body(
-                            McpError.builder(McpSchema.ErrorCodes.INVALID_PARAMS)
-                                .message("Invalid initialize request: protocolVersion is required")
-                                .build(),
-                        )
-                }
-                return@filter next.handle(forwarded)
-            }
-            next.handle(request)
+        binder: McpSessionPrincipalBinder,
+    ): RouterFunction<ServerResponse> = transport.routerFunction.filter { request, next ->
+        if (properties.isDisallowDelete && request.method() == HttpMethod.DELETE) {
+            return@filter ServerResponse.status(HttpStatus.METHOD_NOT_ALLOWED).build()
         }
+        if (request.method() == HttpMethod.POST &&
+            request.headers().header(McpSessionPrincipalBinder.HEADER).isEmpty()
+        ) {
+            // No legitimate sessionless MCP request (only `initialize`) exceeds 1 MiB.
+            // Enforce the limit consistently for both declared Content-Length and chunked
+            // bodies (including truncated CachedBodyRequest from McpCancellationFilter)
+            // before reaching the SDK transport.
+            if (request.servletRequest().contentLengthLong > McpRoutingHeaderPolicy.MAX_BODY_BYTES) {
+                return@filter payloadTooLargeResponse()
+            }
+            val cached = findCachedBody(request.servletRequest())
+            val (bytes, forwarded) = if (cached != null) {
+                if (cached.size > McpRoutingHeaderPolicy.MAX_BODY_BYTES) {
+                    return@filter payloadTooLargeResponse()
+                }
+                cached to request
+            } else {
+                val read = request.servletRequest().inputStream.readNBytes(McpRoutingHeaderPolicy.MAX_BODY_BYTES + 1)
+                if (read.size > McpRoutingHeaderPolicy.MAX_BODY_BYTES) {
+                    return@filter payloadTooLargeResponse()
+                }
+                read to ServerRequest.from(request).body(read).build()
+            }
+            // Spring AI 2.1.0 + MCP SDK 2.2.1 insert the session into transport.sessions
+            // before initResult.block(), where missing params or null protocolVersion throw
+            // and leak an unowned session. Reject early with 400 using the same JSON mapper.
+            if (isInvalidInitializeRequest(bytes, mcpJsonMapper)) {
+                return@filter ServerResponse.badRequest()
+                    .body(
+                        McpError.builder(McpSchema.ErrorCodes.INVALID_PARAMS)
+                            .message("Invalid initialize request: protocolVersion is required")
+                            .build(),
+                    )
+            }
+            // Defense in depth: track any session created during handleInitRequest and
+            // evict it immediately if initialize fails via any other SDK failure path.
+            initSessionTracker.remove()
+            try {
+                val response = next.handle(forwarded)
+                val startedId = initSessionTracker.get()
+                val headerId = response.headers().getFirst(McpSessionPrincipalBinder.HEADER)
+                val succeeded = response.statusCode().is2xxSuccessful && headerId != null
+                if (!succeeded) {
+                    val orphanId = startedId ?: headerId
+                    if (orphanId != null) {
+                        binder.evictOrphanSession(orphanId)
+                    }
+                } else {
+                    request.servletRequest().setAttribute(McpSessionPrincipalFilter.STARTED_SESSION_ATTR, headerId)
+                    if (startedId != null && startedId != headerId) {
+                        binder.evictOrphanSession(startedId)
+                    }
+                }
+                return@filter response
+            } catch (failure: Throwable) {
+                val orphanId = initSessionTracker.get()
+                if (orphanId != null) {
+                    runCatching { binder.evictOrphanSession(orphanId) }
+                }
+                throw failure
+            } finally {
+                initSessionTracker.remove()
+            }
+        }
+        next.handle(request)
     }
 
     @Bean
@@ -199,6 +257,7 @@ class McpHttpSecurityConfiguration {
             maxSessions = sessionProperties.maxSessions,
             maxSessionsPerPrincipal = sessionProperties.maxPerPrincipal,
             idleTimeout = sessionProperties.idleTimeout,
+            probeTimeout = sessionProperties.probeTimeout(),
             onSessionExpired = { sessionId ->
                 val released = try {
                     val handler = resolveDeleteHandler()
@@ -251,7 +310,42 @@ class McpHttpSecurityConfiguration {
         }
     }
 
+    private fun installInitSessionTracker(transport: WebMvcStreamableServerTransportProvider) {
+        try {
+            val field = WebMvcStreamableServerTransportProvider::class.java
+                .getDeclaredField("sessionFactory")
+                .apply { isAccessible = true }
+            val current = field.get(transport) as? McpStreamableServerSession.Factory ?: return
+            if (current is TrackingSessionFactory) return
+            transport.setSessionFactory(TrackingSessionFactory(current, initSessionTracker))
+        } catch (failure: Exception) {
+            log.warn("Could not attach failed-initialize session tracker to MCP transport: {}", failure.message)
+        }
+    }
+
+    private class TrackingSessionFactory(
+        private val delegate: McpStreamableServerSession.Factory,
+        private val tracker: ThreadLocal<String?>,
+    ) : McpStreamableServerSession.Factory {
+        override fun startSession(
+            initializeRequest: McpSchema.InitializeRequest?,
+        ): McpStreamableServerSession.McpStreamableServerSessionInit {
+            val init = delegate.startSession(initializeRequest)
+            tracker.set(init.session().id)
+            return init
+        }
+    }
+
     companion object {
+        private fun payloadTooLargeResponse(): ServerResponse =
+            ServerResponse.status(HttpServletResponse.SC_REQUEST_ENTITY_TOO_LARGE)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(
+                    McpError.builder(McpSchema.ErrorCodes.INVALID_REQUEST)
+                        .message("Request body exceeds 1 MiB")
+                        .build(),
+                )
+
         private fun findCachedBody(request: ServletRequest): ByteArray? {
             var current: ServletRequest? = request
             while (current != null) {
@@ -261,19 +355,23 @@ class McpHttpSecurityConfiguration {
             return null
         }
 
-        internal fun isInvalidInitializeRequest(bytes: ByteArray, mapper: ObjectMapper): Boolean {
+        internal fun isInvalidInitializeRequest(bytes: ByteArray, mapper: JsonMapper): Boolean {
             val root = runCatching { mapper.readTree(bytes) }.getOrNull() ?: return false
             if (!root.isObject) return false
-            if (root.path("method").takeIf { it.isTextual }?.asText() != McpSchema.METHOD_INITIALIZE) return false
+            if (root.path("method").takeIf { it.isString }?.asString() != McpSchema.METHOD_INITIALIZE) return false
             val params = root.get("params")
             if (params == null || !params.isObject) return true
             val protocolVersion = params.get("protocolVersion")
-            return protocolVersion == null || !protocolVersion.isTextual || protocolVersion.asText().isBlank()
+            return protocolVersion == null || !protocolVersion.isString || protocolVersion.asString().isBlank()
         }
     }
 }
 
-/** Periodically reclaims idle streamless sessions and keeps active stream subscriptions fresh. */
+/**
+ * Periodically reclaims idle streamless sessions and dispatches bounded SSE
+ * heartbeat probes on virtual threads so a stalled client never delays eviction
+ * or probing for other sessions.
+ */
 class McpSessionSweepLifecycle(
     private val binder: McpSessionPrincipalBinder,
     private val sweepInterval: Duration,
@@ -281,15 +379,23 @@ class McpSessionSweepLifecycle(
     @Volatile
     private var scheduler: ScheduledExecutorService? = null
 
+    @Volatile
+    private var probeExecutor: ExecutorService? = null
+
     @Synchronized
     override fun start() {
         if (scheduler != null) return
         val intervalMs = sweepInterval.toMillis().coerceAtLeast(1L)
+        val executor = Executors.newThreadPerTaskExecutor(
+            Thread.ofVirtual().name("mcp-sse-probe-", 0).factory(),
+        )
+        probeExecutor = executor
+        val dispatcher: (Runnable) -> Unit = { task -> executor.execute(task) }
         scheduler = Executors.newSingleThreadScheduledExecutor { task ->
             Thread(task, "mcp-session-reaper").apply { isDaemon = true }
         }.also {
             it.scheduleWithFixedDelay(
-                { runCatching { binder.reclaimIdleSessions() } },
+                { runCatching { binder.reclaimIdleSessions(probeDispatcher = dispatcher) } },
                 intervalMs,
                 intervalMs,
                 TimeUnit.MILLISECONDS,
@@ -301,6 +407,8 @@ class McpSessionSweepLifecycle(
     override fun stop() {
         scheduler?.shutdownNow()
         scheduler = null
+        probeExecutor?.shutdownNow()
+        probeExecutor = null
     }
 
     override fun isRunning(): Boolean = scheduler != null

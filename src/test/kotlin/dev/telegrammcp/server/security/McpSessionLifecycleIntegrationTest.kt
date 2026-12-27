@@ -14,14 +14,19 @@ import io.modelcontextprotocol.client.McpClient
 import io.modelcontextprotocol.client.McpSyncClient
 import io.modelcontextprotocol.client.transport.HttpClientStreamableHttpTransport
 import io.modelcontextprotocol.spec.McpSchema
+import io.modelcontextprotocol.spec.McpStreamableServerSession
+import reactor.core.publisher.Mono
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.springframework.ai.mcp.server.webmvc.transport.WebMvcStreamableServerTransportProvider
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.core.env.Environment
 import org.springframework.test.context.ActiveProfiles
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
+import java.io.ByteArrayInputStream
+import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URI
 import java.net.http.HttpClient
@@ -66,6 +71,7 @@ class McpSessionLifecycleIntegrationTest {
     @Autowired lateinit var accounts: TelegramAccountRegistry
     @Autowired lateinit var journal: ChangeJournal
     @Autowired lateinit var subscriptionRegistry: ResourceSubscriptionRegistry
+    @Autowired lateinit var transport: WebMvcStreamableServerTransportProvider
 
     private val baseUrl get() = "http://127.0.0.1:${environment.getProperty("local.server.port")}"
 
@@ -225,6 +231,100 @@ class McpSessionLifecycleIntegrationTest {
                     created += key to res.headers().firstValue("Mcp-Session-Id").orElseThrow()
                 }
             } finally {
+                deleteAll(http, created)
+            }
+        }
+    }
+
+    @Test
+    fun `oversized sessionless POST with Content-Length or chunked encoding returns 413 and leaks no SDK sessions`() {
+        HttpClient.newHttpClient().use { http ->
+            val created = mutableListOf<Pair<String, String>>()
+            try {
+                val oversizedMissingParams =
+                    ("""{"jsonrpc":"2.0","id":1,"method":"initialize"}""" + " ".repeat(1_100_000))
+                        .toByteArray(Charsets.UTF_8)
+                val oversizedNullVersion =
+                    """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":null,"capabilities":{},"clientInfo":{"name":"oversized","version":"1"},"pad":"${"x".repeat(1_100_000)}"}}"""
+                        .toByteArray(Charsets.UTF_8)
+                val oversizedValidTrailing =
+                    (INIT_BODY + " ".repeat(1_100_000)).toByteArray(Charsets.UTF_8)
+
+                for (chunked in listOf(false, true)) {
+                    for (payload in listOf(oversizedMissingParams, oversizedNullVersion, oversizedValidTrailing)) {
+                        repeat(2) {
+                            val publisher = if (chunked) {
+                                HttpRequest.BodyPublishers.ofInputStream { ByteArrayInputStream(payload) }
+                            } else {
+                                HttpRequest.BodyPublishers.ofByteArray(payload)
+                            }
+                            val resp = http.send(
+                                HttpRequest.newBuilder(URI("$baseUrl/mcp"))
+                                    .timeout(Duration.ofSeconds(10))
+                                    .header("Authorization", "Bearer alpha-key")
+                                    .header("Accept", "application/json, text/event-stream")
+                                    .header("Content-Type", "application/json")
+                                    .POST(publisher)
+                                    .build(),
+                                HttpResponse.BodyHandlers.ofString(),
+                            )
+                            assertEquals(
+                                413,
+                                resp.statusCode(),
+                                "Expected 413 for oversized sessionless POST (chunked=$chunked, size=${payload.size})",
+                            )
+                        }
+                    }
+                }
+
+                // All 3 global slots (2 alpha, 1 beta) must remain available in both binder and SDK.
+                for (key in listOf("alpha-key", "alpha-key", "beta-key")) {
+                    val res = init(http, key)
+                    assertEquals(
+                        200,
+                        res.statusCode(),
+                        "All global slots must stay free after oversized sessionless POSTs (503 means leaked SDK sessions)",
+                    )
+                    created += key to res.headers().firstValue("Mcp-Session-Id").orElseThrow()
+                }
+            } finally {
+                deleteAll(http, created)
+            }
+        }
+    }
+
+    @Test
+    fun `post-startSession SDK initialize failure cleans up orphan SDK session automatically`() {
+        val factoryField = WebMvcStreamableServerTransportProvider::class.java
+            .getDeclaredField("sessionFactory")
+            .apply { isAccessible = true }
+        val original = factoryField.get(transport) as McpStreamableServerSession.Factory
+        HttpClient.newHttpClient().use { http ->
+            val created = mutableListOf<Pair<String, String>>()
+            try {
+                // Delegate through the installed TrackingSessionFactory so startSession still creates
+                // a real SDK session, then fail initResult.block() after transport.sessions.put().
+                transport.setSessionFactory { req ->
+                    val init = original.startSession(req)
+                    McpStreamableServerSession.McpStreamableServerSessionInit(
+                        init.session(),
+                        Mono.error(IllegalStateException("simulated SDK init failure")),
+                    )
+                }
+                repeat(5) {
+                    val failed = init(http, "alpha-key")
+                    assertEquals(500, failed.statusCode())
+                }
+                transport.setSessionFactory(original)
+
+                // Every global slot must still be usable (no orphan sessions leaked in transport.sessions).
+                for (key in listOf("alpha-key", "alpha-key", "beta-key")) {
+                    val res = init(http, key)
+                    assertEquals(200, res.statusCode(), "Orphan SDK session leaked after failed initialize")
+                    created += key to res.headers().firstValue("Mcp-Session-Id").orElseThrow()
+                }
+            } finally {
+                transport.setSessionFactory(original)
                 deleteAll(http, created)
             }
         }
@@ -580,6 +680,235 @@ class McpSessionKilledStreamIntegrationTest {
                 reader.interrupt()
                 runCatching { socket.close() }
                 runCatching { delete(http, "alpha-key", sessionId) }
+            }
+        }
+    }
+}
+
+/**
+ * Verifies that a connected GET SSE client with a tiny receive buffer that stops
+ * reading cannot stall idle eviction or liveness probing for other sessions (same
+ * or different principal), does not hang concurrent DELETE / SSE writes on a stuck
+ * lock, and is itself closed and reclaimed while live reading streams stay open.
+ */
+@SpringBootTest(
+    webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+    properties = [
+        "mcp.sessions.max-sessions=4",
+        "mcp.sessions.max-per-principal=2",
+        "mcp.sessions.idle-timeout=350ms",
+        "mcp.security.clients[0].id=alpha", "mcp.security.clients[0].api-key=alpha-key",
+        "mcp.security.clients[1].id=beta", "mcp.security.clients[1].api-key=beta-key",
+        "mcp.security.clients[2].id=gamma", "mcp.security.clients[2].api-key=gamma-key",
+    ],
+)
+@ActiveProfiles("test")
+class McpSessionStalledStreamIntegrationTest {
+    @Autowired lateinit var environment: Environment
+    @Autowired lateinit var transport: WebMvcStreamableServerTransportProvider
+    @Autowired lateinit var binder: McpSessionPrincipalBinder
+
+    private val port get() = environment.getProperty("local.server.port")!!.toInt()
+    private val baseUrl get() = "http://127.0.0.1:$port"
+
+    private val initBody =
+        """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"stalled-stream-test","version":"1"}}}"""
+
+    private fun init(http: HttpClient, key: String): HttpResponse<String> = http.send(
+        HttpRequest.newBuilder(URI("$baseUrl/mcp"))
+            .timeout(Duration.ofSeconds(10))
+            .header("Authorization", "Bearer $key")
+            .header("Accept", "application/json, text/event-stream")
+            .header("Content-Type", "application/json")
+            .POST(HttpRequest.BodyPublishers.ofString(initBody))
+            .build(),
+        HttpResponse.BodyHandlers.ofString(),
+    )
+
+    private fun postToolsList(http: HttpClient, key: String, sessionId: String): HttpResponse<String> = http.send(
+        HttpRequest.newBuilder(URI("$baseUrl/mcp"))
+            .timeout(Duration.ofSeconds(10))
+            .header("Authorization", "Bearer $key")
+            .header("Accept", "application/json, text/event-stream")
+            .header("Content-Type", "application/json")
+            .header("Mcp-Session-Id", sessionId)
+            .POST(HttpRequest.BodyPublishers.ofString("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}"""))
+            .build(),
+        HttpResponse.BodyHandlers.ofString(),
+    )
+
+    private fun delete(http: HttpClient, key: String, sessionId: String): HttpResponse<String> = http.send(
+        HttpRequest.newBuilder(URI("$baseUrl/mcp"))
+            .timeout(Duration.ofSeconds(10))
+            .header("Authorization", "Bearer $key")
+            .header("Mcp-Session-Id", sessionId)
+            .DELETE()
+            .build(),
+        HttpResponse.BodyHandlers.ofString(),
+    )
+
+    private fun openRawGetStream(key: String, sessionId: String, receiveBufferBytes: Int? = null): Socket {
+        val socket = Socket()
+        if (receiveBufferBytes != null) {
+            socket.receiveBufferSize = receiveBufferBytes
+        }
+        socket.connect(InetSocketAddress("127.0.0.1", port), 5_000)
+        val req = buildString {
+            append("GET /mcp HTTP/1.1\r\n")
+            append("Host: 127.0.0.1:$port\r\n")
+            append("Authorization: Bearer $key\r\n")
+            append("Accept: text/event-stream\r\n")
+            append("Mcp-Session-Id: $sessionId\r\n")
+            append("Connection: keep-alive\r\n")
+            append("\r\n")
+        }
+        socket.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
+        socket.getOutputStream().flush()
+        Thread.sleep(150)
+        return socket
+    }
+
+    /**
+     * Fills the server-to-client TCP buffers for [sessionId] until a write blocks, then
+     * drains just enough bytes for that in-flight write to complete and release Spring AI's
+     * transport lock, leaving the TCP window full so the very next SSE heartbeat blocks in
+     * Tomcat's write path.
+     */
+    private fun stallWithoutReading(sessionId: String, pool: java.util.concurrent.ExecutorService): java.util.concurrent.Future<*> {
+        val payload = mapOf("pad" to "x".repeat(65_536))
+        for (attempt in 1..512) {
+            val future = pool.submit {
+                runCatching {
+                    transport.notifyClient(sessionId, "notifications/test", payload).block()
+                }
+            }
+            try {
+                future.get(250, TimeUnit.MILLISECONDS)
+            } catch (_: java.util.concurrent.TimeoutException) {
+                return future
+            }
+        }
+        error("Failed to fill TCP send buffer without reading after 512 writes")
+    }
+
+    private fun awaitCondition(timeoutMs: Long, description: String, condition: () -> Boolean): Long {
+        val start = System.nanoTime()
+        val deadline = start + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        while (System.nanoTime() < deadline) {
+            if (condition()) return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+            Thread.sleep(40)
+        }
+        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+        assertTrue(condition(), "Timed out after ${elapsedMs}ms waiting for: $description")
+        return elapsedMs
+    }
+
+    @Test
+    fun `stalled GET SSE client cannot delay idle eviction or probing for other sessions and is reclaimed`() {
+        HttpClient.newHttpClient().use { http ->
+            val pool = Executors.newCachedThreadPool()
+            val created = mutableListOf<Pair<String, String>>()
+            val sockets = mutableListOf<Socket>()
+            val gammaSeen = StringBuilder()
+            var gammaReader: Thread? = null
+            try {
+                // 1. Live reading client on gamma must stay alive throughout.
+                val gammaInit = init(http, "gamma-key")
+                assertEquals(200, gammaInit.statusCode())
+                val gammaId = gammaInit.headers().firstValue("Mcp-Session-Id").orElseThrow()
+                created += "gamma-key" to gammaId
+                val gammaSocket = openRawGetStream("gamma-key", gammaId)
+                sockets += gammaSocket
+                gammaReader = Thread {
+                    runCatching {
+                        val buf = ByteArray(1024)
+                        val input = gammaSocket.getInputStream()
+                        while (!Thread.currentThread().isInterrupted) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            synchronized(gammaSeen) { gammaSeen.append(String(buf, 0, n, Charsets.UTF_8)) }
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+
+                // 2. Open all three peer sessions first so beta (idle) and deadAlpha (killed FIN)
+                //    expire WHILE stalledSocket is actively blocked in Tomcat's write path.
+                val stalledInit = init(http, "alpha-key")
+                assertEquals(200, stalledInit.statusCode())
+                val stalledId = stalledInit.headers().firstValue("Mcp-Session-Id").orElseThrow()
+                created += "alpha-key" to stalledId
+                val stalledSocket = openRawGetStream("alpha-key", stalledId, receiveBufferBytes = 1024)
+                sockets += stalledSocket
+
+                val deadAlphaInit = init(http, "alpha-key")
+                assertEquals(200, deadAlphaInit.statusCode())
+                val deadAlphaId = deadAlphaInit.headers().firstValue("Mcp-Session-Id").orElseThrow()
+                created += "alpha-key" to deadAlphaId
+                val deadAlphaSocket = openRawGetStream("alpha-key", deadAlphaId)
+                deadAlphaSocket.close() // normal FIN
+
+                val idleBetaInit = init(http, "beta-key")
+                assertEquals(200, idleBetaInit.statusCode())
+                val idleBetaId = idleBetaInit.headers().firstValue("Mcp-Session-Id").orElseThrow()
+                created += "beta-key" to idleBetaId
+
+                // 3. Stall alpha's SSE stream (tiny SO_RCVBUF, never reads a single byte).
+                stallWithoutReading(stalledId, pool)
+
+                // 4. Background reaper must reclaim BOTH beta's idle session AND alpha's killed-FIN
+                //    stream promptly (never delayed by Tomcat's 20s default write timeout).
+                awaitCondition(timeoutMs = 2_500, "beta idle session evicted by background reaper") {
+                    binder.sessionCount("beta") == 0
+                }
+                awaitCondition(timeoutMs = 2_500, "alpha killed-FIN stream probed and evicted while sibling stream stalled") {
+                    binder.sessionCount("alpha") <= 1
+                }
+
+                // 5. The stalled stream itself must be closed and its slot freed well before 20s.
+                awaitCondition(timeoutMs = 4_000, "stalled alpha stream closed and evicted") {
+                    binder.sessionCount("alpha") == 0
+                }
+
+                // Confirm the server actually closed the stalled client's TCP connection.
+                stalledSocket.soTimeout = 2_000
+                var sawServerClose = false
+                val drainBuf = ByteArray(16_384)
+                val closeDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4)
+                while (System.nanoTime() < closeDeadline) {
+                    val n = try {
+                        stalledSocket.getInputStream().read(drainBuf)
+                    } catch (_: java.net.SocketTimeoutException) {
+                        0
+                    } catch (_: java.io.IOException) {
+                        -1
+                    }
+                    if (n < 0) {
+                        sawServerClose = true
+                        break
+                    }
+                }
+                assertTrue(sawServerClose, "Expected server to close the stalled client's TCP socket")
+
+                assertEquals(404, postToolsList(http, "beta-key", idleBetaId).statusCode())
+                assertEquals(404, postToolsList(http, "alpha-key", deadAlphaId).statusCode())
+                assertEquals(404, postToolsList(http, "alpha-key", stalledId).statusCode())
+
+                // 6. All 3 reclaimed slots (out of global cap 4; gamma holds 1) are usable in binder AND SDK.
+                for (key in listOf("alpha-key", "alpha-key", "beta-key")) {
+                    val reinit = init(http, key)
+                    assertEquals(200, reinit.statusCode(), "Expected reclaimed slot for $key")
+                    created += key to reinit.headers().firstValue("Mcp-Session-Id").orElseThrow()
+                }
+
+                // 7. Live reading stream on gamma stayed alive and received heartbeats.
+                assertEquals(200, postToolsList(http, "gamma-key", gammaId).statusCode())
+                val received = synchronized(gammaSeen) { gammaSeen.toString() }
+                assertTrue(received.contains(": keep-alive"), "Live client must keep receiving heartbeats")
+            } finally {
+                gammaReader?.interrupt()
+                sockets.forEach { runCatching { it.close() } }
+                pool.shutdownNow()
+                created.forEach { (key, id) -> runCatching { delete(http, key, id) } }
             }
         }
     }

@@ -103,13 +103,17 @@ changes are dropped with one warning until the backlog drains.
   releases ownership, the SDK session, and any subscriptions together.
   Sessions holding a live GET SSE stream stay alive and keep their
   subscriptions refreshed while the stream remains connected; open GET streams
-  are probed with SSE comment heartbeats (`: keep-alive`) so disconnected
-  clients are detected and reclaimed. Session capacity is capped both globally
-  (`mcp.sessions.max-sessions`, default 4,096) and per authenticated principal
-  (`mcp.sessions.max-per-principal`, default 256, including in-flight
-  initializations), and at most 4,096 sessions hold subscriptions. Requests
-  for an unknown session are answered 404 (and a foreign session 403) by the
-  session-principal filter before they reach subscription tracking.
+  are probed asynchronously with SSE comment heartbeats (`: keep-alive`) under
+  bounded concurrency so disconnected or stalled clients (writes stalled past
+  5s) are closed and reclaimed without delaying other sessions. Session
+  capacity is capped both globally (`mcp.sessions.max-sessions`, default 4,096)
+  and per authenticated principal (`mcp.sessions.max-per-principal`, default
+  256, including in-flight initializations), and at most 4,096 sessions hold
+  subscriptions. Requests for an unknown session are answered 404 (and a
+  foreign session 403) by the session-principal filter before they reach
+  subscription tracking. Sessionless `/mcp` POST requests (such as
+  `initialize`) with bodies over 1 MiB are refused with HTTP 413 whether they
+  declare a `Content-Length` or use chunked transfer encoding.
 - **stdio:** the SDK tracks subscriptions itself. The single local identity is
   re-checked before each notification. A coverage gap refreshes only the chats
   URI because the SDK's subscription list is not readable.
