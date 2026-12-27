@@ -534,7 +534,7 @@ Docker, mount the secret file into the container and set the container path.
 | `MCP_AUDIT_ENABLED`        | No       | `true`          | Enable audit logging                     |
 | `MCP_AUDIT_LOG_ARGS`       | No       | `false`         | Include tool arguments in audit logs     |
 | `MCP_AUDIT_MAX_FILE_SIZE_BYTES` | No  | `0` (off)       | Maximum active audit file size in bytes before rotating to `<file>.1`; `0` disables rotation (unbounded, no lock file). Recommended when enabling rotation: `52428800` (50 MiB) |
-| `MCP_AUDIT_MAX_FILES`      | No       | `10`            | Number of rotated audit files (`<file>.1` .. `<file>.N`) retained alongside `MCP_AUDIT_FILE` when rotation is enabled (the oldest records are deleted once this file limit is reached; must be `>= 1` when rotation is enabled) |
+| `MCP_AUDIT_MAX_FILES`      | No       | `10`            | Number of rotated audit files (`<file>.1` .. `<file>.N`) retained alongside `MCP_AUDIT_FILE` when rotation is enabled (the oldest slot is deleted only once every retained slot is full; must be `>= 1` when rotation is enabled) |
 | `MCP_AUDIT_FILE`           | No       | —               | Optional append-only JSONL audit trail; a relative path resolves below the application data directory. Use a persistent encrypted volume |
 | `MCP_BIND_HOST`            | No       | `127.0.0.1`     | Host interface used by docker-compose port publishing |
 | `MCP_AUTH_MODE`            | No       | `api-key`       | `api-key` or opt-in external `oauth` for HTTP deployments |

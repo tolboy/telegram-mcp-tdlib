@@ -182,8 +182,9 @@ data class ServerModeProperties(
         /**
          * Number of rotated audit files (`<file>.1` .. `<file>.<N>`) kept
          * alongside the active log when rotation is enabled (default: 10).
-         * Once this limit is reached, the oldest rotated file is deleted on the
-         * next rotation. Must be at least 1 when rotation is enabled.
+         * The oldest slot is deleted only once every retained slot is full.
+         * A hole left by an interrupted rotation is filled without replacing
+         * another archive. Must be at least 1 when rotation is enabled.
          */
         val maxFiles: Int = DEFAULT_MAX_FILES,
     ) {
