@@ -286,7 +286,7 @@ server-mode:
     # recommended when enabling rotation: 52428800 = 50 MiB).
     max-file-size-bytes: ${MCP_AUDIT_MAX_FILE_SIZE_BYTES:0}
     # Number of rotated audit files (<file>.1 .. <file>.N) kept when rotation is enabled
-    # (oldest rotated records are deleted once this limit is reached).
+    # (oldest slot is deleted only once every retained slot is full).
     max-files: ${MCP_AUDIT_MAX_FILES:10}
 
 # ── Actuator ──────────────────────────────────────────────────────────────────

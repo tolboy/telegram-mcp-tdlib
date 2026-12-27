@@ -9,6 +9,7 @@ import dev.telegrammcp.server.exception.ConfirmationRequiredException
 import dev.telegrammcp.server.exception.FileSecurityException
 import dev.telegrammcp.server.exception.GuardrailViolationException
 import dev.telegrammcp.server.exception.ReadOnlyModeException
+import dev.telegrammcp.server.client.ToolCallDeadline
 import dev.telegrammcp.server.model.AuditCategory
 import dev.telegrammcp.server.model.AuditOutcome
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
@@ -37,6 +38,7 @@ import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.time.Duration
 import java.nio.file.attribute.AclFileAttributeView
 import java.nio.file.attribute.PosixFileAttributeView
 import java.nio.file.attribute.PosixFilePermission
@@ -876,7 +878,7 @@ class AuditServiceTest {
     }
 
     @Test
-    fun `locked partial write rewinds only when nothing else appended and force failure keeps complete line`() {
+    fun `locked partial write keeps written bytes and force failure keeps the complete line`() {
         val target = tempDir.resolve("locked-partial.jsonl")
         val service = auditService(
             logArguments = true,
@@ -905,8 +907,7 @@ class AuditServiceTest {
             )
         }
         service.record("get_history", arguments = mapOf("seq" to "torn"), durationMs = 1)
-        assertEquals(baselineSize, Files.size(target), "Locked partial write should truncate back to start")
-        assertEquals(listOf("baseline"), readSeqs(target))
+        assertTrue(Files.size(target) > baselineSize, "Locked partial write must keep the bytes already written")
 
         // 2. Partial write where an independent channel appended after our partial bytes -> must NOT truncate peer bytes.
         val wrotePrefix2 = AtomicBoolean(false)
@@ -1117,6 +1118,360 @@ class AuditServiceTest {
     }
 
     @Test
+    fun `failed locked write keeps partial bytes instead of truncating`() {
+        val target = tempDir.resolve("keep-partial.jsonl")
+        val service = auditService(
+            logArguments = true,
+            auditFile = target.toString(),
+            maxFileSizeBytes = 100_000L,
+            maxFiles = 3,
+        )
+        service.record("get_history", arguments = mapOf("seq" to "baseline"), durationMs = 1)
+        val baseline = Files.readAllBytes(target)
+        val wrote = AtomicBoolean(false)
+        service.openAppendChannel = { path ->
+            val delegate = FileChannel.open(
+                path,
+                StandardOpenOption.WRITE,
+                StandardOpenOption.APPEND,
+                LinkOption.NOFOLLOW_LINKS,
+            )
+            InterceptingFileChannel(
+                delegate = delegate,
+                onWrite = { src ->
+                    if (wrote.compareAndSet(false, true)) {
+                        val partial = "TORN!!!!".toByteArray(StandardCharsets.US_ASCII)
+                        src.position(src.position() + partial.size)
+                        delegate.write(ByteBuffer.wrap(partial))
+                    } else {
+                        throw IOException("simulated short write")
+                    }
+                },
+            )
+        }
+        service.record("get_history", arguments = mapOf("seq" to "torn"), durationMs = 1)
+        val after = Files.readAllBytes(target)
+        assertTrue(after.size > baseline.size, "A failed write must leave its partial bytes in place")
+        assertTrue(
+            String(after, StandardCharsets.US_ASCII).contains("TORN!!!!"),
+            "Partial bytes must not be truncated away",
+        )
+    }
+
+    @Test
+    fun `truncate cannot remove a peer record appended after the size check`() {
+        val target = tempDir.resolve("peer-after-size.jsonl")
+        val service = auditService(
+            logArguments = true,
+            auditFile = target.toString(),
+            maxFileSizeBytes = 100_000L,
+            maxFiles = 3,
+        )
+        service.record("get_history", arguments = mapOf("seq" to "baseline"), durationMs = 1)
+        val peer = """{"toolName":"send_message","arguments":{"seq":"peer-after-size-check"}}""" +
+            System.lineSeparator()
+        val sizeCalls = AtomicInteger()
+        val reportedSize = java.util.concurrent.atomic.AtomicLong(-1L)
+        val wrote = AtomicBoolean(false)
+        service.openAppendChannel = { path ->
+            val delegate = FileChannel.open(
+                path,
+                StandardOpenOption.WRITE,
+                StandardOpenOption.APPEND,
+                LinkOption.NOFOLLOW_LINKS,
+            )
+            InterceptingFileChannel(
+                delegate = delegate,
+                onWrite = { src ->
+                    if (wrote.compareAndSet(false, true)) {
+                        val partial = "PREFIX!!".toByteArray(StandardCharsets.US_ASCII)
+                        src.position(src.position() + partial.size)
+                        val count = delegate.write(ByteBuffer.wrap(partial))
+                        reportedSize.set(delegate.size())
+                        FileChannel.open(path, StandardOpenOption.WRITE, StandardOpenOption.APPEND).use { other ->
+                            val buf = ByteBuffer.wrap(peer.toByteArray(StandardCharsets.UTF_8))
+                            while (buf.hasRemaining()) other.write(buf)
+                        }
+                        count
+                    } else {
+                        throw IOException("simulated failure after the size check can still rewind")
+                    }
+                },
+                onSize = {
+                    val call = sizeCalls.incrementAndGet()
+                    val hidden = reportedSize.get()
+                    if (call >= 2 && hidden >= 0L) hidden else delegate.size()
+                },
+            )
+        }
+        service.record("get_history", arguments = mapOf("seq" to "torn"), durationMs = 1)
+        assertTrue(
+            Files.readString(target).contains("peer-after-size-check"),
+            "A rewind after a failed write must not delete another process's record",
+        )
+    }
+
+    @Test
+    fun `partial line does not swallow the next audit record`() {
+        for (rotation in listOf(0L, 100_000L)) {
+            val target = tempDir.resolve("partial-next-$rotation.jsonl")
+            Files.writeString(target, """{"partial":true""")
+            val service = auditService(
+                logArguments = true,
+                auditFile = target.toString(),
+                maxFileSizeBytes = rotation,
+                maxFiles = 3,
+            )
+            service.record("get_history", arguments = mapOf("seq" to "next"), durationMs = 1)
+            val text = Files.readString(target)
+            assertTrue(text.startsWith("""{"partial":true"""), text)
+            val nextLine = text.lineSequence().firstOrNull { it.contains("\"seq\":\"next\"") }
+            assertTrue(nextLine != null && "partial" !in nextLine, text)
+        }
+    }
+
+    @Test
+    fun `retry after a partial rotation does not evict an archive while a free slot exists`() {
+        val target = tempDir.resolve("resume-shift.jsonl")
+        Files.writeString(target, "ACTIVE-OVERSIZED\n")
+        Files.writeString(AuditService.rotatedFile(target, 2), "ARCHIVE-A\n")
+        Files.writeString(AuditService.rotatedFile(target, 3), "ARCHIVE-B\n")
+        val service = auditService(
+            logArguments = true,
+            auditFile = target.toString(),
+            maxFileSizeBytes = 10L,
+            maxFiles = 3,
+        )
+        service.record("get_history", arguments = mapOf("seq" to "fresh"), durationMs = 1)
+        val surviving = Files.list(tempDir).use { stream ->
+            stream.filter { it.fileName.toString().startsWith("resume-shift.jsonl") }
+                .sorted()
+                .map { "${it.fileName}: ${Files.readString(it)}" }
+                .toList()
+                .joinToString("\n")
+        }
+        assertTrue("ARCHIVE-A" in surviving, surviving)
+        assertTrue("ARCHIVE-B" in surviving, surviving)
+        assertTrue("ACTIVE-OVERSIZED" in surviving, surviving)
+        assertTrue("fresh" in surviving, surviving)
+    }
+
+    @Test
+    fun `unlocked append that misses the active and rotated files is counted`() {
+        val target = tempDir.resolve("unlinked-append.jsonl")
+        val lockFile = AuditService.auditLockFile(target)
+        val service = auditService(
+            logArguments = true,
+            auditFile = target.toString(),
+            maxFileSizeBytes = 10_000L,
+            maxFiles = 1,
+        ).apply { crossProcessLockTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(20) }
+        service.record("get_history", arguments = mapOf("seq" to "kept"), durationMs = 1)
+        service.openAppendChannel = { path ->
+            val delegate = FileChannel.open(
+                path,
+                StandardOpenOption.WRITE,
+                StandardOpenOption.APPEND,
+                LinkOption.NOFOLLOW_LINKS,
+            )
+            InterceptingFileChannel(
+                delegate = delegate,
+                onWrite = { src ->
+                    val count = src.remaining()
+                    src.position(src.limit())
+                    count
+                },
+            )
+        }
+        FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { holder ->
+            holder.lock().use {
+                service.record("get_history", arguments = mapOf("seq" to "vanished"), durationMs = 1)
+            }
+        }
+        val onDisk = Files.list(tempDir).use { stream ->
+            stream.filter { it.fileName.toString().startsWith("unlinked-append.jsonl") }
+                .map { Files.readString(it) }
+                .toList()
+                .joinToString("\n")
+        }
+        assertFalse("vanished" in onDisk, onDisk)
+        assertTrue(service.getRecentEntries().any { it.arguments["seq"] == "vanished" })
+        assertEquals(1.0, meterRegistry.counter("mcp.audit.durable_write_failures").count())
+    }
+
+    @Test
+    fun `unlocked fallback recreates the active file when it disappears during preparation`() {
+        val target = tempDir.resolve("prepare-race.jsonl")
+        val lockFile = AuditService.auditLockFile(target)
+        val service = auditService(
+            logArguments = true,
+            auditFile = target.toString(),
+            maxFileSizeBytes = 10_000L,
+            maxFiles = 3,
+        ).apply { crossProcessLockTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(20) }
+        service.record("get_history", arguments = mapOf("seq" to "before"), durationMs = 1)
+        val presentChecks = AtomicInteger()
+        service.isSymbolicLinkCheck = { path ->
+            if (path.fileName?.toString() == target.fileName.toString() && Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+                if (presentChecks.incrementAndGet() == 3) {
+                    Files.move(
+                        path,
+                        AuditService.rotatedFile(target, 1),
+                        StandardCopyOption.REPLACE_EXISTING,
+                    )
+                }
+            }
+            false
+        }
+        FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { holder ->
+            holder.lock().use {
+                service.record("get_history", arguments = mapOf("seq" to "during"), durationMs = 1)
+            }
+        }
+        assertEquals(0.0, meterRegistry.counter("mcp.audit.durable_write_failures").count())
+        val combined = listOf(target, AuditService.rotatedFile(target, 1))
+            .filter { Files.exists(it) }
+            .joinToString("\n") { Files.readString(it) }
+        assertTrue("during" in combined, combined)
+    }
+
+    @Test
+    fun `queued audit writers share one lock wait budget`() {
+        val target = tempDir.resolve("shared-budget.jsonl")
+        val lockFile = AuditService.auditLockFile(target)
+        val service = auditService(
+            logArguments = true,
+            auditFile = target.toString(),
+            maxFileSizeBytes = 100_000L,
+            maxFiles = 3,
+        ).apply { crossProcessLockTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(200) }
+        service.record("get_history", arguments = mapOf("seq" to "seed"), durationMs = 1)
+        val ready = CountDownLatch(3)
+        val go = CountDownLatch(1)
+        val elapsedMs = LongArray(3)
+        val executor = Executors.newFixedThreadPool(3)
+        try {
+            FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { holder ->
+                holder.lock().use {
+                    val futures = (0 until 3).map { index ->
+                        executor.submit {
+                            ready.countDown()
+                            assertTrue(go.await(5, TimeUnit.SECONDS))
+                            val started = System.nanoTime()
+                            service.record("get_history", arguments = mapOf("seq" to "q$index"), durationMs = 1)
+                            elapsedMs[index] = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+                        }
+                    }
+                    assertTrue(ready.await(5, TimeUnit.SECONDS))
+                    go.countDown()
+                    futures.forEach { it.get(5, TimeUnit.SECONDS) }
+                }
+            }
+        } finally {
+            go.countDown()
+            executor.shutdownNow()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+        val slowest = elapsedMs.max()
+        assertTrue(slowest < 450, "slowest queued append took ${slowest}ms; elapsed=${elapsedMs.toList()}")
+        assertEquals(setOf("seed", "q0", "q1", "q2"), readSeqs(target).toSet())
+    }
+
+    @Test
+    fun `audit lock wait respects the remaining tool deadline`() {
+        val target = tempDir.resolve("tool-deadline.jsonl")
+        val lockFile = AuditService.auditLockFile(target)
+        val service = auditService(
+            logArguments = true,
+            auditFile = target.toString(),
+            maxFileSizeBytes = 100_000L,
+            maxFiles = 3,
+        ).apply { crossProcessLockTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(1_200) }
+        service.record("get_history", arguments = mapOf("seq" to "seed"), durationMs = 1)
+        FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { holder ->
+            holder.lock().use {
+                val started = System.nanoTime()
+                ToolCallDeadline.run(Duration.ofMillis(80)) {
+                    service.record("get_history", arguments = mapOf("seq" to "within-deadline"), durationMs = 1)
+                }
+                val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+                assertTrue(elapsedMs < 400, "audit lock wait ignored the tool deadline and took ${elapsedMs}ms")
+            }
+        }
+        assertEquals(listOf("seed", "within-deadline"), readSeqs(target))
+    }
+
+    @Test
+    fun `rotation off still appends when the tool deadline is already exhausted`() {
+        val target = tempDir.resolve("rotation-off-deadline.jsonl")
+        val service = auditService(
+            logArguments = true,
+            auditFile = target.toString(),
+            maxFileSizeBytes = 0L,
+        )
+        ToolCallDeadline.run(Duration.ofNanos(1)) {
+            Thread.sleep(5)
+            service.record("get_history", arguments = mapOf("seq" to "still-written"), durationMs = 1)
+        }
+        assertEquals(listOf("still-written"), readSeqs(target))
+        assertFalse(Files.exists(AuditService.auditLockFile(target)))
+    }
+
+    @Test
+    fun `rotation preserves an archive whose name differs only by case`() {
+        val probeLower = tempDir.resolve("ktm-case-probe-a")
+        val probeUpper = tempDir.resolve("ktm-case-probe-A")
+        Files.writeString(probeLower, "x")
+        val ignoresCase = Files.exists(probeUpper)
+        Files.deleteIfExists(probeLower)
+        assumeTrue(ignoresCase, "Directory compares file names case-sensitively")
+
+        val configured = tempDir.resolve("audit.jsonl")
+        Files.writeString(tempDir.resolve("Audit.jsonl.1"), "CASE-ARCHIVE\n")
+        Files.writeString(configured, "CURRENT-ACTIVE\n")
+        val service = auditService(
+            logArguments = true,
+            auditFile = configured.toString(),
+            maxFileSizeBytes = 10L,
+            maxFiles = 2,
+        )
+        service.record("get_history", arguments = mapOf("seq" to "fresh"), durationMs = 1)
+        val surviving = Files.list(tempDir).use { stream ->
+            stream.filter { it.fileName.toString().contains("audit", ignoreCase = true) }
+                .map { Files.readString(it) }
+                .toList()
+                .joinToString("\n")
+        }
+        assertTrue("CASE-ARCHIVE" in surviving, surviving)
+        assertTrue("CURRENT-ACTIVE" in surviving, surviving)
+    }
+
+    @Test
+    fun `rotation index follows the caller case rule`() {
+        assertEquals(1, AuditService.parseRotationIndex("audit.jsonl", "audit.jsonl.1", ignoreCase = false))
+        assertEquals(null, AuditService.parseRotationIndex("audit.jsonl", "Audit.jsonl.1", ignoreCase = false))
+        assertEquals(1, AuditService.parseRotationIndex("audit.jsonl", "Audit.jsonl.1", ignoreCase = true))
+        assertEquals(null, AuditService.parseRotationIndex("audit.jsonl", "Audit.jsonl.notes", ignoreCase = true))
+        assertEquals(null, AuditService.parseRotationIndex("audit.jsonl", "audit.jsonl.0", ignoreCase = true))
+    }
+
+    @Test
+    fun `owner-only permission failure is counted and the record is still written`() {
+        val target = tempDir.resolve("perm-fail.jsonl")
+        val service = auditService(
+            logArguments = true,
+            auditFile = target.toString(),
+            maxFileSizeBytes = 0L,
+        )
+        service.ownerOnlyRestriction = { throw IOException("simulated chmod denial") }
+        service.record("get_history", arguments = mapOf("seq" to "kept"), durationMs = 1)
+        assertEquals(listOf("kept"), readSeqs(target))
+        assertFalse(Files.exists(AuditService.auditLockFile(target)))
+        assertEquals(1.0, meterRegistry.counter(AuditService.PERMISSION_FAILURE_METRIC).count())
+        assertEquals(0.0, meterRegistry.counter("mcp.audit.durable_write_failures").count())
+    }
+
+    @Test
     fun `every registered tool has an explicit audit category`() {
         val toolRoot = locateProjectRoot()
             .resolve(Paths.get("src", "main", "kotlin", "dev", "telegrammcp", "server", "tool"))
@@ -1139,6 +1494,7 @@ class AuditServiceTest {
         private val delegate: FileChannel,
         private val onWrite: (ByteBuffer) -> Int = { delegate.write(it) },
         private val onForce: (Boolean) -> Unit = { delegate.force(it) },
+        private val onSize: () -> Long = { delegate.size() },
     ) : FileChannel() {
         override fun read(dst: ByteBuffer): Int = delegate.read(dst)
         override fun read(dsts: Array<out ByteBuffer>, offset: Int, length: Int): Long = delegate.read(dsts, offset, length)
@@ -1146,7 +1502,7 @@ class AuditServiceTest {
         override fun write(srcs: Array<out ByteBuffer>, offset: Int, length: Int): Long = delegate.write(srcs, offset, length)
         override fun position(): Long = delegate.position()
         override fun position(newPosition: Long): FileChannel { delegate.position(newPosition); return this }
-        override fun size(): Long = delegate.size()
+        override fun size(): Long = onSize()
         override fun truncate(size: Long): FileChannel { delegate.truncate(size); return this }
         override fun force(metaData: Boolean) = onForce(metaData)
         override fun transferTo(position: Long, count: Long, target: WritableByteChannel): Long = delegate.transferTo(position, count, target)
