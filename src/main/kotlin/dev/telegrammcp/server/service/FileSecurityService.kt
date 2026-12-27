@@ -53,10 +53,23 @@ class FileSecurityService(
             .map(::normalizeExtension)
             .toSet()
 
-    private val protectedAuditFile: Path? =
-        props.audit.file.trim().takeIf { it.isNotEmpty() }
-            ?.let { platformPaths.resolveApplicationPath(it, "server-mode.audit.file") }
-            ?.let(::canonicalizeForComparison)
+    /**
+     * Sibling names are taken from the configured basename beside the canonical
+     * parent. Following a symlink at the configured path would protect the
+     * target's `.N` and `.lock` siblings and leave the configured ones exposed.
+     */
+    private val protectedAuditFile: Path? = props.audit.file.trim().takeIf { it.isNotEmpty() }?.let { raw ->
+        val configured = platformPaths.resolveApplicationPath(raw, "server-mode.audit.file")
+            .toAbsolutePath()
+            .normalize()
+        val parent = configured.parent
+        val name = configured.fileName
+        if (parent == null || name == null) {
+            canonicalizeForComparison(configured)
+        } else {
+            canonicalizeForComparison(parent).resolve(name)
+        }
+    }
 
     /**
      * TDLib sessions and internal MCP stores remain private even when an

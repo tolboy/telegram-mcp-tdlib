@@ -283,6 +283,35 @@ class FileSecurityServiceTest {
     }
 
     @Test
+    fun `configured audit siblings stay protected when the active file is a symlink`() {
+        val root = Files.createDirectory(tempDir.resolve("uploads"))
+        val current = Files.writeString(root.resolve("current.log"), "live target")
+        val archive = Files.writeString(root.resolve("audit.jsonl.1"), "rotated archive")
+        val lock = Files.writeString(root.resolve("audit.jsonl.lock"), "lock")
+        val unrelatedSibling = Files.writeString(root.resolve("current.log.1"), "not a configured sibling")
+        val notes = Files.writeString(root.resolve("notes.txt"), "notes")
+        val link = root.resolve("audit.jsonl")
+        val created = runCatching { Files.createSymbolicLink(link, current.fileName) }.isSuccess
+        assumeTrue(created, "Symbolic links are unavailable for this test user")
+
+        val service = FileSecurityService(ServerModeProperties(
+            fileSecurity = ServerModeProperties.FileSecurityProps(allowedRoots = listOf(root.toString())),
+            audit = ServerModeProperties.AuditProps(file = link.toString()),
+        ))
+        assertThrows<FileSecurityException>("rotated sibling of the configured name") {
+            service.validateForUpload(archive.toString())
+        }
+        assertThrows<FileSecurityException>("lock sibling of the configured name") {
+            service.validateForUpload(lock.toString())
+        }
+        assertThrows<FileSecurityException>("future rotated sibling of the configured name") {
+            service.validateForDownload(root.resolve("audit.jsonl.2").toString())
+        }
+        service.validateForUpload(notes.toString())
+        service.validateForUpload(unrelatedSibling.toString())
+    }
+
+    @Test
     fun `internal MCP state is private when its parent is allowed for file operations`() {
         val state = Files.createDirectory(tempDir.resolve("state"))
         val paths = mockk<PlatformPaths> {
