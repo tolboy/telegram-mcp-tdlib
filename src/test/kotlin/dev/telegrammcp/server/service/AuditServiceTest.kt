@@ -1481,18 +1481,20 @@ class AuditServiceTest {
         val target = tempDir.resolve("existing-acl.jsonl")
         Files.writeString(target, "{\"arguments\":{\"seq\":\"old\"}}\n")
         assumeTrue(
-            Files.getFileAttributeView(target, PosixFileAttributeView::class.java) == null,
-            "Needs a Windows file system",
+            Files.getFileStore(target).supportsFileAttributeView(AclFileAttributeView::class.java),
+            "Needs a file store with ACL support",
         )
         val view = Files.getFileAttributeView(target, AclFileAttributeView::class.java)
-        val users = target.fileSystem.userPrincipalLookupService.lookupPrincipalByGroupName("BUILTIN\\Users")
-        view.acl = view.acl + AclEntry.newBuilder()
+        // Reuse a principal from the ACL: account names depend on the Windows language.
+        val principal = view.acl.map { it.principal() }.firstOrNull { it != view.owner } ?: view.owner
+        val extraEntry = AclEntry.newBuilder()
             .setType(AclEntryType.ALLOW)
-            .setPrincipal(users)
+            .setPrincipal(principal)
             .setPermissions(AclEntryPermission.READ_DATA)
             .build()
+        view.acl = view.acl + extraEntry
         val before = view.acl
-        assertTrue(before.any { it.principal() == users })
+        assertTrue(extraEntry in before)
 
         auditService(logArguments = true, auditFile = target.toString(), maxFileSizeBytes = 0L)
             .record("get_history", arguments = mapOf("seq" to "appended"), durationMs = 1)

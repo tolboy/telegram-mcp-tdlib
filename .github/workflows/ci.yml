@@ -91,5 +91,6 @@ jobs:
           --tests '*RecipeStartupGuardTest'
           --tests '*AccountArtifactOwnershipTest'
           --tests '*SessionMaintenanceTest'
+          --tests '*AuditServiceTest'
       - name: Verify ordinary and restrictive host Job Object shutdown
         run: python scripts/test-windows-daemon-job.py --jar build/libs/telegram-mcp-server.jar
