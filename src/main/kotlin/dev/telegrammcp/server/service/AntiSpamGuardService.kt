@@ -492,6 +492,9 @@ class AntiSpamGuardService @Autowired constructor(
             } finally {
                 accountState.lock.unlock()
             }
+        } catch (timeout: TelegramTimeoutException) {
+            timeout.admissionFailed = true
+            throw timeout
         } finally {
             releaseAccount(account, accountState)
         }

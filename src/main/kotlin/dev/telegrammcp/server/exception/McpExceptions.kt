@@ -176,6 +176,15 @@ class TelegramTimeoutException(
     var retryAfterSeconds: Long? = null
         internal set
 
+    /**
+     * Set by the anti-spam guard: admission itself ran out of time, so the guarded
+     * operation never started. Unlike [retryable], an earlier write in the same tool
+     * call (resolving `self` opens a private chat) does not change that.
+     */
+    @Volatile
+    var admissionFailed: Boolean = false
+        internal set
+
     val countsTowardBreaker: Boolean get() = reason == Reason.REQUEST_TIMEOUT && healthFailure
 
     /**
