@@ -38,6 +38,7 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
+import io.mockk.spyk
 import io.mockk.unmockkObject
 import io.mockk.verify
 import io.modelcontextprotocol.server.McpSyncServerExchange
@@ -928,8 +929,10 @@ class AntiSpamGlobalDailySendCapTest {
 
     @Test
     fun `a schedule that expires while waiting for quota is not sent and stays counted`() {
+        val clock = MutableClock(Instant.parse("2026-12-27T12:00:00Z"))
         val guard = newGuard(
             cap = 5,
+            clock = clock,
             rules = mapOf(
                 "schedule_message" to RuleProps(maxOps = 1, windowMs = 60_000L, keyField = "chat_id"),
                 "reschedule_message" to RuleProps(maxOps = 1, windowMs = 60_000L, keyField = "chat_id"),
@@ -938,7 +941,7 @@ class AntiSpamGlobalDailySendCapTest {
         )
         val client = mockk<TelegramClientService>(relaxed = true)
         val resolver = EntityResolverService(client)
-        val opGuard = OperationGuardService(ServerModeProperties(readOnly = false), guard)
+        val opGuard = spyk(OperationGuardService(ServerModeProperties(readOnly = false), guard))
         val mapper = jacksonObjectMapper().findAndRegisterModules()
         val metrics = SimpleMeterRegistry()
         val rails = mockk<GuardrailService>(relaxed = true)
@@ -947,17 +950,24 @@ class AntiSpamGlobalDailySendCapTest {
         val sendOps = SendOperationService(
             mockk { every { currentAccount() } returns "default" }, fakePaths(), mapper,
         )
-        val schedule = ScheduleMessageTool(client, resolver, rails, opGuard, audit, mapper, metrics, sendOps)
-        val reschedule = RescheduleMessageTool(client, resolver, rails, opGuard, audit, mapper, metrics)
+        val schedule = ScheduleMessageTool(client, resolver, rails, opGuard, audit, mapper, metrics, sendOps).apply {
+            this.clock = clock
+        }
+        val reschedule = RescheduleMessageTool(client, resolver, rails, opGuard, audit, mapper, metrics).apply {
+            this.clock = clock
+        }
+        val minLead = dev.telegrammcp.server.tool.message.ScheduledMessageInputs.MIN_LEAD_TIME_SECONDS
         mockkObject(DurableFiles)
         try {
+            // Advance clock by 15s during admission so a send_at 20s ahead drops to 5s remaining
+            // (still in the future, but below Telegram's immediate-send threshold / minimum lead time).
             every { DurableFiles.write(any(), any()) } answers {
                 callOriginal()
-                Thread.sleep(1_500)
+                clock.advance(Duration.ofSeconds(minLead))
             }
             for (keyed in listOf(false, true)) {
                 val chat = if (keyed) 43 else 42
-                val sendAt = Instant.now().plusSeconds(1).epochSecond
+                val sendAt = clock.instant().plusSeconds(minLead + 5).epochSecond
                 val arguments = buildMap {
                     put("chat_id", chat)
                     put("text", "later-$keyed")
@@ -966,13 +976,26 @@ class AntiSpamGlobalDailySendCapTest {
                 }
                 val expired = schedule.executeChecked(exchange, arguments)
                 assertTrue(expired.isError, "keyed=$keyed")
-                assertTrue(
-                    (expired.content.first() as McpSchema.TextContent).text().contains("send_at"),
-                    (expired.content.first() as McpSchema.TextContent).text(),
-                )
+                val errorText = (expired.content.first() as McpSchema.TextContent).text()
+                assertTrue(errorText.contains("send_at") && errorText.contains("$minLead seconds"), errorText)
+                if (keyed) {
+                    assertEquals(
+                        "REJECTED",
+                        sendOps.status("sched-$keyed", chat.toLong())["status"],
+                        "local pre-dispatch schedule refusal must record REJECTED, not UNKNOWN",
+                    )
+                    // Per journal rules, a changed send_at under the same key is still a conflict.
+                    val conflict = schedule.executeChecked(
+                        exchange,
+                        arguments + ("send_at" to clock.instant().plusSeconds(3600).epochSecond),
+                    )
+                    assertTrue(conflict.isError)
+                    val conflictData = (conflict.structuredContent() as Map<*, *>)["data"] as Map<*, *>
+                    assertEquals("IDEMPOTENCY_CONFLICT", (conflictData["error"] as Map<*, *>)["code"])
+                }
                 val later = schedule.executeChecked(
                     exchange,
-                    mapOf("chat_id" to chat, "text" to "later-$keyed-2", "send_at" to Instant.now().plusSeconds(3600).epochSecond),
+                    mapOf("chat_id" to chat, "text" to "later-$keyed-2", "send_at" to clock.instant().plusSeconds(3600).epochSecond),
                 )
                 assertTrue(later.isError, "keyed=$keyed should stay counted")
                 assertTrue(
@@ -982,26 +1005,26 @@ class AntiSpamGlobalDailySendCapTest {
             }
             verify(exactly = 0) { client.scheduleMessage(any(), any(), any(), any(), any(), any()) }
 
-            val entered = CountDownLatch(1)
-            every { DurableFiles.write(any(), any()) } answers {
+            // Same for reschedule_message: passes first check at +20s, drops to +5s during quota wait.
+            var advanceOnReschedule = true
+            every { opGuard.checkPermission("reschedule_message", any()) } answers {
                 callOriginal()
-                entered.countDown()
-                Thread.sleep(1_800)
+                if (advanceOnReschedule) {
+                    advanceOnReschedule = false
+                    clock.advance(Duration.ofSeconds(minLead))
+                }
             }
-            val holder = Thread { guard.check("send_message", mapOf("chat_id" to 7L, "text" to "hold")) }
-            holder.start()
-            assertTrue(entered.await(5, TimeUnit.SECONDS))
-            val sendAt = Instant.now().plusSeconds(1).epochSecond
+            val sendAt = clock.instant().plusSeconds(minLead + 5).epochSecond
             val moved = reschedule.executeChecked(
                 exchange, mapOf("chat_id" to 42, "message_id" to 7, "send_at" to sendAt),
             )
-            holder.join(5_000)
             assertTrue(moved.isError)
-            assertTrue((moved.content.first() as McpSchema.TextContent).text().contains("send_at"))
+            val movedText = (moved.content.first() as McpSchema.TextContent).text()
+            assertTrue(movedText.contains("send_at") && movedText.contains("$minLead seconds"), movedText)
             verify(exactly = 0) { client.rescheduleMessage(any(), any(), any(), any()) }
             val again = reschedule.executeChecked(
                 exchange,
-                mapOf("chat_id" to 42, "message_id" to 7, "send_at" to Instant.now().plusSeconds(3600).epochSecond),
+                mapOf("chat_id" to 42, "message_id" to 7, "send_at" to clock.instant().plusSeconds(3600).epochSecond),
             )
             assertTrue((again.content.first() as McpSchema.TextContent).text().contains("rate limit"), (again.content.first() as McpSchema.TextContent).text())
         } finally {

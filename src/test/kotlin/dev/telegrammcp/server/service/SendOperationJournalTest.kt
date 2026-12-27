@@ -232,4 +232,27 @@ class SendOperationJournalTest {
             assertEquals(true, replay["replayed"])
         }
     }
+
+    @Test
+    fun `only explicitly marked pre-write InvalidToolInputException is recorded as REJECTED`() {
+        val preWrite = dev.telegrammcp.server.exception.InvalidToolInputException("send_at too soon").apply {
+            preWriteValidationFailed = true
+        }
+        assertFailsWith<dev.telegrammcp.server.exception.InvalidToolInputException> {
+            journal().send("work", "pre-write-input", 42, "fp", {}) { throw preWrite }
+        }
+        assertEquals("REJECTED", journal().status("work", "pre-write-input", 42)["status"])
+        assertFailsWith<SendOperationConflictException> {
+            journal().send("work", "pre-write-input", 42, "changed", {}) { fail("changed fingerprint must still conflict") }
+        }
+        assertEquals("SENT", journal().send("work", "pre-write-input", 42, "fp", {}) { 88 }["status"])
+
+        // An unmarked InvalidToolInputException (for example raised inside or after dispatch) stays UNKNOWN.
+        assertFailsWith<dev.telegrammcp.server.exception.InvalidToolInputException> {
+            journal().send("work", "unmarked-input", 42, "fp", {}) {
+                throw dev.telegrammcp.server.exception.InvalidToolInputException("after dispatch")
+            }
+        }
+        assertEquals("UNKNOWN", journal().status("work", "unmarked-input", 42)["status"])
+    }
 }

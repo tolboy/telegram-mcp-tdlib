@@ -217,7 +217,14 @@ class TelegramBusyException(
 /** The caller supplied invalid or missing tool arguments. */
 class InvalidToolInputException(
     message: String,
-) : McpException(message)
+) : McpException(message) {
+    /**
+     * Explicitly marked when a local check inside a reserved send refuses the call
+     * before any Telegram send is dispatched (for example an expired schedule lead time).
+     */
+    var preWriteValidationFailed: Boolean = false
+        internal set
+}
 
 /** A guardrail check rejected the request (e.g. prompt injection detected). */
 class GuardrailViolationException(
