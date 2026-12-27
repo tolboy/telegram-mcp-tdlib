@@ -32,6 +32,8 @@ import it.tdlight.client.TDLibSettings
 import it.tdlight.client.TelegramError
 import it.tdlight.jni.TdApi
 import jakarta.annotation.PreDestroy
+import org.springframework.context.event.ContextClosedEvent
+import org.springframework.context.event.EventListener
 import org.springframework.stereotype.Service
 import java.time.Duration
 import java.util.concurrent.CancellationException
@@ -92,21 +94,23 @@ class TelegramAuthOrchestrator(
     sealed class LogoutOutcome {
         abstract val state: AuthState
 
-        /** Telegram confirmed `TdApi.LogOut` and TDLib emitted `AuthorizationStateClosed`. */
-        data class Confirmed(override val state: AuthState.LoggedOut) : LogoutOutcome()
+        /**
+         * TDLib completed logout (`TdApi.LogOut` returned `TdApi.Ok` and TDLib emitted
+         * `AuthorizationStateClosed`). Note that TDLib does not expose a stronger remote
+         * acknowledgement signal via `TdApi`; callers revoking access can still verify
+         * active sessions in Telegram > Settings > Devices.
+         */
+        data class Completed(override val state: AuthState.LoggedOut) : LogoutOutcome()
 
         /** No authenticated session existed; any local client or in-progress login was cancelled. */
         data class CancelledLocally(override val state: AuthState.Idle) : LogoutOutcome()
 
-        /** Remote logout is still draining on the lifecycle worker; callers can poll `/auth/state`. */
-        data class Pending(override val state: AuthState.LoggingOut) : LogoutOutcome()
-
-        /** Remote logout failed or timed out; local access stopped, but the remote session may still be active. */
+        /** Logout did not finish cleanly (error, timeout, or interrupted wait); live Telegram access stopped, but the remote session may still be active. */
         data class Failed(override val state: AuthState.LogoutFailed) : LogoutOutcome()
     }
 
     private sealed class LogoutSignal {
-        data object Confirmed : LogoutSignal()
+        data object Completed : LogoutSignal()
         data class Failed(val reason: String) : LogoutSignal()
     }
 
@@ -130,7 +134,7 @@ class TelegramAuthOrchestrator(
             synchronized(stateLock) {
                 logOutAccepted = true
                 if (clientClosed) {
-                    completionSignal.complete(LogoutSignal.Confirmed)
+                    completionSignal.complete(LogoutSignal.Completed)
                 }
             }
         }
@@ -139,7 +143,7 @@ class TelegramAuthOrchestrator(
             synchronized(stateLock) {
                 clientClosed = true
                 if (logOutAccepted) {
-                    completionSignal.complete(LogoutSignal.Confirmed)
+                    completionSignal.complete(LogoutSignal.Completed)
                 }
             }
         }
@@ -151,7 +155,7 @@ class TelegramAuthOrchestrator(
         }
 
         fun abortForShutdown() {
-            onLogOutFailed("server shutting down before Telegram confirmed logout")
+            onLogOutFailed("server shutting down before TDLib finished logout")
         }
 
         fun awaitSignal(timeout: Duration): LogoutSignal? =
@@ -427,26 +431,28 @@ class TelegramAuthOrchestrator(
     }
 
     /**
-     * Logs out from the current TDLib session.
+     * Logs out from the current interactive TDLib session.
      *
      * For an authenticated client:
-     * 1. Stops local tool access immediately (delegate reset, verification gate failed,
+     * 1. Stops live Telegram access immediately (delegate reset, verification gate failed,
      *    credentials cleared, generation incremented) before any network wait.
      * 2. Sends `TdApi.LogOut()` outside [lock] on [clientLifecycleExecutor] and waits
-     *    up to [logoutTimeout] for BOTH `TdApi.LogOut` returning `TdApi.Ok` (confirming
-     *    Telegram answered `auth.logOut`) AND `AuthorizationStateClosed` (confirming
-     *    TDLib finished key destruction and closed cleanly).
-     * 3. Closes the factory strictly AFTER logout completes, fails, or times out —
-     *    preventing `factory.close()`'s emergency `TdApi.Close()` from aborting the
-     *    in-flight `auth.logOut` RPC, while still serializing factory close before any
-     *    subsequent [initAuth] build.
-     * 4. Reports [AuthState.LoggedOut] ONLY when remote logout is confirmed; errors or
-     *    timeouts report [AuthState.LogoutFailed] warning that the session may still be
-     *    active and instructing revocation in Telegram > Settings > Devices.
+     *    up to [logoutTimeout] for both `TdApi.LogOut` returning `TdApi.Ok` and TDLib's
+     *    `AuthorizationStateClosed`.
+     * 3. Runs factory teardown asynchronously on [clientLifecycleExecutor] strictly after
+     *    the logout outcome (and serialized before any subsequent [initAuth] build) so
+     *    `factory.close()`'s emergency `TdApi.Close()` does not abort an in-flight logout.
+     * 4. Reports [AuthState.LoggedOut] only when TDLib completes logout (`Ok` + `Closed`);
+     *    errors, timeouts, or interrupted waits report [AuthState.LogoutFailed] warning
+     *    that the Telegram session may still be active and instructing revocation in
+     *    Telegram > Settings > Devices. Note that TDLib itself does not expose a stronger
+     *    remote acknowledgement signal through `TdApi`, and TDLib wipes its own local
+     *    session databases as part of a completed `TdApi.LogOut` (this server does not
+     *    directly delete files on disk).
      *
      * With no authenticated session (no client, in-flight build before READY, or login
      * still in progress), cancels locally and promptly into [AuthState.Idle] without
-     * sending `TdApi.LogOut` or claiming remote revocation. Never deletes session files.
+     * sending `TdApi.LogOut` or claiming logout completed.
      */
     fun logout(): LogoutOutcome {
         val (pendingToAwait, immediateOutcome) = lock.withLock {
@@ -463,25 +469,26 @@ class TelegramAuthOrchestrator(
                 currentState is AuthState.Ready ||
                 currentState is AuthState.VerifyingAccount
 
-            // Sequential repeated logout with no active client or in-flight build: preserve
-            // the terminal logout outcome (confirmed LoggedOut or unconfirmed LogoutFailed).
-            if (currentClient == null && activeBuilds.get() == 0 && !isAuthenticated) {
+            // Sequential repeated logout with no active client: preserve the terminal
+            // logout outcome (LoggedOut or LogoutFailed) even if an obsolete build from
+            // an earlier generation is still draining, until a new initAuth() resets state.
+            if (currentClient == null && !isAuthenticated) {
                 if (currentState is AuthState.LoggedOut) {
-                    return@withLock null to LogoutOutcome.Confirmed(currentState)
+                    return@withLock null to LogoutOutcome.Completed(currentState)
                 }
                 if (currentState is AuthState.LogoutFailed) {
                     return@withLock null to LogoutOutcome.Failed(currentState)
                 }
             }
 
-            // Stop local tool access and invalidate the current generation immediately,
-            // before waiting on Telegram or closing any factory.
+            // Stop live Telegram access and invalidate the current generation immediately,
+            // before waiting on TDLib or closing any factory.
             val detached = detachCurrentClient("TDLib session for account '$accountLabel' is logging out")
             runtimeCredentials.clear()
 
-            // No authenticated session: cancel locally and promptly without claiming remote logout.
+            // No authenticated session: cancel locally and promptly without claiming logout completed.
             if (!isAuthenticated) {
-                authStateHolder.reset()
+                authStateHolder.cancel()
                 val idleState = authStateHolder.getState() as? AuthState.Idle ?: AuthState.Idle()
                 detached.factory?.let { closeFactoryAsync(it, "local auth cancellation") }
                 return@withLock null to LogoutOutcome.CancelledLocally(idleState)
@@ -536,10 +543,20 @@ class TelegramAuthOrchestrator(
         return try {
             pending.resultFuture.get(waitBudget.toNanos(), TimeUnit.NANOSECONDS)
         } catch (_: TimeoutException) {
-            LogoutOutcome.Pending(AuthState.LoggingOut())
+            LogoutOutcome.Failed(
+                AuthState.LogoutFailed(
+                    errorMessage = logoutTimeoutMessage(pending.isLogOutAccepted(), waitBudget),
+                    timedOut = true,
+                ),
+            )
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
-            LogoutOutcome.Pending(AuthState.LoggingOut())
+            LogoutOutcome.Failed(
+                AuthState.LogoutFailed(
+                    errorMessage = logoutFailureMessage("logout request wait was interrupted"),
+                    timedOut = false,
+                ),
+            )
         } catch (e: ExecutionException) {
             val failed = AuthState.LogoutFailed(
                 errorMessage = logoutFailureMessage(describeTdError(e.cause ?: e)),
@@ -551,6 +568,21 @@ class TelegramAuthOrchestrator(
 
     /** Returns the currently active client (if any). Used by tools via dynamic bean lookup. */
     fun getClient(): SimpleTelegramClient? = currentClient
+
+    /**
+     * Unblocks any in-flight HTTP logout as soon as Spring starts closing the
+     * context — before `WebServerGracefulShutdownLifecycle` blocks draining active
+     * HTTP requests and before `@PreDestroy` runs — so shutdown completes well
+     * inside `ServerShutdown`'s grace window.
+     */
+    @EventListener
+    fun onContextClosed(@Suppress("UNUSED_PARAMETER") event: ContextClosedEvent) {
+        val activeLogout = lock.withLock {
+            shuttingDown = true
+            pendingLogout
+        }
+        activeLogout?.abortForShutdown()
+    }
 
     /**
      * Let a queued teardown finish on shutdown: killing the thread mid-close
@@ -930,17 +962,18 @@ class TelegramAuthOrchestrator(
 
     /**
      * Runs on [clientLifecycleExecutor] (never holding [lock]): dispatches `TdApi.LogOut`,
-     * awaits both `LogOut` acceptance and `AuthorizationStateClosed` within [logoutTimeout],
-     * publishes the outcome, wakes callers, and ONLY THEN closes the factory.
+     * awaits both `LogOut` returning `Ok` and `AuthorizationStateClosed` within [logoutTimeout],
+     * publishes the outcome, wakes callers, and then closes the factory asynchronously on the
+     * same single-threaded executor (strictly after the outcome and before any queued next build).
      */
     private fun awaitAndFinalizeLogout(pending: PendingLogout) {
         val timeout = logoutTimeout
         val outcome: LogoutOutcome = try {
             dispatchLogOut(pending)
             when (val signal = pending.awaitSignal(timeout)) {
-                is LogoutSignal.Confirmed -> {
-                    log.info("TDLib logout confirmed (LogOut Ok + AuthorizationStateClosed)")
-                    LogoutOutcome.Confirmed(AuthState.LoggedOut())
+                is LogoutSignal.Completed -> {
+                    log.info("TDLib logout completed (LogOut Ok + AuthorizationStateClosed)")
+                    LogoutOutcome.Completed(AuthState.LoggedOut())
                 }
                 is LogoutSignal.Failed -> {
                     val message = logoutFailureMessage(signal.reason)
@@ -980,7 +1013,7 @@ class TelegramAuthOrchestrator(
 
         pending.factory?.let { factory ->
             val context = when (outcome) {
-                is LogoutOutcome.Confirmed -> "confirmed logout"
+                is LogoutOutcome.Completed -> "completed logout"
                 is LogoutOutcome.Failed -> if (outcome.state.timedOut) "logout timed out" else "logout failed"
                 else -> "logout cleanup"
             }
@@ -1005,7 +1038,7 @@ class TelegramAuthOrchestrator(
                     log.warn("TDLib LogOut completed with null result")
                     pending.onLogOutFailed("empty TDLib logout response")
                 } else {
-                    log.info("TDLib LogOut acknowledged by Telegram — waiting for AuthorizationStateClosed")
+                    log.info("TDLib LogOut returned Ok — waiting for AuthorizationStateClosed")
                     pending.onLogOutAccepted()
                 }
             }
@@ -1028,18 +1061,18 @@ class TelegramAuthOrchestrator(
     }
 
     private fun logoutFailureMessage(reason: String): String =
-        "Telegram did not confirm logout ($reason). Local access has been stopped, " +
+        "TDLib did not complete logout ($reason). Live Telegram access has been stopped, " +
             "but the Telegram session may still be active on Telegram's servers; " +
             "revoke it in Telegram > Settings > Devices."
 
     private fun logoutTimeoutMessage(logOutAccepted: Boolean, timeout: Duration): String {
         val window = formatTimeout(timeout)
         val detail = if (logOutAccepted) {
-            "Telegram acknowledged logout, but TDLib did not finish closing the session within $window"
+            "TDLib returned Ok for LogOut, but did not finish closing the session within $window"
         } else {
-            "Telegram did not confirm logout within $window"
+            "TDLib did not complete logout within $window"
         }
-        return "$detail. Local access has been stopped, " +
+        return "$detail. Live Telegram access has been stopped, " +
             "but the Telegram session may still be active on Telegram's servers; " +
             "revoke it in Telegram > Settings > Devices."
     }

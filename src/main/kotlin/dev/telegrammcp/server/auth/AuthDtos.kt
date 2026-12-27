@@ -33,7 +33,11 @@ data class AuthStateDto(
     val passwordHint: String? = null,
     val errorMessage: String? = null,
     val timestamp: Instant,
-    /** Outcome for logout states and `/auth/logout` responses (`confirmed`, `pending`, `failed`, `timedOut`, `cancelledLocally`). */
+    /**
+     * Outcome for logout states and `/auth/logout` responses (`completed` when
+     * TDLib finished `LogOut` and reached `AuthorizationStateClosed`, `pending`,
+     * `failed`, `timedOut`, `cancelledLocally`).
+     */
     val logoutOutcome: String? = null,
 ) {
     companion object {
@@ -76,7 +80,7 @@ data class AuthStateDto(
             is AuthState.LoggedOut -> AuthStateDto(
                 state = authState.name,
                 timestamp = authState.timestamp,
-                logoutOutcome = "confirmed",
+                logoutOutcome = "completed",
             )
             is AuthState.LogoutFailed -> AuthStateDto(
                 state = authState.name,

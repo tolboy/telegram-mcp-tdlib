@@ -315,8 +315,10 @@ object TelegramMcpCli {
         }
 
         orchestrator.initAuth(apiId, apiHash, phone)
-        // Capture the initial Idle set synchronously by initAuth() so polling does not
-        // mistake it for a cancellation, while still detecting a subsequent local cancel.
+        // Capture the initial Idle and cancellation counter set synchronously by
+        // initAuth() so polling does not mistake initial Idle for cancellation, while
+        // still detecting any subsequent local cancel (even between polls).
+        val initialCancellations = stateHolder.cancellationCount()
         val stateAfterInit = stateHolder.getState()
         val initialIdle = stateAfterInit as? AuthState.Idle
         var sawLoginProgress = stateAfterInit !is AuthState.Idle
@@ -325,6 +327,9 @@ object TelegramMcpCli {
         var handledState: AuthState? = null
         try {
             while (context.isActive) {
+                if (stateHolder.cancellationCount() != initialCancellations) {
+                    error("Telegram authentication was cancelled")
+                }
                 val state = stateHolder.getState()
                 if (state !== handledState) {
                     when (state) {
@@ -417,9 +422,13 @@ object TelegramMcpCli {
     private fun waitForCompletion(context: ConfigurableApplicationContext) {
         val stateHolder = context.getBean(TelegramAuthStateHolder::class.java)
         val runtimeCredentials = context.getBean(RuntimeCredentialsHolder::class.java)
+        val initialCancellations = stateHolder.cancellationCount()
         var sawLoginStarted = runtimeCredentials.hasCredentials() || stateHolder.getState() !is AuthState.Idle
         try {
             while (context.isActive) {
+                if (stateHolder.cancellationCount() != initialCancellations) {
+                    error("Telegram authentication was cancelled")
+                }
                 val state = stateHolder.getState()
                 if (runtimeCredentials.hasCredentials()) {
                     sawLoginStarted = true

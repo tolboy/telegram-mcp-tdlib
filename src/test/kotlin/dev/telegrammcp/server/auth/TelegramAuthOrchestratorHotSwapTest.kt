@@ -5,7 +5,9 @@ import dev.telegrammcp.server.client.DelegatingTelegramClientService
 import dev.telegrammcp.server.client.MessageSendTracker
 import dev.telegrammcp.server.client.TdLibClientServiceFactory
 import dev.telegrammcp.server.client.TelegramAccountRegistry
+import dev.telegrammcp.server.client.TelegramClientService
 import dev.telegrammcp.server.client.TelegramConnectionStates
+import dev.telegrammcp.server.client.registerAccountClients
 import dev.telegrammcp.server.config.TdLibProperties
 import dev.telegrammcp.server.exception.TdLibAuthException
 import dev.telegrammcp.server.service.PlatformPaths
@@ -30,6 +32,8 @@ import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.io.TempDir
 import org.springframework.boot.info.BuildProperties
+import org.springframework.context.SmartLifecycle
+import org.springframework.context.annotation.AnnotationConfigApplicationContext
 import org.springframework.http.HttpStatus
 import java.nio.file.Files
 import java.nio.file.Path
@@ -127,7 +131,7 @@ class TelegramAuthOrchestratorHotSwapTest {
         assertTrue(authState.getState() is AuthState.Ready)
         assertTrue(assertNotNull(registry.expectedAccountGate("default")).isReady())
         val outcome = orchestrator.logout()
-        assertTrue(outcome is TelegramAuthOrchestrator.LogoutOutcome.Confirmed)
+        assertTrue(outcome is TelegramAuthOrchestrator.LogoutOutcome.Completed)
         assertFailsWith<TdLibAuthException> { registry.expectedAccountGate("default") }
     }
 
@@ -162,7 +166,7 @@ class TelegramAuthOrchestratorHotSwapTest {
         orchestrator.acceptBuiltClient(0, built)
         authorization.onUpdate(TdApi.UpdateAuthorizationState(TdApi.AuthorizationStateReady()))
         val outcome = orchestrator.logout()
-        assertTrue(outcome is TelegramAuthOrchestrator.LogoutOutcome.Confirmed)
+        assertTrue(outcome is TelegramAuthOrchestrator.LogoutOutcome.Completed)
 
         getMe.complete(TdApi.User().apply { id = 42 })
 
@@ -332,7 +336,7 @@ class TelegramAuthOrchestratorHotSwapTest {
     }
 
     @Test
-    fun `confirmed logout stops local access immediately, waits for LogOut Ok and Closed, preserves session files, and closes factory only afterward`() {
+    fun `completed logout stops live Telegram access immediately, waits for LogOut Ok and Closed, does not directly delete files, and closes factory only afterward`() {
         val sessionDir = tempDir.resolve("session")
         Files.createDirectories(sessionDir)
         val sessionFile = sessionDir.resolve("td.binlog")
@@ -405,12 +409,12 @@ class TelegramAuthOrchestratorHotSwapTest {
             val response = responseFuture.get(3, TimeUnit.SECONDS)
             assertEquals(HttpStatus.OK, response.statusCode)
             assertEquals("loggedOut", response.body?.state)
-            assertEquals("confirmed", response.body?.logoutOutcome)
+            assertEquals("completed", response.body?.logoutOutcome)
             assertNull(response.body?.errorMessage)
             assertTrue(authState.getState() is AuthState.LoggedOut)
             assertTrue(factoryClosed.await(3, TimeUnit.SECONDS))
             assertEquals(listOf("logOutDispatched", "logOutOk", "closedUpdate", "factoryClose"), events)
-            assertTrue(Files.exists(sessionFile), "Logout must not delete session files on disk")
+            assertTrue(Files.exists(sessionFile), "Orchestrator must not directly delete files on disk (TDLib manages its own database)")
         } finally {
             caller.shutdownNow()
         }
@@ -681,7 +685,7 @@ class TelegramAuthOrchestratorHotSwapTest {
 
             // Old logout caller still receives its own Confirmed outcome.
             val oldOutcome = oldLogoutFuture.get(3, TimeUnit.SECONDS)
-            assertTrue(oldOutcome is TelegramAuthOrchestrator.LogoutOutcome.Confirmed)
+            assertTrue(oldOutcome is TelegramAuthOrchestrator.LogoutOutcome.Completed)
 
             // New login builds strictly AFTER factory1.close().
             assertTrue(build2Completed.await(3, TimeUnit.SECONDS))
@@ -745,14 +749,14 @@ class TelegramAuthOrchestratorHotSwapTest {
             logOutFuture.complete(TdApi.Ok())
             authorization.onUpdate(TdApi.UpdateAuthorizationState(TdApi.AuthorizationStateClosed()))
 
-            assertTrue(first.get(3, TimeUnit.SECONDS) is TelegramAuthOrchestrator.LogoutOutcome.Confirmed)
-            assertTrue(second.get(3, TimeUnit.SECONDS) is TelegramAuthOrchestrator.LogoutOutcome.Confirmed)
+            assertTrue(first.get(3, TimeUnit.SECONDS) is TelegramAuthOrchestrator.LogoutOutcome.Completed)
+            assertTrue(second.get(3, TimeUnit.SECONDS) is TelegramAuthOrchestrator.LogoutOutcome.Completed)
             assertTrue(factoryClosed.await(3, TimeUnit.SECONDS))
             verify(exactly = 1) { built.factory.close() }
 
             // Sequential double logout after confirmed logout stays Confirmed (idempotent).
             val third = orchestrator.logout()
-            assertTrue(third is TelegramAuthOrchestrator.LogoutOutcome.Confirmed)
+            assertTrue(third is TelegramAuthOrchestrator.LogoutOutcome.Completed)
             assertTrue(authState.getState() is AuthState.LoggedOut)
             verify(exactly = 1) { built.client.sendUnsafe(any<TdApi.LogOut>()) }
         } finally {
@@ -798,7 +802,7 @@ class TelegramAuthOrchestratorHotSwapTest {
         assertTrue(authState.getState() is AuthState.Error)
 
         val outcome = orchestrator.logout()
-        assertTrue(outcome is TelegramAuthOrchestrator.LogoutOutcome.Confirmed)
+        assertTrue(outcome is TelegramAuthOrchestrator.LogoutOutcome.Completed)
         assertTrue(authState.getState() is AuthState.LoggedOut)
         verify(exactly = 1) { built.client.sendUnsafe(any<TdApi.LogOut>()) }
     }
@@ -875,7 +879,7 @@ class TelegramAuthOrchestratorHotSwapTest {
 
             assertTrue(factoryClosed.await(2, TimeUnit.SECONDS))
             val outcome = logoutFuture.get(2, TimeUnit.SECONDS)
-            assertTrue(outcome is TelegramAuthOrchestrator.LogoutOutcome.Confirmed)
+            assertTrue(outcome is TelegramAuthOrchestrator.LogoutOutcome.Completed)
             assertTrue(authState.getState() is AuthState.LoggedOut)
         } finally {
             caller.shutdownNow()
@@ -926,6 +930,173 @@ class TelegramAuthOrchestratorHotSwapTest {
         } finally {
             caller.shutdownNow()
         }
+    }
+
+    @Test
+    fun `logout rejects a startup-configured default account without resetting its delegate`() {
+        val registry = TelegramAccountRegistry(artifactOwnership)
+        val startupService = mockk<TelegramClientService>(relaxed = true)
+        registerAccountClients(
+            registry,
+            delegating,
+            listOf {
+                TelegramAccountRegistry.AccountHandle("default", startupService) { /* startup close */ }
+            },
+        )
+        assertSame(startupService, delegating.current())
+        val controller = TelegramAuthController(orchestrator, authState, registry, AuthWizardProperties())
+
+        val response = controller.logout()
+
+        assertEquals(HttpStatus.CONFLICT, response.statusCode)
+        assertEquals("configured_account_active", response.body?.state)
+        val msg = assertNotNull(response.body?.errorMessage)
+        assertTrue(msg.contains("Telegram > Settings > Devices"))
+        assertSame(startupService, delegating.current(), "Startup-configured delegate must not be reset")
+    }
+
+    @Test
+    fun `Spring context close aborts a pending HTTP logout before graceful HTTP draining blocks shutdown`() {
+        orchestrator.logoutTimeout = Duration.ofSeconds(30)
+        val authorization = authorizationHandler()
+        val built = builtClient()
+        val logOutDispatched = CountDownLatch(1)
+        val factoryClosed = CountDownLatch(1)
+        every { built.client.sendUnsafe(any<TdApi.LogOut>()) } answers {
+            logOutDispatched.countDown()
+            CompletableFuture<TdApi.Ok>()
+        }
+        every { built.factory.close() } answers { factoryClosed.countDown() }
+
+        orchestrator.acceptBuiltClient(0, built)
+        authorization.onUpdate(TdApi.UpdateAuthorizationState(TdApi.AuthorizationStateReady()))
+        val controller = authController()
+
+        val httpFinished = CountDownLatch(1)
+        val httpCaller = Executors.newSingleThreadExecutor()
+        val context = AnnotationConfigApplicationContext()
+        try {
+            // Register the real orchestrator and a SmartLifecycle mirroring Spring Boot's
+            // WebServerGracefulShutdownLifecycle (which drains active HTTP requests before @PreDestroy).
+            context.registerBean(
+                "telegramAuthOrchestrator",
+                TelegramAuthOrchestrator::class.java,
+                java.util.function.Supplier { orchestrator },
+            )
+            context.registerBean(
+                "gracefulHttpDrain",
+                SmartLifecycle::class.java,
+                java.util.function.Supplier {
+                    object : SmartLifecycle {
+                        @Volatile private var running = false
+                        override fun start() { running = true }
+                        override fun stop() {
+                            httpFinished.await(6, TimeUnit.SECONDS)
+                            running = false
+                        }
+                        override fun isRunning(): Boolean = running
+                    }
+                },
+            )
+            context.refresh()
+
+            val responseFuture = httpCaller.submit<org.springframework.http.ResponseEntity<AuthStateDto>> {
+                try {
+                    controller.logout()
+                } finally {
+                    httpFinished.countDown()
+                }
+            }
+            assertTrue(logOutDispatched.await(3, TimeUnit.SECONDS))
+
+            val startNanos = System.nanoTime()
+            context.close()
+            val closeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos)
+
+            assertTrue(closeMs < 3000, "Spring context close blocked for ${closeMs}ms during pending HTTP logout")
+            val response = responseFuture.get(2, TimeUnit.SECONDS)
+            assertEquals(HttpStatus.BAD_GATEWAY, response.statusCode)
+            assertEquals("logoutFailed", response.body?.state)
+            assertTrue(authState.getState() is AuthState.LogoutFailed)
+            assertTrue(factoryClosed.await(2, TimeUnit.SECONDS))
+        } finally {
+            httpFinished.countDown()
+            httpCaller.shutdownNow()
+            runCatching { if (context.isActive) context.close() }
+        }
+    }
+
+    @Test
+    fun `retried logout while an obsolete build is still running preserves LogoutFailed instead of resetting to idle`() {
+        val buildStarted = CountDownLatch(1)
+        val releaseBuild = CountDownLatch(1)
+        val built = builtClient()
+        val factoryClosed = CountDownLatch(1)
+        every { built.factory.close() } answers { factoryClosed.countDown() }
+
+        orchestrator.clientBuilder = { _, _, phone, gen ->
+            val builder = mockk<SimpleTelegramClientBuilder>(relaxed = true)
+            val handlerSlot = slot<GenericUpdateHandler<TdApi.UpdateAuthorizationState>>()
+            every { builder.addUpdateHandler(TdApi.UpdateAuthorizationState::class.java, capture(handlerSlot)) } returns Unit
+            orchestrator.configureBuilder(builder, built.sendTracker, phone, gen)
+            // TDLib delivers Ready before builder.build() returns (before acceptBuiltClient publishes currentClient).
+            handlerSlot.captured.onUpdate(TdApi.UpdateAuthorizationState(TdApi.AuthorizationStateReady()))
+            buildStarted.countDown()
+            assertTrue(releaseBuild.await(5, TimeUnit.SECONDS))
+            built
+        }
+
+        val controller = authController()
+        orchestrator.initAuth(123, "test-hash", null)
+        assertTrue(buildStarted.await(3, TimeUnit.SECONDS))
+        assertTrue(authState.getState() is AuthState.VerifyingAccount)
+
+        val first = controller.logout()
+        assertEquals(HttpStatus.BAD_GATEWAY, first.statusCode)
+        assertEquals("logoutFailed", first.body?.state)
+        assertTrue(authState.getState() is AuthState.LogoutFailed)
+
+        // Retry logout while the superseded build is still blocked (activeBuilds == 1).
+        val retry = controller.logout()
+        assertEquals(HttpStatus.BAD_GATEWAY, retry.statusCode)
+        assertEquals("logoutFailed", retry.body?.state)
+        assertTrue(assertNotNull(retry.body?.errorMessage).contains("Telegram > Settings > Devices"))
+        assertTrue(authState.getState() is AuthState.LogoutFailed)
+
+        releaseBuild.countDown()
+        assertTrue(factoryClosed.await(3, TimeUnit.SECONDS))
+        assertTrue(authState.getState() is AuthState.LogoutFailed)
+    }
+
+    @Test
+    fun `interrupted logout caller gets an explicit unconfirmed 502 response with Devices warning`() {
+        orchestrator.logoutTimeout = Duration.ofSeconds(10)
+        val authorization = authorizationHandler()
+        val built = builtClient()
+        val logOutDispatched = CountDownLatch(1)
+        val logOutFuture = CompletableFuture<TdApi.Ok>()
+        every { built.client.sendUnsafe(any<TdApi.LogOut>()) } answers {
+            logOutDispatched.countDown()
+            logOutFuture
+        }
+        orchestrator.acceptBuiltClient(0, built)
+        authorization.onUpdate(TdApi.UpdateAuthorizationState(TdApi.AuthorizationStateReady()))
+
+        val controller = authController()
+        val responseRef = CompletableFuture<org.springframework.http.ResponseEntity<AuthStateDto>>()
+        val callerThread = Thread {
+            responseRef.complete(controller.logout())
+        }
+        callerThread.start()
+        assertTrue(logOutDispatched.await(3, TimeUnit.SECONDS))
+        callerThread.interrupt()
+
+        val response = responseRef.get(2, TimeUnit.SECONDS)
+        assertEquals(HttpStatus.BAD_GATEWAY, response.statusCode)
+        assertEquals("logoutFailed", response.body?.state)
+        assertEquals("failed", response.body?.logoutOutcome)
+        val msg = assertNotNull(response.body?.errorMessage)
+        assertTrue(msg.contains("Telegram > Settings > Devices"))
     }
 
     private inline fun <reified T> assertTrueAndCast(value: Any?): T {

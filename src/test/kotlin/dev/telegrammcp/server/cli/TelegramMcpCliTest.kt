@@ -4,9 +4,21 @@ import dev.telegrammcp.server.auth.AuthState
 import dev.telegrammcp.server.auth.RuntimeCredentialsHolder
 import dev.telegrammcp.server.auth.TelegramAuthOrchestrator
 import dev.telegrammcp.server.auth.TelegramAuthStateHolder
+import dev.telegrammcp.server.client.DelegatingTelegramClientService
+import dev.telegrammcp.server.client.MessageSendTracker
+import dev.telegrammcp.server.client.TdLibClientServiceFactory
+import dev.telegrammcp.server.client.TelegramClientService
+import dev.telegrammcp.server.client.TelegramConnectionStates
+import dev.telegrammcp.server.config.TdLibProperties
+import dev.telegrammcp.server.service.PlatformPaths
+import io.github.resilience4j.circuitbreaker.CircuitBreaker
+import io.github.resilience4j.ratelimiter.RateLimiter
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import it.tdlight.client.SimpleTelegramClient
+import it.tdlight.client.SimpleTelegramClientFactory
 import org.junit.jupiter.api.Test
 import org.springframework.context.ConfigurableApplicationContext
 import java.io.ByteArrayInputStream
@@ -346,6 +358,71 @@ class TelegramMcpCliTest {
             assertTrue(thrown.message.orEmpty().contains("cancelled", ignoreCase = true))
             verify(exactly = 1) { context.close() }
         } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `browser auth wait detects a fast credentials-plus-logout cancellation between two polls`() {
+        val stateHolder = TelegramAuthStateHolder()
+        val credentials = RuntimeCredentialsHolder()
+        val meters = SimpleMeterRegistry()
+        val orchestrator = TelegramAuthOrchestrator(
+            props = TdLibProperties(),
+            authStateHolder = stateHolder,
+            runtimeCredentials = credentials,
+            rateLimiter = RateLimiter.ofDefaults("cli-cancel-test"),
+            circuitBreaker = CircuitBreaker.ofDefaults("cli-cancel-test"),
+            meterRegistry = meters,
+            delegatingClient = DelegatingTelegramClientService.wrapping(mockk<TelegramClientService>(relaxed = true)),
+            platformPaths = PlatformPaths(),
+            clientServices = TdLibClientServiceFactory(TelegramConnectionStates(), meters),
+        )
+        orchestrator.clientBuilder = { _, _, _, _ ->
+            TelegramAuthOrchestrator.BuiltClient(
+                mockk<SimpleTelegramClientFactory>(relaxed = true),
+                mockk<SimpleTelegramClient>(relaxed = true),
+                MessageSendTracker(),
+            )
+        }
+
+        val context = mockk<ConfigurableApplicationContext>(relaxed = true)
+        every { context.isActive } returns true
+        every { context.getBean(TelegramAuthStateHolder::class.java) } returns stateHolder
+        every { context.getBean(RuntimeCredentialsHolder::class.java) } returns credentials
+
+        val method = TelegramMcpCli::class.java.getDeclaredMethod(
+            "waitForCompletion",
+            ConfigurableApplicationContext::class.java,
+        ).apply { isAccessible = true }
+
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val future = executor.submit<Throwable?> {
+                try {
+                    method.invoke(TelegramMcpCli, context)
+                    null
+                } catch (e: java.lang.reflect.InvocationTargetException) {
+                    e.targetException
+                }
+            }
+            // Let waitForCompletion enter its 250ms sleep on initial Idle, then submit
+            // credentials and immediately cancel within a few milliseconds (inside one poll interval).
+            Thread.sleep(50)
+            orchestrator.initAuth(123, "test-hash", null)
+            orchestrator.logout()
+
+            val thrown = try {
+                future.get(1500, TimeUnit.MILLISECONDS)
+            } catch (_: TimeoutException) {
+                future.cancel(true)
+                fail("waitForCompletion missed a fast credentials+logout cancellation between polls")
+            }
+            assertTrue(thrown is IllegalStateException, "Expected IllegalStateException, got $thrown")
+            assertTrue(thrown.message.orEmpty().contains("cancelled", ignoreCase = true))
+            verify(exactly = 1) { context.close() }
+        } finally {
+            orchestrator.shutdownLifecycleExecutor()
             executor.shutdownNow()
         }
     }

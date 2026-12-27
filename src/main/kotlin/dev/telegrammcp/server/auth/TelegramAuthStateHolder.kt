@@ -3,6 +3,7 @@
 import dev.telegrammcp.server.util.StructuredLogger
 import org.springframework.stereotype.Component
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -22,6 +23,9 @@ class TelegramAuthStateHolder {
     private val log = StructuredLogger.forClass<TelegramAuthStateHolder>()
 
     private val stateRef = AtomicReference<AuthState>(AuthState.Idle())
+
+    /** Monotonic counter incremented on explicit local auth cancellation so polling loops cannot miss a brief Idle cycle. */
+    private val cancellationSequence = AtomicLong(0)
 
     /**
      * Future that [InteractiveClientInteraction] waits on for the login code.
@@ -86,6 +90,15 @@ class TelegramAuthStateHolder {
             log.info("2FA password submitted via interactive auth")
         }
         return completed
+    }
+
+    /** Monotonic count of explicit local cancellations recorded via [cancel]. */
+    fun cancellationCount(): Long = cancellationSequence.get()
+
+    /** Resets state back to [AuthState.Idle], cancels pending futures, and records an explicit local cancellation. */
+    fun cancel() {
+        cancellationSequence.incrementAndGet()
+        reset()
     }
 
     /** Resets state back to [AuthState.Idle] and cancels any pending futures. */

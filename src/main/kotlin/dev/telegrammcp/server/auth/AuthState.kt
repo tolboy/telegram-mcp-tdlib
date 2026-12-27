@@ -59,31 +59,33 @@ sealed class AuthState(val name: String) {
     ) : AuthState("ready")
 
     /**
-     * Logout has been requested for an authenticated session and local tool
-     * access has already been stopped, while the server waits for Telegram and
-     * TDLib to confirm session termination.
+     * Logout has been requested for an authenticated session and live Telegram
+     * access has already been stopped, while the server waits for TDLib to
+     * finish `LogOut` and reach `AuthorizationStateClosed`.
      */
     data class LoggingOut(
         override val timestamp: Instant = Instant.now(),
     ) : AuthState("loggingOut")
 
     /**
-     * Session was closed after Telegram confirmed an explicit user-initiated
-     * logout (`POST /auth/logout`) and TDLib reached `AuthorizationStateClosed`.
-     * Distinct from [Error] so the wizard can show a neutral "disconnected"
-     * screen instead of a red error banner. Transitions to [Idle] on the next
-     * [initAuth].
+     * TDLib completed an explicit user-initiated logout (`POST /auth/logout`):
+     * `TdApi.LogOut` returned `Ok` and TDLib emitted `AuthorizationStateClosed`.
+     * Because TDLib does not expose a stronger remote acknowledgement signal via
+     * `TdApi`, callers revoking access can still verify active sessions in
+     * Telegram > Settings > Devices. Distinct from [Error] so the wizard can show
+     * a neutral "disconnected" screen instead of a red error banner. Transitions
+     * to [Idle] on the next [initAuth].
      */
     data class LoggedOut(
         override val timestamp: Instant = Instant.now(),
     ) : AuthState("loggedOut")
 
     /**
-     * Explicit logout was attempted for an authenticated session, local access
-     * has been stopped, and the client factory is closed, but Telegram did not
-     * confirm remote session termination (error or bounded timeout). The
-     * Telegram session may still be active and should be revoked manually in
-     * Telegram > Settings > Devices.
+     * Explicit logout was attempted for an authenticated session, live Telegram
+     * access has been stopped, and TDLib client factory teardown is scheduled
+     * asynchronously, but TDLib did not finish logout cleanly (error, timeout,
+     * or interrupted wait). The Telegram session may still be active and should
+     * be revoked manually in Telegram > Settings > Devices.
      */
     data class LogoutFailed(
         val errorMessage: String,

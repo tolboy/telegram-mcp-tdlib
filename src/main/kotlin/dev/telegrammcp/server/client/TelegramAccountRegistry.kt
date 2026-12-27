@@ -68,6 +68,9 @@ class TelegramAccountRegistry(private val artifactOwnership: AccountArtifactOwne
 
     fun has(label: String): Boolean = accounts.containsKey(normalizeLabel(label))
 
+    /** True when [label] is backed by a startup-owned client handle rather than the interactive orchestrator. */
+    fun isManagedExternally(label: String): Boolean = accounts[normalizeLabel(label)]?.close != null
+
     fun clear() {
         val previous = accounts.values.toList()
         accounts.clear()
