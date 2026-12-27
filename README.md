@@ -724,10 +724,21 @@ the active file then rotates before an append would exceed the limit and retains
 up to `MCP_AUDIT_MAX_FILES` (default `10`) sibling files (`<file>.1` newest
 through `<file>.N`), coordinated across threads and local server processes via
 `<file>.lock`. Once the file limit is reached, the oldest records are deleted on
-the next rotation. If rotation fails (for example, an external non-server reader
-holds a Windows handle without delete-sharing, or a rotation target is a
-symlink), the failure is logged and counted in `mcp.audit.rotation_failures`
-while the record is still appended to the active log. The directory is created
+the next rotation. If rotation or lock acquisition fails (for example, a lock
+wait timeout or interruption, an unreadable or symlink lock/rotation target, or
+an external non-server reader holding a Windows handle without delete-sharing),
+the failure is logged and counted in `mcp.audit.rotation_failures` and the
+server attempts an unlocked fallback append to the active log so a busy or
+broken lock does not stall or fail the tool call. If writing the active log
+itself fails (for example, disk full or active log unwritable), the durable
+JSONL copy is dropped and counted in `mcp.audit.durable_write_failures` while
+structured logs, metrics, and the in-memory ring buffer retain the entry.
+Unlocked appends (both when rotation is off and during a lock fallback) rely on
+OS `APPEND` single-write atomicity on local filesystems (a partial write on a
+full disk can still leave a partial line, and unlocked writes never truncate so
+they cannot delete another process's records); a lock-timeout fallback racing
+another process's rename may land in `<file>.1` on POSIX or cause that rename to
+fail and fall back to appending on Windows. The directory is created
 automatically; symlink targets are rejected for the log, lock, and rotated
 files; files are restricted to their owner; and `FileSecurityService` blocks the
 active log, rotated files, and lock file from upload and download. Place the

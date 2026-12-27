@@ -23,12 +23,19 @@ import org.junit.jupiter.api.io.TempDir
 import org.springframework.boot.context.properties.bind.BindException
 import org.springframework.boot.context.properties.bind.Binder
 import org.springframework.boot.context.properties.source.MapConfigurationPropertySource
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
+import java.nio.channels.FileLock
+import java.nio.channels.ReadableByteChannel
+import java.nio.channels.WritableByteChannel
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.AclFileAttributeView
 import java.nio.file.attribute.PosixFileAttributeView
@@ -36,6 +43,8 @@ import java.nio.file.attribute.PosixFilePermission
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.io.path.readText
 import kotlin.streams.asSequence
 import kotlin.test.assertEquals
@@ -705,6 +714,290 @@ class AuditServiceTest {
     }
 
     @Test
+    fun `rotation-off write failure never truncates records appended by another process`() {
+        val target = tempDir.resolve("no-truncate-default.jsonl")
+        val service = auditService(
+            logArguments = true,
+            auditFile = target.toString(),
+            maxFileSizeBytes = 0L, // shipped default: no cross-process lock
+        )
+        service.record("get_history", arguments = mapOf("seq" to "initial"), durationMs = 1)
+
+        val peerLine = """{"toolName":"send_message","arguments":{"seq":"from-peer-process"}}""" + System.lineSeparator()
+        val peerAppended = AtomicBoolean(false)
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            service.openAppendChannel = { path ->
+                val delegate = FileChannel.open(path, StandardOpenOption.WRITE, StandardOpenOption.APPEND, LinkOption.NOFOLLOW_LINKS)
+                InterceptingFileChannel(
+                    delegate = delegate,
+                    onWrite = {
+                        // Simulate an independent process appending a complete record right before this write fails.
+                        if (peerAppended.compareAndSet(false, true)) {
+                            executor.submit {
+                                FileChannel.open(target, StandardOpenOption.WRITE, StandardOpenOption.APPEND).use { peer ->
+                                    val buf = ByteBuffer.wrap(peerLine.toByteArray(StandardCharsets.UTF_8))
+                                    while (buf.hasRemaining()) peer.write(buf)
+                                    peer.force(false)
+                                }
+                            }.get(5, TimeUnit.SECONDS)
+                        }
+                        throw IOException("simulated disk failure after peer appended")
+                    },
+                )
+            }
+
+            service.record("get_history", arguments = mapOf("seq" to "failing-local"), durationMs = 1)
+        } finally {
+            executor.shutdownNow()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+
+        assertEquals(1.0, meterRegistry.counter("mcp.audit.durable_write_failures").count())
+        assertEquals(
+            listOf("initial", "from-peer-process"),
+            readSeqs(target),
+            "Failed unlocked append must never truncate another process's committed record",
+        )
+    }
+
+    @Test
+    fun `lock-timeout unlocked fallback failure never truncates lock-holder records`() {
+        val target = tempDir.resolve("no-truncate-fallback.jsonl")
+        val lockFile = AuditService.auditLockFile(target)
+        val service = auditService(
+            logArguments = true,
+            auditFile = target.toString(),
+            maxFileSizeBytes = 10_000L,
+            maxFiles = 3,
+        ).apply {
+            crossProcessLockTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(15)
+        }
+        service.record("get_history", arguments = mapOf("seq" to "initial"), durationMs = 1)
+
+        val holderLine = """{"toolName":"send_message","arguments":{"seq":"from-lock-holder"}}""" + System.lineSeparator()
+        val holderAppended = AtomicBoolean(false)
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { lockHolder ->
+                val held = lockHolder.lock()
+                try {
+                    service.openAppendChannel = { path ->
+                        val delegate = FileChannel.open(path, StandardOpenOption.WRITE, StandardOpenOption.APPEND, LinkOption.NOFOLLOW_LINKS)
+                        InterceptingFileChannel(
+                            delegate = delegate,
+                            onWrite = {
+                                if (holderAppended.compareAndSet(false, true)) {
+                                    executor.submit {
+                                        FileChannel.open(target, StandardOpenOption.WRITE, StandardOpenOption.APPEND).use { other ->
+                                            val buf = ByteBuffer.wrap(holderLine.toByteArray(StandardCharsets.UTF_8))
+                                            while (buf.hasRemaining()) other.write(buf)
+                                            other.force(false)
+                                        }
+                                    }.get(5, TimeUnit.SECONDS)
+                                }
+                                throw IOException("simulated fallback write failure")
+                            },
+                        )
+                    }
+
+                    service.record("get_history", arguments = mapOf("seq" to "fallback-failed"), durationMs = 1)
+                } finally {
+                    held.release()
+                }
+            }
+        } finally {
+            executor.shutdownNow()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+
+        assertEquals(1.0, meterRegistry.counter(AuditService.ROTATION_FAILURE_METRIC).count())
+        assertEquals(1.0, meterRegistry.counter("mcp.audit.durable_write_failures").count())
+        assertEquals(
+            listOf("initial", "from-lock-holder"),
+            readSeqs(target),
+            "Failed unlocked fallback append must never truncate records written by the lock holder",
+        )
+        assertTrue(service.getRecentEntries().any { it.arguments["seq"] == "fallback-failed" })
+    }
+
+    @Test
+    fun `unlocked fallback recovers when another process renames the active file before open`() {
+        val target = tempDir.resolve("fallback-rename-race.jsonl")
+        val lockFile = AuditService.auditLockFile(target)
+        val service = auditService(
+            logArguments = true,
+            auditFile = target.toString(),
+            maxFileSizeBytes = 10_000L,
+            maxFiles = 3,
+        ).apply {
+            crossProcessLockTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(15)
+        }
+        service.record("get_history", arguments = mapOf("seq" to "before-rename"), durationMs = 1)
+
+        val openAttempts = AtomicInteger()
+        val beforeFirstOpen = CountDownLatch(1)
+        val renamed = CountDownLatch(1)
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { lockHolder ->
+                val held = lockHolder.lock()
+                try {
+                    val rotator = executor.submit {
+                        assertTrue(beforeFirstOpen.await(5, TimeUnit.SECONDS))
+                        Files.move(target, AuditService.rotatedFile(target, 1), StandardCopyOption.REPLACE_EXISTING)
+                        renamed.countDown()
+                    }
+                    service.openAppendChannel = { path ->
+                        if (openAttempts.incrementAndGet() == 1) {
+                            beforeFirstOpen.countDown()
+                            assertTrue(renamed.await(5, TimeUnit.SECONDS))
+                        }
+                        FileChannel.open(path, StandardOpenOption.WRITE, StandardOpenOption.APPEND, LinkOption.NOFOLLOW_LINKS)
+                    }
+
+                    service.record("get_history", arguments = mapOf("seq" to "during-rename"), durationMs = 1)
+                    rotator.get(5, TimeUnit.SECONDS)
+                } finally {
+                    held.release()
+                }
+            }
+        } finally {
+            beforeFirstOpen.countDown()
+            renamed.countDown()
+            executor.shutdownNow()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+
+        assertEquals(1.0, meterRegistry.counter(AuditService.ROTATION_FAILURE_METRIC).count())
+        assertEquals(0.0, meterRegistry.counter("mcp.audit.durable_write_failures").count())
+        assertEquals(listOf("before-rename"), readSeqs(AuditService.rotatedFile(target, 1)))
+        assertEquals(listOf("during-rename"), readSeqs(target))
+    }
+
+    @Test
+    fun `locked partial write rewinds only when nothing else appended and force failure keeps complete line`() {
+        val target = tempDir.resolve("locked-partial.jsonl")
+        val service = auditService(
+            logArguments = true,
+            auditFile = target.toString(),
+            maxFileSizeBytes = 100_000L,
+            maxFiles = 3,
+        )
+        service.record("get_history", arguments = mapOf("seq" to "baseline"), durationMs = 1)
+        val baselineSize = Files.size(target)
+
+        // 1. Genuine partial write under exclusive lock with no concurrent append -> cleanly rewound to start.
+        val wrotePrefix = AtomicBoolean(false)
+        service.openAppendChannel = { path ->
+            val delegate = FileChannel.open(path, StandardOpenOption.WRITE, StandardOpenOption.APPEND, LinkOption.NOFOLLOW_LINKS)
+            InterceptingFileChannel(
+                delegate = delegate,
+                onWrite = { src ->
+                    if (wrotePrefix.compareAndSet(false, true)) {
+                        val partial = ByteArray(10)
+                        src.get(partial)
+                        delegate.write(ByteBuffer.wrap(partial))
+                    } else {
+                        throw IOException("simulated ENOSPC mid-record")
+                    }
+                },
+            )
+        }
+        service.record("get_history", arguments = mapOf("seq" to "torn"), durationMs = 1)
+        assertEquals(baselineSize, Files.size(target), "Locked partial write should truncate back to start")
+        assertEquals(listOf("baseline"), readSeqs(target))
+
+        // 2. Partial write where an independent channel appended after our partial bytes -> must NOT truncate peer bytes.
+        val wrotePrefix2 = AtomicBoolean(false)
+        val peerTail = """{"toolName":"send_message","arguments":{"seq":"peer-after-partial"}}""" + System.lineSeparator()
+        service.openAppendChannel = { path ->
+            val delegate = FileChannel.open(path, StandardOpenOption.WRITE, StandardOpenOption.APPEND, LinkOption.NOFOLLOW_LINKS)
+            InterceptingFileChannel(
+                delegate = delegate,
+                onWrite = { src ->
+                    if (wrotePrefix2.compareAndSet(false, true)) {
+                        val partial = ByteArray(5)
+                        src.get(partial)
+                        val count = delegate.write(ByteBuffer.wrap(partial))
+                        FileChannel.open(target, StandardOpenOption.WRITE, StandardOpenOption.APPEND).use { other ->
+                            val buf = ByteBuffer.wrap(peerTail.toByteArray(StandardCharsets.UTF_8))
+                            while (buf.hasRemaining()) other.write(buf)
+                        }
+                        count
+                    } else {
+                        throw IOException("simulated write failure after peer appended")
+                    }
+                },
+            )
+        }
+        service.record("get_history", arguments = mapOf("seq" to "torn-with-peer"), durationMs = 1)
+        assertTrue(
+            Files.readString(target, StandardCharsets.UTF_8).contains("peer-after-partial"),
+            "Must never truncate past bytes written by another process",
+        )
+
+        // 3. Full record written under lock, then force(false) fails -> complete line is preserved.
+        val forceTarget = tempDir.resolve("locked-force-fail.jsonl")
+        val forceService = auditService(
+            logArguments = true,
+            auditFile = forceTarget.toString(),
+            maxFileSizeBytes = 100_000L,
+            maxFiles = 3,
+        )
+        forceService.openAppendChannel = { path ->
+            val delegate = FileChannel.open(path, StandardOpenOption.WRITE, StandardOpenOption.APPEND, LinkOption.NOFOLLOW_LINKS)
+            InterceptingFileChannel(
+                delegate = delegate,
+                onForce = { throw IOException("simulated fsync failure after complete write") },
+            )
+        }
+        forceService.record("get_history", arguments = mapOf("seq" to "complete-before-fsync"), durationMs = 1)
+        assertEquals(listOf("complete-before-fsync"), readSeqs(forceTarget))
+    }
+
+    @Test
+    fun `interrupted cross-process lock wait preserves interrupt flag and still appends record`() {
+        val target = tempDir.resolve("interrupted-lock-wait.jsonl")
+        val lockFile = AuditService.auditLockFile(target)
+        val service = auditService(
+            logArguments = true,
+            auditFile = target.toString(),
+            maxFileSizeBytes = 10_000L,
+            maxFiles = 3,
+        ).apply {
+            crossProcessLockTimeoutNanos = TimeUnit.SECONDS.toNanos(30)
+        }
+        service.record("get_history", arguments = mapOf("seq" to "before-interrupt"), durationMs = 1)
+
+        val interruptPreserved = AtomicBoolean(false)
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { external ->
+                val held = external.lock()
+                try {
+                    val future = executor.submit {
+                        Thread.currentThread().interrupt()
+                        service.record("get_history", arguments = mapOf("seq" to "while-interrupted"), durationMs = 1)
+                        interruptPreserved.set(Thread.interrupted())
+                    }
+                    future.get(2, TimeUnit.SECONDS)
+                } finally {
+                    held.release()
+                }
+            }
+        } finally {
+            executor.shutdownNow()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+
+        assertTrue(interruptPreserved.get(), "Interrupted lock wait must preserve thread interrupt flag")
+        assertEquals(1.0, meterRegistry.counter(AuditService.ROTATION_FAILURE_METRIC).count())
+        assertEquals(0.0, meterRegistry.counter("mcp.audit.durable_write_failures").count())
+        assertEquals(listOf("before-interrupt", "while-interrupted"), readSeqs(target))
+    }
+
+    @Test
     fun `rotation failure logs counts metric and still appends record without failing`() {
         val target = tempDir.resolve("rotation-failure.jsonl")
         // Placing a directory at .1 forces rotation validation to fail deterministically on every OS.
@@ -840,6 +1133,30 @@ class AuditServiceTest {
 
         val unclassified = toolNames.filter { AuditService.categoryFor(it) == AuditCategory.UNCLASSIFIED }
         assertTrue(unclassified.isEmpty(), "Tools without explicit audit categories: ${unclassified.sorted()}")
+    }
+
+    private class InterceptingFileChannel(
+        private val delegate: FileChannel,
+        private val onWrite: (ByteBuffer) -> Int = { delegate.write(it) },
+        private val onForce: (Boolean) -> Unit = { delegate.force(it) },
+    ) : FileChannel() {
+        override fun read(dst: ByteBuffer): Int = delegate.read(dst)
+        override fun read(dsts: Array<out ByteBuffer>, offset: Int, length: Int): Long = delegate.read(dsts, offset, length)
+        override fun write(src: ByteBuffer): Int = onWrite(src)
+        override fun write(srcs: Array<out ByteBuffer>, offset: Int, length: Int): Long = delegate.write(srcs, offset, length)
+        override fun position(): Long = delegate.position()
+        override fun position(newPosition: Long): FileChannel { delegate.position(newPosition); return this }
+        override fun size(): Long = delegate.size()
+        override fun truncate(size: Long): FileChannel { delegate.truncate(size); return this }
+        override fun force(metaData: Boolean) = onForce(metaData)
+        override fun transferTo(position: Long, count: Long, target: WritableByteChannel): Long = delegate.transferTo(position, count, target)
+        override fun transferFrom(src: ReadableByteChannel, position: Long, count: Long): Long = delegate.transferFrom(src, position, count)
+        override fun read(dst: ByteBuffer, position: Long): Int = delegate.read(dst, position)
+        override fun write(src: ByteBuffer, position: Long): Int = delegate.write(src, position)
+        override fun map(mode: MapMode, position: Long, size: Long): MappedByteBuffer = delegate.map(mode, position, size)
+        override fun lock(position: Long, size: Long, shared: Boolean): FileLock = delegate.lock(position, size, shared)
+        override fun tryLock(position: Long, size: Long, shared: Boolean): FileLock? = delegate.tryLock(position, size, shared)
+        override fun implCloseChannel() = delegate.close()
     }
 
     private fun locateProjectRoot(): Path {

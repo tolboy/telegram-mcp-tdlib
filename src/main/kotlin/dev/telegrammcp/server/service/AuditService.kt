@@ -31,6 +31,7 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
@@ -86,6 +87,19 @@ class AuditService(
 
     /** Clock source for audit entry timestamps; overridable in deterministic boundary tests. */
     internal var clock: Clock = Clock.systemUTC()
+
+    /** Bounded wait for `<file>.lock` before falling back; overridable in tests. */
+    internal var crossProcessLockTimeoutNanos: Long = CROSS_PROCESS_LOCK_TIMEOUT_NANOS
+
+    /** Opens the active audit channel for append; overridable in tests to inject I/O races. */
+    internal var openAppendChannel: (Path) -> FileChannel = { path ->
+        FileChannel.open(
+            path,
+            StandardOpenOption.WRITE,
+            StandardOpenOption.APPEND,
+            LinkOption.NOFOLLOW_LINKS,
+        )
+    }
 
     companion object {
         private const val MAX_ENTRIES = 1000
@@ -581,7 +595,7 @@ class AuditService(
                 target.parent?.let { Files.createDirectories(it) }
                 if (props.audit.maxFileSizeBytes == 0L) {
                     prepareAuditFile(target)
-                    appendBytes(target, payload)
+                    appendBytes(target, payload, exclusiveLockHeld = false)
                 } else {
                     appendWithRotation(target, payload)
                 }
@@ -593,17 +607,32 @@ class AuditService(
     }
 
     /**
-     * Coordinates size-based rotation across threads and processes using a
-     * sibling `<file>.lock` file. The active log channel is opened inside the
+     * Coordinates size-based rotation across threads and local processes using
+     * a sibling `<file>.lock` file. The active log channel is opened inside the
      * lock and closed before releasing it, so Windows renames do not collide
      * with another server process's open handle and POSIX writers always reopen
      * the post-rotation inode.
      *
-     * If rotation or lock acquisition fails (for example, an external non-server
-     * Windows viewer holds the log open without delete-sharing, or a rotation
-     * target is a symlink), the failure is logged and counted in
-     * [ROTATION_FAILURE_METRIC], and the entry is still appended to the active
-     * log so no audit record is dropped and the tool call never fails.
+     * If rotation or lock acquisition fails (for example, a lock wait timeout
+     * or interruption, an unreadable or symlink lock/rotation target, or an
+     * external non-server Windows reader holding a handle without delete-sharing),
+     * the failure is logged and counted in [ROTATION_FAILURE_METRIC], and this
+     * method attempts an unlocked fallback append to the active log so a busy
+     * or broken lock does not stall or fail the tool call.
+     *
+     * Known limits of the unlocked fallback:
+     * - If the fallback append itself fails (for example, disk full or the
+     *   active log is unwritable), the durable JSONL copy is dropped and
+     *   counted in `mcp.audit.durable_write_failures` (the structured log,
+     *   metrics, and in-memory ring buffer still retain the entry, and the tool
+     *   call never fails).
+     * - Normal single-record `APPEND` writes (`O_APPEND` / `FILE_APPEND_DATA`)
+     *   do not split mid-line on local filesystems unless a partial write
+     *   occurs; unlocked writes never truncate on failure so they cannot delete
+     *   another process's committed records.
+     * - If an unlocked fallback races another process's rename during rotation,
+     *   the record may land in the just-rotated `<file>.1` (on POSIX) or cause
+     *   the concurrent rename to fail and fall back to appending (on Windows).
      */
     private fun appendWithRotation(target: Path, payload: ByteArray) {
         require(!isSymbolicLinkCheck(target)) {
@@ -615,17 +644,25 @@ class AuditService(
             FileChannel.open(lockFile, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)
         } catch (error: Exception) {
             recordRotationFailure(target, error)
-            prepareAuditFile(target)
-            appendBytes(target, payload)
+            appendWithoutLock(target, payload)
             return
         }
         lockChannel.use { channel ->
             val fileLock = try {
                 acquireCrossProcessLock(channel)
+            } catch (interrupted: InterruptedException) {
+                recordRotationFailure(target, IOException("Interrupted waiting for durable audit log lock", interrupted))
+                // Restore the interrupt flag after the fallback channel write so NIO does not
+                // abort the fallback with ClosedByInterruptException.
+                try {
+                    appendWithoutLock(target, payload)
+                } finally {
+                    Thread.currentThread().interrupt()
+                }
+                return
             } catch (error: Exception) {
                 recordRotationFailure(target, error)
-                prepareAuditFile(target)
-                appendBytes(target, payload)
+                appendWithoutLock(target, payload)
                 return
             }
             fileLock.use {
@@ -636,8 +673,20 @@ class AuditService(
                         .onFailure { error -> recordRotationFailure(target, error) }
                     prepareAuditFile(target)
                 }
-                appendBytes(target, payload)
+                appendBytes(target, payload, exclusiveLockHeld = true)
             }
+        }
+    }
+
+    private fun appendWithoutLock(target: Path, payload: ByteArray) {
+        prepareAuditFile(target)
+        try {
+            appendBytes(target, payload, exclusiveLockHeld = false)
+        } catch (_: NoSuchFileException) {
+            // Another process may have renamed `target` during rotation between
+            // prepareAuditFile and FileChannel.open; re-validate and retry once.
+            prepareAuditFile(target)
+            appendBytes(target, payload, exclusiveLockHeld = false)
         }
     }
 
@@ -717,7 +766,7 @@ class AuditService(
     }
 
     private fun acquireCrossProcessLock(channel: FileChannel): FileLock {
-        val deadline = System.nanoTime() + CROSS_PROCESS_LOCK_TIMEOUT_NANOS
+        val deadline = System.nanoTime() + crossProcessLockTimeoutNanos
         while (true) {
             val acquired = try {
                 channel.tryLock()
@@ -725,15 +774,11 @@ class AuditService(
                 null
             }
             if (acquired != null) return acquired
-            if (System.nanoTime() >= deadline) {
+            val remainingNanos = deadline - System.nanoTime()
+            if (remainingNanos <= 0L) {
                 throw IOException("Timed out waiting for durable audit log lock")
             }
-            try {
-                Thread.sleep(5)
-            } catch (interrupted: InterruptedException) {
-                Thread.currentThread().interrupt()
-                throw IOException("Interrupted waiting for durable audit log lock", interrupted)
-            }
+            Thread.sleep(minOf(5L, (remainingNanos + 999_999L) / 1_000_000L))
         }
     }
 
@@ -746,20 +791,30 @@ class AuditService(
         )
     }
 
-    private fun appendBytes(target: Path, payload: ByteArray) {
-        FileChannel.open(
-            target,
-            StandardOpenOption.WRITE,
-            StandardOpenOption.APPEND,
-            LinkOption.NOFOLLOW_LINKS,
-        ).use { channel ->
-            val start = channel.size()
+    private fun appendBytes(target: Path, payload: ByteArray, exclusiveLockHeld: Boolean) {
+        openAppendChannel(target).use { channel ->
+            val start = if (exclusiveLockHeld) channel.size() else -1L
+            var written = 0L
             try {
                 val buffer = ByteBuffer.wrap(payload)
-                while (buffer.hasRemaining()) channel.write(buffer)
+                while (buffer.hasRemaining()) {
+                    val count = channel.write(buffer)
+                    if (count <= 0) throw IOException("Audit file channel made no write progress")
+                    written += count
+                }
                 channel.force(false)
             } catch (failure: IOException) {
-                runCatching { channel.truncate(start) }.exceptionOrNull()?.let(failure::addSuppressed)
+                // Only rewind our own partial line when holding the cross-process lock
+                // and nothing else was appended after our partial bytes; never truncate
+                // in rotation-off or unlocked-fallback mode where another process may
+                // have committed complete records after `start`.
+                if (exclusiveLockHeld && written > 0L && written < payload.size.toLong()) {
+                    runCatching {
+                        if (channel.size() == start + written) {
+                            channel.truncate(start)
+                        }
+                    }.exceptionOrNull()?.let(failure::addSuppressed)
+                }
                 throw failure
             }
         }
