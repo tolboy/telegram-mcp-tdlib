@@ -23,8 +23,12 @@ spring:
           prompt: true
         streamable-http:
           mcp-endpoint: /mcp
-          # This server does not need clients to delete sessions explicitly.
-          disallow-delete: true
+          # Allow authenticated session owners to end their sessions cleanly with DELETE.
+          disallow-delete: false
+          # SDK ping interval for open GET streams. MCP_KEEP_ALIVE_INTERVAL or an
+          # explicit spring property replaces this. Idle eviction does not wait on
+          # these writes. A client that stops reading ends on Tomcat's write timeout.
+          keep-alive-interval: ${MCP_KEEP_ALIVE_INTERVAL:60s}
 
   # ── Jackson ────────────────────────────────────────────────────────────────
   jackson:
@@ -189,6 +193,14 @@ mcp:
   permissions-file: ${MCP_PERMISSIONS_FILE:}
   # One client's in-flight tool calls. The TDLib bulkhead stays per account.
   max-concurrent-calls-per-client: ${MCP_MAX_CONCURRENT_CALLS_PER_CLIENT:8}
+  # HTTP MCP session caps and idle reclamation. Sessions with an open GET SSE
+  # stream stay alive while connected; streamless sessions expire after
+  # idle-timeout and release ownership, SDK, and subscription state together.
+  sessions:
+    max-sessions: ${MCP_MAX_SESSIONS:4096}
+    # 0 derives min(256, max-sessions). An explicit value must fit inside the global cap.
+    max-per-principal: ${MCP_MAX_SESSIONS_PER_PRINCIPAL:0}
+    idle-timeout: ${MCP_SESSION_IDLE_TIMEOUT:30m}
   security:
     mode: ${MCP_AUTH_MODE:api-key}
     api-key: ${MCP_API_KEY:}
@@ -395,6 +407,10 @@ logging:
     # can include tool payloads, which do not belong in default server logs.
     dev.telegrammcp.server: ${MCP_LOG_LEVEL:INFO}
     org.springframework.ai.mcp: ${MCP_LOG_LEVEL:INFO}
+    # A session with no open GET stream has nothing to ping. The SDK logs one
+    # warning per such session on every tick. That is not a failure. Scheduler
+    # errors are still logged.
+    io.modelcontextprotocol.util.KeepAliveScheduler: ERROR
     it.tdlight: INFO
   pattern:
     console: "%d{ISO8601} [%thread] [%X{traceId:-}] [%X{sessionId:-}] %-5level %logger{36} - %msg%n"
