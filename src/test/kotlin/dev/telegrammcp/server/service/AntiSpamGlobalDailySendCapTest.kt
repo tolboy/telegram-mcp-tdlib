@@ -956,10 +956,10 @@ class AntiSpamGlobalDailySendCapTest {
         val reschedule = RescheduleMessageTool(client, resolver, rails, opGuard, audit, mapper, metrics).apply {
             this.clock = clock
         }
-        val minLead = dev.telegrammcp.server.tool.message.ScheduledMessageInputs.MIN_LEAD_TIME_SECONDS
+        val minLead = dev.telegrammcp.server.client.ScheduleLeadTime.MIN_LEAD_TIME_SECONDS
         mockkObject(DurableFiles)
         try {
-            // Advance clock by 15s during admission so a send_at 20s ahead drops to 5s remaining
+            // Advance clock by 20s during admission so a send_at 25s ahead drops to 5s remaining
             // (still in the future, but below Telegram's immediate-send threshold / minimum lead time).
             every { DurableFiles.write(any(), any()) } answers {
                 callOriginal()
@@ -1005,7 +1005,7 @@ class AntiSpamGlobalDailySendCapTest {
             }
             verify(exactly = 0) { client.scheduleMessage(any(), any(), any(), any(), any(), any()) }
 
-            // Same for reschedule_message: passes first check at +20s, drops to +5s during quota wait.
+            // Same for reschedule_message: passes first check at +25s, drops to +5s during quota wait.
             var advanceOnReschedule = true
             every { opGuard.checkPermission("reschedule_message", any()) } answers {
                 callOriginal()
