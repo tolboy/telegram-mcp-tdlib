@@ -4,8 +4,12 @@ import dev.telegrammcp.server.config.McpDescriptorProperties
 import dev.telegrammcp.server.config.McpSecurityProperties
 import dev.telegrammcp.server.config.McpToolProfile
 import dev.telegrammcp.server.config.ServerModeProperties
+import dev.telegrammcp.server.auth.AuthWizardProperties
+import dev.telegrammcp.server.auth.AuthWizardRuntimeConfig
+import dev.telegrammcp.server.client.DelegatingTelegramClientService
 import dev.telegrammcp.server.client.TelegramAccountRegistry
 import dev.telegrammcp.server.tool.McpToolHandler
+import io.mockk.mockk
 import io.modelcontextprotocol.server.McpSyncServerExchange
 import io.modelcontextprotocol.spec.McpSchema
 import org.junit.jupiter.api.Test
@@ -121,6 +125,36 @@ class McpServerDescriptorServiceTest {
         )
 
         assertEquals(listOf("download_media", "get_history"), service.build("http://localhost:8080").capabilities.toolNames)
+    }
+
+    @Test
+    fun `build advertises interactive auth only where the auth endpoints accept it`() {
+        fun interactiveAuthSupported(registry: TelegramAccountRegistry) = McpServerDescriptorService(
+            descriptorProperties = McpDescriptorProperties(),
+            securityProperties = McpSecurityProperties(),
+            accountRegistry = registry,
+            handlers = emptyList(),
+            serverMode = ServerModeProperties(),
+            toolSurfacePolicy = ToolSurfacePolicy(McpSecurityProperties()),
+            environment = MockEnvironment(),
+        ).build("http://localhost:8080").interactiveAuth!!.supported
+
+        val interactive = TelegramAccountRegistry().apply {
+            register(TelegramAccountRegistry.AccountHandle("default", mockk()))
+        }
+        val startupConfigured = TelegramAccountRegistry().apply {
+            register(TelegramAccountRegistry.AccountHandle("default", mockk(), close = {}))
+        }
+        val wizard = AuthWizardRuntimeConfig().authWizardAccountRegistry(
+            DelegatingTelegramClientService.wrapping(mockk()),
+            AuthWizardProperties(enabled = true),
+            mockk(relaxed = true),
+            mockk(relaxed = true),
+        )
+
+        assertTrue(interactiveAuthSupported(interactive))
+        assertTrue(interactiveAuthSupported(wizard))
+        assertFalse(interactiveAuthSupported(startupConfigured))
     }
 
     private fun fakeHandler(name: String): McpToolHandler = object : McpToolHandler {

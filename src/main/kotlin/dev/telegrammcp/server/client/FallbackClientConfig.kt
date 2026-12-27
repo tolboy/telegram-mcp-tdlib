@@ -2,7 +2,6 @@
 
 import dev.telegrammcp.server.exception.TdLibAuthException
 import dev.telegrammcp.server.model.*
-import dev.telegrammcp.server.util.StructuredLogger
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
@@ -22,18 +21,10 @@ import org.springframework.context.annotation.Configuration
 @Configuration
 class FallbackClientConfig {
 
-    private val log = StructuredLogger.forClass<FallbackClientConfig>()
-
     @Bean
     @ConditionalOnMissingBean(DelegatingTelegramClientService::class)
-    fun delegatingTelegramClientService(): DelegatingTelegramClientService {
-        log.warn(
-            "TDLib is not configured (tdlib.api.id/hash are missing). " +
-                "All Telegram tools will return errors until interactive auth completes. " +
-                "Set TDLIB_API_ID and TDLIB_API_HASH to enable, or use /auth endpoints.",
-        )
-        return DelegatingTelegramClientService.wrapping(NoOpTelegramClientService())
-    }
+    fun delegatingTelegramClientService(): DelegatingTelegramClientService =
+        DelegatingTelegramClientService.wrapping(NoOpTelegramClientService())
 
     @Bean
     @ConditionalOnMissingBean(TelegramClientService::class)

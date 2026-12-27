@@ -158,8 +158,10 @@ docker run --rm -p 127.0.0.1:8080:8080 \
   ghcr.io/tolboy/telegram-mcp-tdlib:latest
 ```
 
-The named volumes keep the Telegram session between runs. The login itself has to
-happen inside the container's network namespace; see
+The named volumes keep the Telegram session between runs. Because this command sets
+the API credentials, the server refuses interactive `/auth` login. Sign in before the
+first start: run the image with `auth --account default --no-browser` in a terminal
+(`docker run -it`) and the same volumes; see
 [interactive authentication](docs/INTERACTIVE_AUTH.md).
 
 All guides are listed in the [documentation index](docs/README.md). See [CLI and STDIO](docs/CLI_AND_STDIO.md), [interactive authentication](docs/INTERACTIVE_AUTH.md), and [client compatibility](docs/MCP_CLIENT_COMPATIBILITY.md) for exact platform/client variants.
