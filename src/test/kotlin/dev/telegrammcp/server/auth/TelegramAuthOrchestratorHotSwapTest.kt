@@ -833,6 +833,91 @@ class TelegramAuthOrchestratorHotSwapTest {
             assertTrue(factoryClosed.await(2, TimeUnit.SECONDS))
             val outcome = logoutFuture.get(2, TimeUnit.SECONDS)
             assertTrue(outcome is TelegramAuthOrchestrator.LogoutOutcome.Failed)
+            val finalState = assertTrueAndCast<AuthState.LogoutFailed>(authState.getState())
+            assertTrue(finalState.errorMessage.contains("Telegram > Settings > Devices"))
+        } finally {
+            caller.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `application shutdown does not leave auth state stuck in loggingOut when logout already confirmed`() {
+        val authorization = authorizationHandler()
+        val built = builtClient()
+        val logOutDispatched = CountDownLatch(1)
+        val factoryClosed = CountDownLatch(1)
+        val logOutFuture = CompletableFuture<TdApi.Ok>()
+
+        every { built.client.sendUnsafe(any<TdApi.LogOut>()) } answers {
+            logOutDispatched.countDown()
+            logOutFuture
+        }
+        every { built.factory.close() } answers { factoryClosed.countDown() }
+
+        orchestrator.acceptBuiltClient(0, built)
+        authorization.onUpdate(TdApi.UpdateAuthorizationState(TdApi.AuthorizationStateReady()))
+
+        val caller = Executors.newSingleThreadExecutor()
+        try {
+            val logoutFuture = caller.submit<TelegramAuthOrchestrator.LogoutOutcome> { orchestrator.logout() }
+            assertTrue(logOutDispatched.await(3, TimeUnit.SECONDS))
+
+            // Confirm logout right as shutdown runs: neither the HTTP caller nor authStateHolder
+            // should remain stuck in LoggingOut.
+            logOutFuture.complete(TdApi.Ok())
+            authorization.onUpdate(TdApi.UpdateAuthorizationState(TdApi.AuthorizationStateClosed()))
+            orchestrator.shutdownLifecycleExecutor()
+
+            assertTrue(factoryClosed.await(2, TimeUnit.SECONDS))
+            val outcome = logoutFuture.get(2, TimeUnit.SECONDS)
+            assertTrue(outcome is TelegramAuthOrchestrator.LogoutOutcome.Confirmed)
+            assertTrue(authState.getState() is AuthState.LoggedOut)
+        } finally {
+            caller.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `application shutdown while a newer login superseded a pending logout still preserves the newer state`() {
+        orchestrator.logoutTimeout = Duration.ofSeconds(30)
+        val authorization = authorizationHandler()
+        val built1 = builtClient()
+        val logOutDispatched = CountDownLatch(1)
+        val factory1Closed = CountDownLatch(1)
+        val build2Invoked = CountDownLatch(1)
+
+        every { built1.client.sendUnsafe(any<TdApi.LogOut>()) } answers {
+            logOutDispatched.countDown()
+            CompletableFuture<TdApi.Ok>()
+        }
+        every { built1.factory.close() } answers { factory1Closed.countDown() }
+        orchestrator.clientBuilder = { _, _, _, _ ->
+            build2Invoked.countDown()
+            builtClient()
+        }
+
+        orchestrator.acceptBuiltClient(0, built1)
+        authorization.onUpdate(TdApi.UpdateAuthorizationState(TdApi.AuthorizationStateReady()))
+
+        val caller = Executors.newSingleThreadExecutor()
+        try {
+            val oldLogoutFuture = caller.submit<TelegramAuthOrchestrator.LogoutOutcome> { orchestrator.logout() }
+            assertTrue(logOutDispatched.await(3, TimeUnit.SECONDS))
+
+            // Start a newer login (superseding the pending logout generation), then shut down.
+            orchestrator.initAuth(456, "new-hash", null)
+            assertTrue(authState.getState() is AuthState.Idle)
+
+            val startNanos = System.nanoTime()
+            orchestrator.shutdownLifecycleExecutor()
+            val shutdownMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos)
+
+            assertTrue(shutdownMs < 3000, "Shutdown blocked for ${shutdownMs}ms")
+            assertTrue(factory1Closed.await(2, TimeUnit.SECONDS))
+            assertTrue(oldLogoutFuture.get(2, TimeUnit.SECONDS) is TelegramAuthOrchestrator.LogoutOutcome.Failed)
+            // Old logout must NOT overwrite the newer login's Idle state with LogoutFailed.
+            assertTrue(authState.getState() is AuthState.Idle)
+            assertFalse(build2Invoked.await(50, TimeUnit.MILLISECONDS))
         } finally {
             caller.shutdownNow()
         }

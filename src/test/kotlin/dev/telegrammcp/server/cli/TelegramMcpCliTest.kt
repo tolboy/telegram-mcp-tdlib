@@ -1,8 +1,25 @@
 package dev.telegrammcp.server.cli
 
+import dev.telegrammcp.server.auth.AuthState
+import dev.telegrammcp.server.auth.RuntimeCredentialsHolder
+import dev.telegrammcp.server.auth.TelegramAuthOrchestrator
+import dev.telegrammcp.server.auth.TelegramAuthStateHolder
+import io.mockk.every
+import io.mockk.mockk
+import io.mockk.verify
 import org.junit.jupiter.api.Test
+import org.springframework.context.ConfigurableApplicationContext
+import java.io.ByteArrayInputStream
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlin.test.fail
 
 class TelegramMcpCliTest {
 
@@ -47,6 +64,289 @@ class TelegramMcpCliTest {
     fun `unknown transport fails closed`() {
         assertFailsWith<IllegalStateException> {
             TelegramMcpCli.resolveServerInvocation(listOf("--transport=websocket"), null)
+        }
+    }
+
+    @Test
+    fun `console auth exits as cancelled when QR login resets back to Idle`() {
+        val stateHolder = TelegramAuthStateHolder()
+        val credentials = RuntimeCredentialsHolder()
+        val orchestrator = mockk<TelegramAuthOrchestrator>(relaxed = true)
+        every { orchestrator.initAuth(any(), any(), any()) } answers {
+            credentials.set(RuntimeCredentialsHolder.Credentials(123, "hash"))
+            stateHolder.reset()
+        }
+        every { orchestrator.requestQr() } answers {
+            stateHolder.setState(AuthState.WaitingQr("tg://login?token=demo"))
+        }
+
+        val context = mockk<ConfigurableApplicationContext>(relaxed = true)
+        every { context.isActive } returns true
+        every { context.getBean(TelegramAuthOrchestrator::class.java) } returns orchestrator
+        every { context.getBean(TelegramAuthStateHolder::class.java) } returns stateHolder
+        every { context.getBean(RuntimeCredentialsHolder::class.java) } returns credentials
+
+        val method = TelegramMcpCli::class.java.getDeclaredMethod(
+            "runConsoleAuth",
+            ConfigurableApplicationContext::class.java,
+            String::class.java,
+        ).apply { isAccessible = true }
+
+        val originalIn = System.`in`
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            System.setIn(ByteArrayInputStream("123\ntest-hash\n".toByteArray(StandardCharsets.UTF_8)))
+            val future = executor.submit<Throwable?> {
+                try {
+                    method.invoke(TelegramMcpCli, context, "qr")
+                    null
+                } catch (e: java.lang.reflect.InvocationTargetException) {
+                    e.targetException
+                }
+            }
+            // Wait until WaitingQr is set, then simulate POST /auth/logout local cancellation.
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (stateHolder.getState() !is AuthState.WaitingQr && System.nanoTime() < deadline) {
+                Thread.sleep(10)
+            }
+            assertTrue(stateHolder.getState() is AuthState.WaitingQr)
+            credentials.clear()
+            stateHolder.reset()
+
+            val thrown = try {
+                future.get(1500, TimeUnit.MILLISECONDS)
+            } catch (_: TimeoutException) {
+                future.cancel(true)
+                fail("runConsoleAuth kept polling after local cancellation reset state to Idle")
+            }
+            assertTrue(thrown is IllegalStateException, "Expected IllegalStateException, got $thrown")
+            assertTrue(thrown.message.orEmpty().contains("cancelled", ignoreCase = true))
+        } finally {
+            System.setIn(originalIn)
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `browser auth wait exits on LogoutFailed with manual revoke message`() {
+        val stateHolder = TelegramAuthStateHolder()
+        val credentials = RuntimeCredentialsHolder()
+        val context = mockk<ConfigurableApplicationContext>(relaxed = true)
+        every { context.isActive } returns true
+        every { context.getBean(TelegramAuthStateHolder::class.java) } returns stateHolder
+        every { context.getBean(RuntimeCredentialsHolder::class.java) } returns credentials
+
+        val method = TelegramMcpCli::class.java.getDeclaredMethod(
+            "waitForCompletion",
+            ConfigurableApplicationContext::class.java,
+        ).apply { isAccessible = true }
+
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val future = executor.submit<Throwable?> {
+                try {
+                    method.invoke(TelegramMcpCli, context)
+                    null
+                } catch (e: java.lang.reflect.InvocationTargetException) {
+                    e.targetException
+                }
+            }
+            stateHolder.setState(
+                AuthState.LogoutFailed(
+                    errorMessage = "Telegram did not confirm logout. Revoke it in Telegram > Settings > Devices.",
+                    timedOut = true,
+                ),
+            )
+            val thrown = try {
+                future.get(1500, TimeUnit.MILLISECONDS)
+            } catch (_: TimeoutException) {
+                future.cancel(true)
+                fail("waitForCompletion kept polling after AuthState.LogoutFailed")
+            }
+            assertTrue(thrown is IllegalStateException, "Expected IllegalStateException, got $thrown")
+            assertTrue(thrown.message.orEmpty().contains("Telegram > Settings > Devices"))
+            verify(exactly = 1) { context.close() }
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `console auth does not mistake initial Idle from initAuth for cancellation and completes on Ready`() {
+        val stateHolder = TelegramAuthStateHolder()
+        val orchestrator = mockk<TelegramAuthOrchestrator>(relaxed = true)
+        every { orchestrator.initAuth(any(), any(), any()) } answers {
+            stateHolder.reset()
+        }
+
+        val context = mockk<ConfigurableApplicationContext>(relaxed = true)
+        every { context.isActive } returns true
+        every { context.getBean(TelegramAuthOrchestrator::class.java) } returns orchestrator
+        every { context.getBean(TelegramAuthStateHolder::class.java) } returns stateHolder
+
+        val method = TelegramMcpCli::class.java.getDeclaredMethod(
+            "runConsoleAuth",
+            ConfigurableApplicationContext::class.java,
+            String::class.java,
+        ).apply { isAccessible = true }
+
+        val originalIn = System.`in`
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            System.setIn(ByteArrayInputStream("123\ntest-hash\n".toByteArray(StandardCharsets.UTF_8)))
+            val future = executor.submit<Throwable?> {
+                try {
+                    method.invoke(TelegramMcpCli, context, "qr")
+                    null
+                } catch (e: java.lang.reflect.InvocationTargetException) {
+                    e.targetException
+                }
+            }
+            // Let console auth poll through multiple iterations while state stays the initial Idle.
+            Thread.sleep(600)
+            assertTrue(!future.isDone, "runConsoleAuth must not treat initial Idle from initAuth() as cancelled")
+
+            stateHolder.setState(AuthState.Ready())
+            assertNull(future.get(1500, TimeUnit.MILLISECONDS))
+            verify(exactly = 1) { context.close() }
+        } finally {
+            System.setIn(originalIn)
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `console auth exits with errorMessage on LogoutFailed`() {
+        val stateHolder = TelegramAuthStateHolder()
+        val orchestrator = mockk<TelegramAuthOrchestrator>(relaxed = true)
+        val initDone = CountDownLatch(1)
+        every { orchestrator.initAuth(any(), any(), any()) } answers {
+            stateHolder.reset()
+            stateHolder.setState(AuthState.VerifyingAccount())
+            initDone.countDown()
+        }
+
+        val context = mockk<ConfigurableApplicationContext>(relaxed = true)
+        every { context.isActive } returns true
+        every { context.getBean(TelegramAuthOrchestrator::class.java) } returns orchestrator
+        every { context.getBean(TelegramAuthStateHolder::class.java) } returns stateHolder
+
+        val method = TelegramMcpCli::class.java.getDeclaredMethod(
+            "runConsoleAuth",
+            ConfigurableApplicationContext::class.java,
+            String::class.java,
+        ).apply { isAccessible = true }
+
+        val originalIn = System.`in`
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            System.setIn(ByteArrayInputStream("123\ntest-hash\n".toByteArray(StandardCharsets.UTF_8)))
+            val future = executor.submit<Throwable?> {
+                try {
+                    method.invoke(TelegramMcpCli, context, "qr")
+                    null
+                } catch (e: java.lang.reflect.InvocationTargetException) {
+                    e.targetException
+                }
+            }
+            assertTrue(initDone.await(2, TimeUnit.SECONDS))
+            stateHolder.setState(
+                AuthState.LogoutFailed(
+                    errorMessage = "Telegram did not confirm logout; revoke it in Telegram > Settings > Devices.",
+                    timedOut = false,
+                ),
+            )
+            val thrown = future.get(1500, TimeUnit.MILLISECONDS)
+            assertTrue(thrown is IllegalStateException, "Expected IllegalStateException, got $thrown")
+            assertTrue(thrown.message.orEmpty().contains("Telegram > Settings > Devices"))
+            verify(exactly = 1) { context.close() }
+        } finally {
+            System.setIn(originalIn)
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `browser auth wait exits as cancelled on LoggedOut`() {
+        val stateHolder = TelegramAuthStateHolder()
+        val credentials = RuntimeCredentialsHolder()
+        val context = mockk<ConfigurableApplicationContext>(relaxed = true)
+        every { context.isActive } returns true
+        every { context.getBean(TelegramAuthStateHolder::class.java) } returns stateHolder
+        every { context.getBean(RuntimeCredentialsHolder::class.java) } returns credentials
+
+        val method = TelegramMcpCli::class.java.getDeclaredMethod(
+            "waitForCompletion",
+            ConfigurableApplicationContext::class.java,
+        ).apply { isAccessible = true }
+
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val future = executor.submit<Throwable?> {
+                try {
+                    method.invoke(TelegramMcpCli, context)
+                    null
+                } catch (e: java.lang.reflect.InvocationTargetException) {
+                    e.targetException
+                }
+            }
+            stateHolder.setState(AuthState.LoggedOut())
+            val thrown = future.get(1500, TimeUnit.MILLISECONDS)
+            assertTrue(thrown is IllegalStateException, "Expected IllegalStateException, got $thrown")
+            assertTrue(thrown.message.orEmpty().contains("cancelled", ignoreCase = true))
+            verify(exactly = 1) { context.close() }
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `browser auth wait distinguishes initial Idle and retry initAuth from local cancellation`() {
+        val stateHolder = TelegramAuthStateHolder()
+        val credentials = RuntimeCredentialsHolder()
+        val context = mockk<ConfigurableApplicationContext>(relaxed = true)
+        every { context.isActive } returns true
+        every { context.getBean(TelegramAuthStateHolder::class.java) } returns stateHolder
+        every { context.getBean(RuntimeCredentialsHolder::class.java) } returns credentials
+
+        val method = TelegramMcpCli::class.java.getDeclaredMethod(
+            "waitForCompletion",
+            ConfigurableApplicationContext::class.java,
+        ).apply { isAccessible = true }
+
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val future = executor.submit<Throwable?> {
+                try {
+                    method.invoke(TelegramMcpCli, context)
+                    null
+                } catch (e: java.lang.reflect.InvocationTargetException) {
+                    e.targetException
+                }
+            }
+            // Initial Idle before browser submits credentials: must keep waiting.
+            Thread.sleep(350)
+            assertTrue(!future.isDone)
+
+            // Browser submits /auth/credentials -> sets credentials and resets to a new Idle: must keep waiting.
+            credentials.set(RuntimeCredentialsHolder.Credentials(123, "hash"))
+            stateHolder.reset()
+            Thread.sleep(350)
+            assertTrue(!future.isDone)
+
+            // Login advances to WaitingQr, then POST /auth/logout clears credentials and resets to Idle.
+            stateHolder.setState(AuthState.WaitingQr("tg://login?token=demo"))
+            Thread.sleep(350)
+            assertTrue(!future.isDone)
+
+            credentials.clear()
+            stateHolder.reset()
+            val thrown = future.get(1500, TimeUnit.MILLISECONDS)
+            assertTrue(thrown is IllegalStateException, "Expected IllegalStateException, got $thrown")
+            assertTrue(thrown.message.orEmpty().contains("cancelled", ignoreCase = true))
+            verify(exactly = 1) { context.close() }
+        } finally {
+            executor.shutdownNow()
         }
     }
 }

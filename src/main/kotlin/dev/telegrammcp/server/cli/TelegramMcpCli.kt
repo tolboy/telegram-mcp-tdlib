@@ -4,6 +4,7 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import dev.telegrammcp.server.TelegramMcpApplication
 import dev.telegrammcp.server.auth.AuthState
+import dev.telegrammcp.server.auth.RuntimeCredentialsHolder
 import dev.telegrammcp.server.auth.TelegramAuthStateHolder
 import dev.telegrammcp.server.auth.TelegramAuthOrchestrator
 import dev.telegrammcp.server.client.TelegramAccountRegistry
@@ -314,6 +315,11 @@ object TelegramMcpCli {
         }
 
         orchestrator.initAuth(apiId, apiHash, phone)
+        // Capture the initial Idle set synchronously by initAuth() so polling does not
+        // mistake it for a cancellation, while still detecting a subsequent local cancel.
+        val stateAfterInit = stateHolder.getState()
+        val initialIdle = stateAfterInit as? AuthState.Idle
+        var sawLoginProgress = stateAfterInit !is AuthState.Idle
         if (method == "qr") orchestrator.requestQr()
 
         var handledState: AuthState? = null
@@ -322,17 +328,33 @@ object TelegramMcpCli {
                 val state = stateHolder.getState()
                 if (state !== handledState) {
                     when (state) {
+                        is AuthState.Idle -> {
+                            if (sawLoginProgress || (initialIdle != null && state !== initialIdle)) {
+                                error("Telegram authentication was cancelled")
+                            }
+                            handledState = state
+                        }
+                        is AuthState.WaitingPhoneNumber,
+                        is AuthState.VerifyingAccount,
+                        is AuthState.LoggingOut,
+                        -> {
+                            sawLoginProgress = true
+                            handledState = state
+                        }
                         is AuthState.WaitingQr -> {
+                            sawLoginProgress = true
                             println("Scan this QR code in Telegram (Settings > Devices > Link Desktop Device):")
                             printTerminalQr(state.qrLink)
                             handledState = state
                         }
                         is AuthState.WaitingCode -> {
+                            sawLoginProgress = true
                             val code = promptSecret("Telegram login code: ")
                             require(stateHolder.submitCode(code)) { "Telegram no longer expects a login code" }
                             handledState = state
                         }
                         is AuthState.WaitingPassword -> {
+                            sawLoginProgress = true
                             val password = promptSecret(
                                 if (state.passwordHint.isBlank()) {
                                     "Telegram 2FA password: "
@@ -351,7 +373,7 @@ object TelegramMcpCli {
                         }
                         is AuthState.Error -> error("Telegram authentication failed: ${state.errorMessage}")
                         is AuthState.LoggedOut -> error("Telegram authentication was cancelled")
-                        else -> handledState = state
+                        is AuthState.LogoutFailed -> error("Telegram logout was not confirmed: ${state.errorMessage}")
                     }
                 }
                 Thread.sleep(250)
@@ -394,16 +416,43 @@ object TelegramMcpCli {
 
     private fun waitForCompletion(context: ConfigurableApplicationContext) {
         val stateHolder = context.getBean(TelegramAuthStateHolder::class.java)
-        while (context.isActive) {
-            when (stateHolder.getState()) {
-                is AuthState.Ready -> {
-                    println("Telegram authentication completed. Session state was saved locally.")
-                    Thread.sleep(750)
-                    context.close()
-                    return
+        val runtimeCredentials = context.getBean(RuntimeCredentialsHolder::class.java)
+        var sawLoginStarted = runtimeCredentials.hasCredentials() || stateHolder.getState() !is AuthState.Idle
+        try {
+            while (context.isActive) {
+                val state = stateHolder.getState()
+                if (runtimeCredentials.hasCredentials()) {
+                    sawLoginStarted = true
                 }
-                else -> Thread.sleep(250)
+                when (state) {
+                    is AuthState.Ready -> {
+                        println("Telegram authentication completed. Session state was saved locally.")
+                        Thread.sleep(750)
+                        return
+                    }
+                    is AuthState.WaitingPhoneNumber,
+                    is AuthState.WaitingQr,
+                    is AuthState.WaitingCode,
+                    is AuthState.WaitingPassword,
+                    is AuthState.VerifyingAccount,
+                    is AuthState.LoggingOut,
+                    -> {
+                        sawLoginStarted = true
+                        Thread.sleep(250)
+                    }
+                    is AuthState.Idle -> {
+                        if (sawLoginStarted && !runtimeCredentials.hasCredentials()) {
+                            error("Telegram authentication was cancelled")
+                        }
+                        Thread.sleep(250)
+                    }
+                    is AuthState.LoggedOut -> error("Telegram authentication was cancelled")
+                    is AuthState.LogoutFailed -> error("Telegram logout was not confirmed: ${state.errorMessage}")
+                    is AuthState.Error -> Thread.sleep(250)
+                }
             }
+        } finally {
+            context.close()
         }
     }
 

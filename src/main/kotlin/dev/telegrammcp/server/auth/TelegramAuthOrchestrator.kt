@@ -264,6 +264,10 @@ class TelegramAuthOrchestrator(
      */
     fun initAuth(apiId: Int, apiHash: String, phoneNumber: String?) {
         lock.withLock {
+            if (shuttingDown) {
+                log.info("initAuth called while server is shutting down — ignoring")
+                return
+            }
             val currentState = authStateHolder.getState()
             val normalizedPhoneNumber = phoneNumber.orEmpty()
 
@@ -559,7 +563,13 @@ class TelegramAuthOrchestrator(
         val activeLogout = lock.withLock {
             shuttingDown = true
             val pending = pendingLogout
-            destroyCurrentClient()
+            // When no newer login superseded the pending logout, keep its generation
+            // intact so awaitAndFinalizeLogout publishes the terminal LoggedOut or
+            // LogoutFailed state to authStateHolder instead of leaving loggingOut stuck.
+            val ownsGeneration = pending != null && generation.get() == pending.logoutGeneration
+            if (!ownsGeneration) {
+                destroyCurrentClient()
+            }
             pending
         }
         activeLogout?.abortForShutdown()
