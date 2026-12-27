@@ -63,11 +63,11 @@ class SendReactionTool(
         val sample = Timer.start(meterRegistry)
 
         return try {
-            operationGuardService.checkPermission(TOOL_NAME, arguments)
-
+            operationGuardService.checkPolicy(TOOL_NAME, arguments)
             val chatId = entityResolver.resolve(
                 arguments["chat_id"] ?: throw InvalidToolInputException("chat_id is required"),
             )
+            operationGuardService.checkPermission(TOOL_NAME, arguments + ("chat_id" to chatId))
             val messageId = ToolNumbers.long(arguments["message_id"] ?: throw InvalidToolInputException("message_id is required and must be a number"), "message_id")
             val emoji = arguments["emoji"]?.toString()?.takeIf { it.isNotBlank() }
                 ?: throw InvalidToolInputException("emoji is required")

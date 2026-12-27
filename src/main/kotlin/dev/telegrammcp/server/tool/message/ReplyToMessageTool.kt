@@ -100,14 +100,12 @@ class ReplyToMessageTool(
         failureMessage = "Failed to reply",
         auditService = auditService,
     ) {
+        operationGuardService.checkPolicy(TOOL_NAME, arguments)
         val key = if (arguments.containsKey("idempotency_key")) {
-            arguments["idempotency_key"] as? String ?: throw InvalidToolInputException("idempotency_key must be a string")
+            (arguments["idempotency_key"] as? String
+                ?: throw InvalidToolInputException("idempotency_key must be a string"))
+                .also(SendOperationJournal::validateKey)
         } else null
-        if (key == null) operationGuardService.checkPermission(TOOL_NAME, arguments)
-        else {
-            operationGuardService.checkPolicy(TOOL_NAME, arguments)
-            SendOperationJournal.validateKey(key)
-        }
 
         val chatId = resolveChatId(arguments)
         val messageId = extractMessageId(arguments)
@@ -128,10 +126,14 @@ class ReplyToMessageTool(
             }
             reply
         }
-        if (key == null) objectMapper.writeValueAsString(send())
-        else sendOperations.send(
+        // Charge the chat resolved above; the alias must not be looked up again.
+        val admitted = arguments + ("chat_id" to chatId)
+        if (key == null) {
+            operationGuardService.checkPermission(TOOL_NAME, admitted)
+            objectMapper.writeValueAsString(send())
+        } else sendOperations.send(
             key, chatId, listOf(TOOL_NAME, chatId, messageId, text, parseMode.name),
-            beforeSend = { operationGuardService.checkPermission(TOOL_NAME, arguments) }, send = send,
+            beforeSend = { operationGuardService.checkPermission(TOOL_NAME, admitted) }, send = send,
         )
     }
 

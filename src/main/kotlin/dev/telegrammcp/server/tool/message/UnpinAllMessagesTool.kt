@@ -64,10 +64,11 @@ class UnpinAllMessagesTool(
 
     override fun execute(exchange: McpSyncServerExchange, arguments: Map<String, Any>): McpSchema.CallToolResult =
         ToolSupport.execute(TOOL_NAME, arguments, objectMapper, meterRegistry, log, "Failed to unpin all messages", auditService) {
-            operationGuardService.checkPermission(TOOL_NAME, arguments)
+            operationGuardService.checkPolicy(TOOL_NAME, arguments)
             val chatId = entityResolver.resolve(
                 arguments["chat_id"] ?: throw InvalidToolInputException("chat_id is required"),
             )
+            operationGuardService.checkPermission(TOOL_NAME, arguments + ("chat_id" to chatId))
             guardrailService.validateChatAccess(chatId)
             log.withTool(TOOL_NAME).info("Unpinning all messages in chat {}", chatId)
             telegramClient.unpinAllMessages(chatId)

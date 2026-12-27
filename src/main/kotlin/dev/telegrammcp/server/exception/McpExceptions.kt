@@ -161,6 +161,15 @@ class TelegramTimeoutException(
     var retryAfterSeconds: Long? = null
         internal set
 
+    /**
+     * Set by the anti-spam guard: admission itself ran out of time, so the guarded
+     * operation never started. Unlike [retryable], an earlier write in the same tool
+     * call (resolving `self` opens a private chat) does not change that.
+     */
+    @Volatile
+    var admissionFailed: Boolean = false
+        internal set
+
     val countsTowardBreaker: Boolean get() = reason == Reason.REQUEST_TIMEOUT && healthFailure
 
     /**
@@ -227,7 +236,14 @@ class TelegramBusyException(
 /** The caller supplied invalid or missing tool arguments. */
 class InvalidToolInputException(
     message: String,
-) : McpException(message)
+) : McpException(message) {
+    /**
+     * Explicitly marked when a local check inside a reserved send refuses the call
+     * before any Telegram send is dispatched (for example an expired schedule lead time).
+     */
+    var preWriteValidationFailed: Boolean = false
+        internal set
+}
 
 /** A guardrail check rejected the request (e.g. prompt injection detected). */
 class GuardrailViolationException(

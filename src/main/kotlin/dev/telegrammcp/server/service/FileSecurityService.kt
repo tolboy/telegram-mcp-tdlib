@@ -88,6 +88,7 @@ class FileSecurityService(
             platformPaths.applicationDataDirectory.resolve("exports"),
             platformPaths.applicationDataDirectory.resolve("send-operations"),
             platformPaths.applicationDataDirectory.resolve("account-artifact-owners"),
+            platformPaths.applicationDataDirectory.resolve(AntiSpamDailySendStore.DIRECTORY_NAME),
             platformPaths.applicationDataDirectory.resolve("daemon"),
         ).map(::canonicalizeForComparison)
 
