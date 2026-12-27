@@ -101,6 +101,45 @@ client that reads them as secrets.
 
 ## Logout
 
-`POST /auth/logout` asks Telegram to terminate the current default-account
-session. For offline inspection or local-state clearing, use the session
+`POST /auth/logout` applies to an interactively authenticated `default` account
+(or the standalone auth wizard). It stops live Telegram access immediately
+(resetting the active TDLib delegate and failing any expected-account
+verification gate; previously exported local files/pages on disk, such as saved
+`export_job` pages when no expected-account gate is configured, are not removed
+and remain readable). It then sends `TdApi.LogOut` and waits up to a bounded
+timeout (7 seconds) for both `LogOut` returning `Ok` and TDLib's
+`AuthorizationStateClosed` before scheduling TDLib client factory teardown
+asynchronously on the lifecycle thread (strictly serialized before any next
+login build):
+
+- **TDLib completed logout (`200 OK`, `state: "loggedOut"`, `logoutOutcome: "completed"`):**
+  TDLib returned `Ok` for `LogOut` and reached `AuthorizationStateClosed`.
+  Because TDLib does not expose a stronger remote-revocation signal via
+  `TdApi` (in rare double-failure cases TDLib can still close locally), you can
+  verify active sessions in **Telegram > Settings > Devices** if you are
+  revoking access.
+- **Unconfirmed logout (`502 Bad Gateway` with `logoutOutcome: "failed"`, or
+  `504 Gateway Timeout` with `logoutOutcome: "timedOut"`, `state: "logoutFailed"`):**
+  live Telegram access has been stopped and factory teardown runs asynchronously
+  (so the database lock may remain held briefly after the response), but TDLib
+  did not finish logout cleanly (error, timeout, or interrupted request wait).
+  The Telegram session may still be active on Telegram's servers; revoke it
+  manually in **Telegram > Settings > Devices**.
+- **In progress (`GET /auth/state` while logout is running):**
+  `state: "loggingOut"`, `logoutOutcome: "pending"`.
+- **No authenticated interactive session or login still in progress (`200 OK`,
+  `state: "idle"`, `logoutOutcome: "cancelledLocally"`):** cancels any local
+  interactive client, pending code/password challenge, or in-flight build
+  promptly without sending `LogOut` or claiming logout completed.
+- **Startup-configured `default` account (`409 Conflict`,
+  `state: "configured_account_active"`):** when `default` was started from
+  configured `tdlib.*` credentials rather than interactive `/auth/credentials`,
+  `POST /auth/logout` rejects the request without touching its active delegate;
+  stop the server or revoke the session in **Telegram > Settings > Devices**.
+
+This server does not directly delete files on disk, but **TDLib itself deletes
+its local session database and binlog as part of a completed `TdApi.LogOut`**
+(while failed/timed-out logouts and pre-auth cancellations leave existing local
+files in place). Do not rely on local TDLib session files surviving a completed
+logout. For offline inspection or explicit local-state clearing, use the session
 maintenance CLI documented in [SESSION_MAINTENANCE.md](SESSION_MAINTENANCE.md).

@@ -221,13 +221,49 @@ class TelegramAuthController(
     }
 
     /**
-     * Log out from the current TDLib session.
+     * Log out from the current interactive TDLib session.
+     *
+     * Returns `200 OK` with `state: "loggedOut"` and `logoutOutcome: "completed"`
+     * only when TDLib completes `LogOut` (`Ok` + `AuthorizationStateClosed`), or
+     * `200 OK` with `state: "idle"` and `logoutOutcome: "cancelledLocally"` when
+     * cancelling a non-authenticated or in-progress interactive login locally.
+     * Rejects startup-configured `default` accounts with `409 Conflict` without
+     * resetting their delegate. Returns `502 Bad Gateway` / `504 Gateway Timeout`
+     * with `state: "logoutFailed"` when logout fails, times out, or is interrupted
+     * so the caller knows to revoke the session manually in Telegram > Settings > Devices.
      */
     @PostMapping("/logout")
     fun logout(): ResponseEntity<AuthStateDto> {
         multiAccountConflict()?.let { return it }
-        orchestrator.logout()
-        return ResponseEntity.ok(AuthStateDto.from(authStateHolder.getState()))
+        startupConfiguredDefaultConflict()?.let { return it }
+        return when (val outcome = orchestrator.logout()) {
+            is TelegramAuthOrchestrator.LogoutOutcome.Completed ->
+                ResponseEntity.ok(AuthStateDto.from(outcome.state))
+            is TelegramAuthOrchestrator.LogoutOutcome.CancelledLocally ->
+                ResponseEntity.ok(AuthStateDto.from(outcome.state).copy(logoutOutcome = "cancelledLocally"))
+            is TelegramAuthOrchestrator.LogoutOutcome.Failed -> {
+                val status = if (outcome.state.timedOut) {
+                    HttpStatus.GATEWAY_TIMEOUT
+                } else {
+                    HttpStatus.BAD_GATEWAY
+                }
+                ResponseEntity.status(status).body(AuthStateDto.from(outcome.state))
+            }
+        }
+    }
+
+    private fun startupConfiguredDefaultConflict(): ResponseEntity<AuthStateDto>? {
+        if (authWizard.enabled) return null
+        if (!accountRegistry.isManagedExternally("default")) return null
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(
+            AuthStateDto(
+                state = "configured_account_active",
+                errorMessage = "Interactive /auth/logout cannot log out the startup-configured 'default' account; " +
+                    "its TDLib session remains active. Stop the server or revoke the session in " +
+                    "Telegram > Settings > Devices.",
+                timestamp = java.time.Instant.now(),
+            ),
+        )
     }
 
     private fun multiAccountConflict(): ResponseEntity<AuthStateDto>? {
