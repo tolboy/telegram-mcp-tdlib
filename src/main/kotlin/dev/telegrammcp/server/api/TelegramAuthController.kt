@@ -38,6 +38,15 @@ class TelegramAuthController(
         private const val MAX_PHONE_NUMBER_LENGTH = 20
         private const val MAX_AUTH_CODE_LENGTH = 20
         private const val MAX_PASSWORD_LENGTH = 256
+        private const val CONFIGURED_LOGIN_REFUSAL =
+            "Interactive /auth login is not available for the startup-configured 'default' account; " +
+                "its TDLib client was not changed. To sign this account in, stop the server, run " +
+                "'telegram-mcp auth --account default' and start the server again. To use other API " +
+                "credentials, change the server configuration and restart."
+        private const val CONFIGURED_LOGOUT_REFUSAL =
+            "Interactive /auth/logout cannot log out the startup-configured 'default' account; " +
+                "its TDLib session remains active. Stop the server or revoke the session in " +
+                "Telegram > Settings > Devices."
     }
 
     /**
@@ -45,10 +54,14 @@ class TelegramAuthController(
      *
      * If a valid TDLib session already exists on disk, this will transition
      * straight to `ready` without requiring code/QR input.
+     *
+     * Rejects startup-configured `default` accounts with `409 Conflict`: a login
+     * here would detach their live client.
      */
     @PostMapping("/credentials")
     fun submitCredentials(@RequestBody request: CredentialsRequest): ResponseEntity<AuthStateDto> {
         multiAccountConflict()?.let { return it }
+        startupConfiguredDefaultConflict(CONFIGURED_LOGIN_REFUSAL)?.let { return it }
         if (request.apiId <= 0 || request.apiHash.isBlank() || request.apiHash.length > MAX_API_HASH_LENGTH) {
             return ResponseEntity.badRequest().body(
                 AuthStateDto(
@@ -93,6 +106,7 @@ class TelegramAuthController(
     @PostMapping("/request-qr")
     fun requestQr(): ResponseEntity<AuthStateDto> {
         multiAccountConflict()?.let { return it }
+        startupConfiguredDefaultConflict(CONFIGURED_LOGIN_REFUSAL)?.let { return it }
         val current = authStateHolder.getState()
         val qrAllowed = current is AuthState.Idle ||
             current is AuthState.WaitingPhoneNumber ||
@@ -235,7 +249,7 @@ class TelegramAuthController(
     @PostMapping("/logout")
     fun logout(): ResponseEntity<AuthStateDto> {
         multiAccountConflict()?.let { return it }
-        startupConfiguredDefaultConflict()?.let { return it }
+        startupConfiguredDefaultConflict(CONFIGURED_LOGOUT_REFUSAL)?.let { return it }
         return when (val outcome = orchestrator.logout()) {
             is TelegramAuthOrchestrator.LogoutOutcome.Completed ->
                 ResponseEntity.ok(AuthStateDto.from(outcome.state))
@@ -252,15 +266,13 @@ class TelegramAuthController(
         }
     }
 
-    private fun startupConfiguredDefaultConflict(): ResponseEntity<AuthStateDto>? {
+    private fun startupConfiguredDefaultConflict(errorMessage: String): ResponseEntity<AuthStateDto>? {
         if (authWizard.enabled) return null
         if (!accountRegistry.isManagedExternally("default")) return null
         return ResponseEntity.status(HttpStatus.CONFLICT).body(
             AuthStateDto(
                 state = "configured_account_active",
-                errorMessage = "Interactive /auth/logout cannot log out the startup-configured 'default' account; " +
-                    "its TDLib session remains active. Stop the server or revoke the session in " +
-                    "Telegram > Settings > Devices.",
+                errorMessage = errorMessage,
                 timestamp = java.time.Instant.now(),
             ),
         )

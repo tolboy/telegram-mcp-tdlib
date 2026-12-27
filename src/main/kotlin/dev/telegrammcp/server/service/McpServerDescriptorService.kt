@@ -73,7 +73,9 @@ class McpServerDescriptorService(
                 multiRepoReady = true,
             ),
             interactiveAuth = McpServerDescriptor.InteractiveAuth(
-                supported = accountRegistry.labels() == listOf("default"),
+                // The /auth login endpoints refuse a startup-configured account.
+                supported = accountRegistry.labels() == listOf("default") &&
+                    !accountRegistry.isManagedExternally("default"),
                 stateEndpoint = "$normalizedBaseUrl/auth/state",
                 credentialsEndpoint = "$normalizedBaseUrl/auth/credentials",
                 submitCodeEndpoint = "$normalizedBaseUrl/auth/submit-code",

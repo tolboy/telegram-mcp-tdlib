@@ -46,6 +46,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -953,6 +954,65 @@ class TelegramAuthOrchestratorHotSwapTest {
         val msg = assertNotNull(response.body?.errorMessage)
         assertTrue(msg.contains("Telegram > Settings > Devices"))
         assertSame(startupService, delegating.current(), "Startup-configured delegate must not be reset")
+    }
+
+    @Test
+    fun `login endpoints reject a startup-configured default account without touching its client`() {
+        val registry = TelegramAccountRegistry(artifactOwnership)
+        val startupService = mockk<TelegramClientService>(relaxed = true)
+        val startupClosed = AtomicBoolean()
+        registerAccountClients(
+            registry,
+            delegating,
+            listOf {
+                TelegramAccountRegistry.AccountHandle("default", startupService) { startupClosed.set(true) }
+            },
+        )
+        orchestrator.clientBuilder = { _, _, _, _ -> builtClient() }
+        val controller = TelegramAuthController(orchestrator, authState, registry, AuthWizardProperties())
+
+        val refusals = listOf(
+            controller.submitCredentials(CredentialsRequest(123, "test-hash")),
+            controller.requestQr(),
+        )
+
+        assertSame(startupService, delegating.current(), "Startup-configured delegate must not be reset")
+        assertFalse(startupClosed.get())
+        assertFalse(credentials.hasCredentials())
+        refusals.forEach { response ->
+            assertEquals(HttpStatus.CONFLICT, response.statusCode)
+            assertEquals("configured_account_active", response.body?.state)
+            val message = assertNotNull(response.body?.errorMessage)
+            assertTrue(message.contains("telegram-mcp auth --account default"))
+            assertFalse(message.contains("log out"), "Login refusal must not reuse the logout wording")
+        }
+
+        // Nothing is ever pending here for a startup-configured account, so these already refuse on their own.
+        listOf(
+            controller.submitCode(SubmitCodeRequest("12345")),
+            controller.submitPassword(SubmitPasswordRequest("test-password")),
+            controller.resendCode(),
+        ).forEach { assertEquals(HttpStatus.CONFLICT, it.statusCode) }
+        assertSame(startupService, delegating.current())
+        assertTrue(authState.getState() is AuthState.Idle)
+    }
+
+    @Test
+    fun `credentials still start a login for an interactive default account and for the wizard`() {
+        orchestrator.clientBuilder = { _, _, _, _ -> builtClient() }
+        val wizard = AuthWizardProperties(enabled = true, accountLabel = "work")
+        val wizardRegistry = AuthWizardRuntimeConfig()
+            .authWizardAccountRegistry(delegating, wizard, orchestrator, artifactOwnership)
+
+        listOf(
+            authController(),
+            TelegramAuthController(orchestrator, authState, wizardRegistry, wizard),
+        ).forEachIndexed { index, controller ->
+            val request = CredentialsRequest(123 + index, "test-hash")
+            assertEquals(HttpStatus.ACCEPTED, controller.submitCredentials(request).statusCode)
+            assertEquals(request.apiId, credentials.get()?.apiId)
+            assertEquals(HttpStatus.OK, controller.requestQr().statusCode)
+        }
     }
 
     @Test

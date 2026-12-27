@@ -86,6 +86,11 @@ class TdLibConfig(
         if (accountConfigurations.isEmpty()) {
             // Keep the interactive /auth flow backwards compatible. The
             // delegate starts as NoOp and will be hot-swapped after login.
+            log.warn(
+                "TDLib is not configured (tdlib.api.id/hash are missing). " +
+                    "All Telegram tools will return errors until interactive auth completes. " +
+                    "Set TDLIB_API_ID and TDLIB_API_HASH to enable, or use /auth endpoints.",
+            )
             registry.register(TelegramAccountRegistry.AccountHandle(
                 "default", delegating.proxy, expectedAccountGate = orchestrator.expectedAccountGateProvider(),
             ))
