@@ -533,9 +533,9 @@ Docker, mount the secret file into the container and set the container path.
 | `MCP_FILE_ROOTS`           | No       | (deny all)      | Allowed root dirs for file operations    |
 | `MCP_AUDIT_ENABLED`        | No       | `true`          | Enable audit logging                     |
 | `MCP_AUDIT_LOG_ARGS`       | No       | `false`         | Include tool arguments in audit logs     |
+| `MCP_AUDIT_MAX_FILE_SIZE_BYTES` | No  | `0` (off)       | Maximum active audit file size in bytes before rotating to `<file>.1`; `0` disables rotation (unbounded, no lock file). Recommended when enabling rotation: `52428800` (50 MiB) |
+| `MCP_AUDIT_MAX_FILES`      | No       | `10`            | Number of rotated audit files (`<file>.1` .. `<file>.N`) retained alongside `MCP_AUDIT_FILE` when rotation is enabled (the oldest records are deleted once this file limit is reached; must be `>= 1` when rotation is enabled) |
 | `MCP_AUDIT_FILE`           | No       | —               | Optional append-only JSONL audit trail; a relative path resolves below the application data directory. Use a persistent encrypted volume |
-| `MCP_AUDIT_MAX_FILE_SIZE_BYTES` | No  | `52428800` (50 MiB) | Maximum active audit file size in bytes before rotating to `<file>.1`; `0` disables size-based rotation |
-| `MCP_AUDIT_MAX_FILES`      | No       | `10`            | Number of rotated audit files (`<file>.1` .. `<file>.N`) retained alongside `MCP_AUDIT_FILE` (must be `>= 1` when rotation is enabled) |
 | `MCP_BIND_HOST`            | No       | `127.0.0.1`     | Host interface used by docker-compose port publishing |
 | `MCP_AUTH_MODE`            | No       | `api-key`       | `api-key` or opt-in external `oauth` for HTTP deployments |
 | `SERVER_PORT`              | No       | `8080`          | HTTP port                                |
@@ -716,19 +716,23 @@ quotes already present in an allowed chat follow that chat's policy.
 Audit summaries and JSONL records contain no argument values unless
 `MCP_AUDIT_LOG_ARGS=true`; when enabled, recognized credential fields are
 redacted. Set `MCP_AUDIT_FILE` to append forced JSONL records for a durable
-local trail. By default the active file rotates before an append would exceed
-`MCP_AUDIT_MAX_FILE_SIZE_BYTES` (50 MiB; set `0` to disable) and retains up to
-`MCP_AUDIT_MAX_FILES` (10) sibling files (`<file>.1` newest through `<file>.N`),
-coordinated across threads and local server processes via `<file>.lock`. If
-rotation fails (for example, an external non-server reader holds a Windows
-handle without delete-sharing, or a rotation target is a symlink), the failure
-is logged and counted in `mcp.audit.rotation_failures` while the record is still
-appended to the active log. The directory is created automatically; symlink
-targets are rejected for the log, lock, and rotated files; files are restricted
-to their owner; and `FileSecurityService` blocks the active log, rotated files,
-and lock file from upload and download. Place the trail on a persistent
-encrypted volume on a local filesystem supporting file locks, and apply normal
-log retention and access controls.
+local trail. Size-based rotation is off by default
+(`MCP_AUDIT_MAX_FILE_SIZE_BYTES=0`, preserving unbounded append-only behaviour
+with no lock file so upgrades never delete old audit records). To bound disk
+usage, set `MCP_AUDIT_MAX_FILE_SIZE_BYTES` (recommended: `52428800`, 50 MiB);
+the active file then rotates before an append would exceed the limit and retains
+up to `MCP_AUDIT_MAX_FILES` (default `10`) sibling files (`<file>.1` newest
+through `<file>.N`), coordinated across threads and local server processes via
+`<file>.lock`. Once the file limit is reached, the oldest records are deleted on
+the next rotation. If rotation fails (for example, an external non-server reader
+holds a Windows handle without delete-sharing, or a rotation target is a
+symlink), the failure is logged and counted in `mcp.audit.rotation_failures`
+while the record is still appended to the active log. The directory is created
+automatically; symlink targets are rejected for the log, lock, and rotated
+files; files are restricted to their owner; and `FileSecurityService` blocks the
+active log, rotated files, and lock file from upload and download. Place the
+trail on a persistent encrypted volume on a local filesystem supporting file
+locks, and apply normal log retention and access controls.
 
 The server never writes API hashes, bot tokens, 2FA passwords, auth codes, or MCP API keys to disk. Supply them through the environment or `*_FILE` mounted secrets. Secret files must be regular files (not symlinks), are size-limited, and may not be writable by group or others. Encrypt TDLib session storage at the OS/volume layer: BitLocker on Windows, FileVault on macOS, and LUKS/fscrypt or an encrypted volume on Linux.
 

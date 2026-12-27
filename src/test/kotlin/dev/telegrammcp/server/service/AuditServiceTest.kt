@@ -373,13 +373,31 @@ class AuditServiceTest {
     }
 
     @Test
-    fun `existing oversized audit log is rotated on next write with default 50 MiB limit`() {
-        val target = tempDir.resolve("oversized-default.jsonl")
+    fun `shipped default never rotates or deletes even when audit log exceeds 50 MiB`() {
+        val target = tempDir.resolve("shipped-default-oversized.jsonl")
         val oversizedBytes = 50L * 1024L * 1024L + 64L
         java.io.RandomAccessFile(target.toFile(), "rw").use { raf ->
             raf.setLength(oversizedBytes)
         }
         val service = auditService(auditFile = target.toString())
+
+        service.record("get_history")
+        service.record("send_message")
+
+        assertFalse(Files.exists(AuditService.rotatedFile(target, 1)), "Shipped default must not rotate")
+        assertFalse(Files.exists(AuditService.auditLockFile(target)), "Shipped default must not create a lock file")
+        assertTrue(Files.size(target) > oversizedBytes, "Shipped default must keep appending without truncating or deleting")
+    }
+
+    @Test
+    fun `existing oversized audit log is rotated on next write when 50 MiB limit is enabled`() {
+        val target = tempDir.resolve("oversized-50mib.jsonl")
+        val limit = 50L * 1024L * 1024L
+        val oversizedBytes = limit + 64L
+        java.io.RandomAccessFile(target.toFile(), "rw").use { raf ->
+            raf.setLength(oversizedBytes)
+        }
+        val service = auditService(auditFile = target.toString(), maxFileSizeBytes = limit)
 
         service.record("get_history")
 
@@ -392,9 +410,9 @@ class AuditServiceTest {
     }
 
     @Test
-    fun `audit rotation settings default to 50 MiB and 10 files and validate at startup`() {
+    fun `audit rotation settings default to off and 10 files and validate at startup`() {
         val defaults = ServerModeProperties.AuditProps()
-        assertEquals(50L * 1024L * 1024L, defaults.maxFileSizeBytes)
+        assertEquals(0L, defaults.maxFileSizeBytes)
         assertEquals(10, defaults.maxFiles)
 
         assertThrows<IllegalArgumentException> {

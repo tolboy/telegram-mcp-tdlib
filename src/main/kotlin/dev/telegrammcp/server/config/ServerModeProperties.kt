@@ -172,16 +172,18 @@ data class ServerModeProperties(
         val file: String = "",
 
         /**
-         * Maximum active audit file size in bytes before size-based rotation
-         * (default: 50 MiB). Set to 0 to disable rotation and keep unbounded
-         * append-only behaviour.
+         * Maximum active audit file size in bytes before size-based rotation.
+         * Defaults to 0 (disabled — unbounded append-only behaviour, no lock
+         * file) so upgrades never delete old audit records unexpectedly. Set a
+         * positive byte limit (for example 52428800 for 50 MiB) to enable rotation.
          */
         val maxFileSizeBytes: Long = DEFAULT_MAX_FILE_SIZE_BYTES,
 
         /**
          * Number of rotated audit files (`<file>.1` .. `<file>.<N>`) kept
-         * alongside the active log (default: 10). Must be at least 1 when
-         * rotation is enabled.
+         * alongside the active log when rotation is enabled (default: 10).
+         * Once this limit is reached, the oldest rotated file is deleted on the
+         * next rotation. Must be at least 1 when rotation is enabled.
          */
         val maxFiles: Int = DEFAULT_MAX_FILES,
     ) {
@@ -200,7 +202,7 @@ data class ServerModeProperties(
         }
 
         companion object {
-            const val DEFAULT_MAX_FILE_SIZE_BYTES: Long = 50L * 1024L * 1024L
+            const val DEFAULT_MAX_FILE_SIZE_BYTES: Long = 0L
             const val DEFAULT_MAX_FILES: Int = 10
         }
     }
