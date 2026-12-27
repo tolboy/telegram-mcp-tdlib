@@ -282,6 +282,10 @@ server-mode:
     log-arguments: ${MCP_AUDIT_LOG_ARGS:false}
     # Optional append-only JSONL trail. Put it on a persistent encrypted volume.
     file: ${MCP_AUDIT_FILE:}
+    # Rotate before an append exceeds this size in bytes (default: 50 MiB; 0 disables rotation).
+    max-file-size-bytes: ${MCP_AUDIT_MAX_FILE_SIZE_BYTES:52428800}
+    # Number of rotated audit files (<file>.1 .. <file>.N) kept alongside the active log.
+    max-files: ${MCP_AUDIT_MAX_FILES:10}
 
 # ── Actuator ──────────────────────────────────────────────────────────────────
 management:

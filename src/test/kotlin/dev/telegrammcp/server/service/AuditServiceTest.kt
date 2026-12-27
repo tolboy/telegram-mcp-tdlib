@@ -12,17 +12,34 @@ import dev.telegrammcp.server.exception.ReadOnlyModeException
 import dev.telegrammcp.server.model.AuditCategory
 import dev.telegrammcp.server.model.AuditOutcome
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
+import io.mockk.mockk
+import io.mockk.verify
 import io.modelcontextprotocol.spec.McpSchema
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Assumptions.assumeTrue
+import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
+import org.springframework.boot.context.properties.bind.BindException
+import org.springframework.boot.context.properties.bind.Binder
+import org.springframework.boot.context.properties.source.MapConfigurationPropertySource
+import java.nio.channels.FileChannel
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.AclFileAttributeView
+import java.nio.file.attribute.PosixFileAttributeView
+import java.nio.file.attribute.PosixFilePermission
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.io.path.readText
 import kotlin.streams.asSequence
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class AuditServiceTest {
@@ -42,6 +59,9 @@ class AuditServiceTest {
         enabled: Boolean = true,
         logArguments: Boolean = false,
         auditFile: String = "",
+        maxFileSizeBytes: Long = ServerModeProperties.AuditProps.DEFAULT_MAX_FILE_SIZE_BYTES,
+        maxFiles: Int = ServerModeProperties.AuditProps.DEFAULT_MAX_FILES,
+        platformPaths: PlatformPaths = PlatformPaths(),
     ): AuditService {
         return AuditService(
             props = ServerModeProperties(
@@ -49,10 +69,13 @@ class AuditServiceTest {
                     enabled = enabled,
                     logArguments = logArguments,
                     file = auditFile,
+                    maxFileSizeBytes = maxFileSizeBytes,
+                    maxFiles = maxFiles,
                 ),
             ),
             meterRegistry = meterRegistry,
             objectMapper = objectMapper,
+            platformPaths = platformPaths,
         )
     }
 
@@ -347,6 +370,439 @@ class AuditServiceTest {
         val entry = service.getRecentEntries().single()
         assertEquals("Blocked by anti-spam policy", entry.errorMessage)
         assertEquals("stdio", entry.client)
+    }
+
+    @Test
+    fun `existing oversized audit log is rotated on next write with default 50 MiB limit`() {
+        val target = tempDir.resolve("oversized-default.jsonl")
+        val oversizedBytes = 50L * 1024L * 1024L + 64L
+        java.io.RandomAccessFile(target.toFile(), "rw").use { raf ->
+            raf.setLength(oversizedBytes)
+        }
+        val service = auditService(auditFile = target.toString())
+
+        service.record("get_history")
+
+        val rotated = target.resolveSibling("${target.fileName}.1")
+        assertTrue(Files.exists(rotated), "Existing oversized audit log should be rotated to .1 on next write")
+        assertEquals(oversizedBytes, Files.size(rotated), "Existing oversized audit log must be rotated intact, not truncated")
+        val activeLines = Files.readAllLines(target)
+        assertEquals(1, activeLines.size)
+        assertEquals("get_history", objectMapper.readTree(activeLines.single())["toolName"].asText())
+    }
+
+    @Test
+    fun `audit rotation settings default to 50 MiB and 10 files and validate at startup`() {
+        val defaults = ServerModeProperties.AuditProps()
+        assertEquals(50L * 1024L * 1024L, defaults.maxFileSizeBytes)
+        assertEquals(10, defaults.maxFiles)
+
+        assertThrows<IllegalArgumentException> {
+            ServerModeProperties.AuditProps(maxFileSizeBytes = -1)
+        }
+        assertThrows<IllegalArgumentException> {
+            ServerModeProperties.AuditProps(maxFiles = -1)
+        }
+        assertThrows<IllegalArgumentException> {
+            ServerModeProperties.AuditProps(maxFileSizeBytes = 1024, maxFiles = 0)
+        }
+        // Disabled mode allows maxFiles = 0 or any non-negative count.
+        assertEquals(0L, ServerModeProperties.AuditProps(maxFileSizeBytes = 0, maxFiles = 0).maxFileSizeBytes)
+
+        // Verify Spring Boot property binding fails startup on invalid settings.
+        val invalidBinder = Binder(
+            MapConfigurationPropertySource(
+                mapOf(
+                    "server-mode.audit.max-file-size-bytes" to "1024",
+                    "server-mode.audit.max-files" to "0",
+                ),
+            ),
+        )
+        assertThrows<BindException> {
+            invalidBinder.bind("server-mode", ServerModeProperties::class.java).get()
+        }
+    }
+
+    @Test
+    fun `rotates before an append that would exceed the exact byte boundary`() {
+        val fixedClock = java.time.Clock.fixed(
+            java.time.Instant.parse("2026-01-01T00:00:00.123456789Z"),
+            java.time.ZoneOffset.UTC,
+        )
+        val probe = tempDir.resolve("probe.jsonl")
+        val probeService = auditService(logArguments = true, auditFile = probe.toString(), maxFileSizeBytes = 0)
+            .apply { clock = fixedClock }
+        probeService.record("get_history", arguments = mapOf("seq" to "100"), durationMs = 10)
+        val recordBytes = Files.size(probe)
+        assertTrue(recordBytes > 0)
+
+        // Exact boundary: limit == 2 * recordBytes -> 2 records fit exactly with zero rotation;
+        // 3rd record would exceed limit -> rotates BEFORE append.
+        val exactFit = tempDir.resolve("exact-fit.jsonl")
+        val fitService = auditService(
+            logArguments = true,
+            auditFile = exactFit.toString(),
+            maxFileSizeBytes = recordBytes * 2,
+            maxFiles = 3,
+        ).apply { clock = fixedClock }
+
+        fitService.record("get_history", arguments = mapOf("seq" to "101"), durationMs = 10)
+        assertEquals(recordBytes, Files.size(exactFit))
+        assertFalse(Files.exists(AuditService.rotatedFile(exactFit, 1)))
+
+        fitService.record("get_history", arguments = mapOf("seq" to "102"), durationMs = 10)
+        assertEquals(recordBytes * 2, Files.size(exactFit), "Appending right up to the exact limit must not rotate")
+        assertFalse(Files.exists(AuditService.rotatedFile(exactFit, 1)))
+        assertEquals(listOf("101", "102"), readSeqs(exactFit))
+
+        fitService.record("get_history", arguments = mapOf("seq" to "103"), durationMs = 10)
+        val rotated1 = AuditService.rotatedFile(exactFit, 1)
+        assertTrue(Files.exists(rotated1), "Exceeding limit must rotate BEFORE append")
+        assertEquals(recordBytes * 2, Files.size(rotated1))
+        assertEquals(listOf("101", "102"), readSeqs(rotated1))
+        assertEquals(recordBytes, Files.size(exactFit))
+        assertEquals(listOf("103"), readSeqs(exactFit))
+
+        // 1 byte tighter: limit == 2 * recordBytes - 1 -> 2nd record exceeds limit by 1 byte and rotates before append.
+        val oneByteOver = tempDir.resolve("one-byte-over.jsonl")
+        val tightService = auditService(
+            logArguments = true,
+            auditFile = oneByteOver.toString(),
+            maxFileSizeBytes = recordBytes * 2 - 1,
+            maxFiles = 3,
+        ).apply { clock = fixedClock }
+
+        tightService.record("get_history", arguments = mapOf("seq" to "201"), durationMs = 10)
+        assertFalse(Files.exists(AuditService.rotatedFile(oneByteOver, 1)))
+        tightService.record("get_history", arguments = mapOf("seq" to "202"), durationMs = 10)
+        assertTrue(Files.exists(AuditService.rotatedFile(oneByteOver, 1)))
+        assertEquals(listOf("201"), readSeqs(AuditService.rotatedFile(oneByteOver, 1)))
+        assertEquals(listOf("202"), readSeqs(oneByteOver))
+
+        // Overflow-safe boundary check at Long.MAX_VALUE.
+        val maxService = auditService(auditFile = exactFit.toString(), maxFileSizeBytes = Long.MAX_VALUE)
+        assertFalse(maxService.shouldRotate(Long.MAX_VALUE - 10, 10))
+        assertTrue(maxService.shouldRotate(Long.MAX_VALUE - 10, 11))
+        assertFalse(maxService.shouldRotate(0L, Long.MAX_VALUE))
+    }
+
+    @Test
+    fun `retention keeps newest N rotated files and only deletes exact rotation names`() {
+        val target = tempDir.resolve("retention.jsonl")
+        val probe = tempDir.resolve("retention-probe.jsonl")
+        auditService(logArguments = true, auditFile = probe.toString(), maxFileSizeBytes = 0)
+            .record("get_history", arguments = mapOf("seq" to "001"), durationMs = 1)
+        // Limit fits 1 record so every subsequent record triggers a rotation.
+        val limit = Files.size(probe) + 16L
+
+        // Unrelated neighbours and an older stale rotation from a previously higher maxFiles.
+        val backup = Files.writeString(tempDir.resolve("retention.jsonl.backup"), "keep backup")
+        val zero = Files.writeString(tempDir.resolve("retention.jsonl.0"), "keep zero")
+        val padded = Files.writeString(tempDir.resolve("retention.jsonl.01"), "keep padded")
+        val otherLog = Files.writeString(tempDir.resolve("other.jsonl.1"), "keep other")
+        val staleOld = Files.writeString(tempDir.resolve("retention.jsonl.4"), "stale old rotation")
+
+        val service = auditService(
+            logArguments = true,
+            auditFile = target.toString(),
+            maxFileSizeBytes = limit,
+            maxFiles = 3,
+        )
+
+        for (i in 1..6) {
+            service.record("get_history", arguments = mapOf("seq" to "%03d".format(i)), durationMs = 1)
+        }
+
+        assertEquals(listOf("006"), readSeqs(target))
+        assertEquals(listOf("005"), readSeqs(AuditService.rotatedFile(target, 1)))
+        assertEquals(listOf("004"), readSeqs(AuditService.rotatedFile(target, 2)))
+        assertEquals(listOf("003"), readSeqs(AuditService.rotatedFile(target, 3)))
+        assertFalse(Files.exists(staleOld), "Stale exact-name rotation beyond maxFiles should be pruned")
+        assertFalse(Files.exists(AuditService.rotatedFile(target, 5)))
+
+        // Non-rotation neighbours must never be touched.
+        assertEquals("keep backup", Files.readString(backup))
+        assertEquals("keep zero", Files.readString(zero))
+        assertEquals("keep padded", Files.readString(padded))
+        assertEquals("keep other", Files.readString(otherLog))
+
+        // Rotated files and lock file keep owner-only permissions.
+        for (path in listOf(target, AuditService.rotatedFile(target, 1), AuditService.rotatedFile(target, 2), AuditService.auditLockFile(target))) {
+            assertOwnerOnlyPermissions(path)
+        }
+    }
+
+    @Test
+    fun `oversized existing file is rotated intact on next write and oversized single record is still written`() {
+        val target = tempDir.resolve("oversized-small.jsonl")
+        val existingContent = "{\"legacy\":\"oversized-existing-entry-that-exceeds-limit\"}\n"
+        Files.writeString(target, existingContent)
+
+        val service = auditService(
+            logArguments = true,
+            auditFile = target.toString(),
+            maxFileSizeBytes = 10L, // smaller than both existing file and any single new record
+            maxFiles = 3,
+        )
+
+        service.record("get_history", arguments = mapOf("seq" to "first-big"), durationMs = 5)
+        val rotated1 = AuditService.rotatedFile(target, 1)
+        assertEquals(existingContent, Files.readString(rotated1), "Existing oversized file must be rotated intact")
+        assertEquals(listOf("first-big"), readSeqs(target), "Oversized single record must still be written whole")
+
+        service.record("get_history", arguments = mapOf("seq" to "second-big"), durationMs = 5)
+        assertEquals(listOf("first-big"), readSeqs(AuditService.rotatedFile(target, 1)))
+        assertEquals(existingContent, Files.readString(AuditService.rotatedFile(target, 2)))
+        assertEquals(listOf("second-big"), readSeqs(target))
+    }
+
+    @Test
+    fun `disabled mode with size 0 never rotates and creates no lock or rotated files`() {
+        val target = tempDir.resolve("disabled-rotation.jsonl")
+        val service = auditService(
+            logArguments = true,
+            auditFile = target.toString(),
+            maxFileSizeBytes = 0L,
+            maxFiles = 0,
+        )
+
+        repeat(20) { i ->
+            service.record("get_history", arguments = mapOf("seq" to i.toString()), durationMs = 1)
+        }
+
+        assertEquals(20, Files.readAllLines(target).size)
+        assertFalse(Files.exists(AuditService.rotatedFile(target, 1)))
+        assertFalse(Files.exists(AuditService.auditLockFile(target)))
+    }
+
+    @Test
+    fun `concurrent writers across threads and instances account for every record without loss splits or duplicates`() {
+        val target = tempDir.resolve("concurrent-audit.jsonl")
+        val serviceOne = auditService(
+            logArguments = true,
+            auditFile = target.toString(),
+            maxFileSizeBytes = 2_400L,
+            maxFiles = 100,
+        )
+        val serviceTwo = auditService(
+            logArguments = true,
+            auditFile = target.toString(),
+            maxFileSizeBytes = 2_400L,
+            maxFiles = 100,
+        )
+
+        val threads = 8
+        val perThread = 35
+        val ready = CountDownLatch(threads)
+        val go = CountDownLatch(1)
+        val executor = Executors.newFixedThreadPool(threads)
+        try {
+            val futures = (0 until threads).map { t ->
+                val svc = if (t % 2 == 0) serviceOne else serviceTwo
+                executor.submit {
+                    ready.countDown()
+                    assertTrue(go.await(5, TimeUnit.SECONDS))
+                    for (i in 0 until perThread) {
+                        svc.record(
+                            toolName = "get_history",
+                            arguments = mapOf("seq" to "t$t-r$i"),
+                            durationMs = i.toLong(),
+                        )
+                    }
+                }
+            }
+            assertTrue(ready.await(5, TimeUnit.SECONDS))
+            go.countDown()
+            futures.forEach { it.get(20, TimeUnit.SECONDS) }
+        } finally {
+            go.countDown()
+            executor.shutdownNow()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+
+        val allFiles = mutableListOf(target)
+        var index = 1
+        while (true) {
+            val rotated = AuditService.rotatedFile(target, index)
+            if (!Files.exists(rotated)) break
+            allFiles.add(rotated)
+            index++
+        }
+        assertTrue(allFiles.size > 2, "Expected multiple rotations under concurrent writes; got ${allFiles.size} file(s)")
+
+        val observed = mutableListOf<String>()
+        for (file in allFiles) {
+            for (line in Files.readAllLines(file, StandardCharsets.UTF_8)) {
+                val node = objectMapper.readTree(line)
+                observed += node["arguments"]["seq"].asText()
+            }
+        }
+        val expected = (0 until threads).flatMap { t -> (0 until perThread).map { i -> "t$t-r$i" } }.toSet()
+        assertEquals(expected.size, observed.size, "No records may be lost or duplicated")
+        assertEquals(expected, observed.toSet(), "Every concurrent record must appear intact")
+        assertEquals(0.0, meterRegistry.counter("mcp.audit.durable_write_failures").count())
+        assertEquals(0.0, meterRegistry.counter(AuditService.ROTATION_FAILURE_METRIC).count())
+        assertEquals(0, AuditService.activeLocalLockCount())
+    }
+
+    @Test
+    fun `cross-process lock file serializes rotation until external holder releases`() {
+        val target = tempDir.resolve("cross-process.jsonl")
+        val lockFile = AuditService.auditLockFile(target)
+        val service = auditService(
+            logArguments = true,
+            auditFile = target.toString(),
+            maxFileSizeBytes = 10L,
+            maxFiles = 3,
+        )
+        service.record("get_history", arguments = mapOf("seq" to "before"), durationMs = 1)
+
+        val writerStarted = CountDownLatch(1)
+        val writerDone = CountDownLatch(1)
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { external ->
+                val heldLock = external.lock()
+                val future = executor.submit {
+                    writerStarted.countDown()
+                    service.record("get_history", arguments = mapOf("seq" to "after"), durationMs = 1)
+                    writerDone.countDown()
+                }
+                assertTrue(writerStarted.await(5, TimeUnit.SECONDS))
+                // While external lock is held, the writer must wait instead of rotating concurrently.
+                assertFalse(writerDone.await(150, TimeUnit.MILLISECONDS))
+                assertFalse(Files.exists(AuditService.rotatedFile(target, 1)))
+                // Release external lock -> writer acquires lock, rotates, and records cleanly.
+                heldLock.release()
+                future.get(5, TimeUnit.SECONDS)
+            }
+        } finally {
+            executor.shutdownNow()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+
+        assertEquals(listOf("before"), readSeqs(AuditService.rotatedFile(target, 1)))
+        assertEquals(listOf("after"), readSeqs(target))
+        assertEquals(0.0, meterRegistry.counter(AuditService.ROTATION_FAILURE_METRIC).count())
+    }
+
+    @Test
+    fun `rotation failure logs counts metric and still appends record without failing`() {
+        val target = tempDir.resolve("rotation-failure.jsonl")
+        // Placing a directory at .1 forces rotation validation to fail deterministically on every OS.
+        val blockingDir = Files.createDirectory(AuditService.rotatedFile(target, 1))
+        val service = auditService(
+            logArguments = true,
+            auditFile = target.toString(),
+            maxFileSizeBytes = 10L,
+            maxFiles = 3,
+        )
+
+        service.record("get_history", arguments = mapOf("seq" to "r1"), durationMs = 1)
+        service.record("get_history", arguments = mapOf("seq" to "r2"), durationMs = 1)
+
+        assertTrue(Files.isDirectory(blockingDir), "Blocking non-file target must not be deleted")
+        assertEquals(listOf("r1", "r2"), readSeqs(target), "Both records must still be appended to active file")
+        assertEquals(1.0, meterRegistry.counter(AuditService.ROTATION_FAILURE_METRIC).count())
+        assertEquals(0.0, meterRegistry.counter("mcp.audit.durable_write_failures").count())
+    }
+
+    @Test
+    fun `rotation refuses a symbolic-link rotation target and preserves the record`() {
+        val target = tempDir.resolve("symlink-rot.jsonl")
+        val outside = Files.writeString(tempDir.resolve("outside.txt"), "do-not-overwrite")
+        val linkTarget = AuditService.rotatedFile(target, 1)
+        val linkCreated = runCatching { Files.createSymbolicLink(linkTarget, outside) }.isSuccess
+        assumeTrue(linkCreated, "Symbolic links are unavailable for this test user")
+
+        val service = auditService(
+            logArguments = true,
+            auditFile = target.toString(),
+            maxFileSizeBytes = 10L,
+            maxFiles = 3,
+        )
+        service.record("get_history", arguments = mapOf("seq" to "r1"), durationMs = 1)
+        service.record("get_history", arguments = mapOf("seq" to "r2"), durationMs = 1)
+
+        assertEquals("do-not-overwrite", Files.readString(outside))
+        assertEquals(listOf("r1", "r2"), readSeqs(target))
+        assertEquals(1.0, meterRegistry.counter(AuditService.ROTATION_FAILURE_METRIC).count())
+    }
+
+    @Test
+    fun `symlink refusal protects active log rotation targets and lock file on every platform`() {
+        // 1. Active log flagged as symlink -> refused, no lock created, durable_write_failures incremented.
+        val activeTarget = tempDir.resolve("sim-active.jsonl")
+        Files.writeString(activeTarget, "")
+        val activeService = auditService(auditFile = activeTarget.toString(), maxFileSizeBytes = 10L, maxFiles = 3)
+        activeService.isSymbolicLinkCheck = { it == activeTarget.toAbsolutePath().normalize() }
+        activeService.record("get_history")
+        assertEquals("", Files.readString(activeTarget))
+        assertFalse(Files.exists(AuditService.auditLockFile(activeTarget)))
+        assertEquals(1.0, meterRegistry.counter("mcp.audit.durable_write_failures").count())
+
+        // 2. Rotation target .2 flagged as symlink -> rotation aborted before moving .1, record still appended.
+        val rotTarget = tempDir.resolve("sim-rot.jsonl")
+        val rot1 = AuditService.rotatedFile(rotTarget, 1)
+        val rot2 = AuditService.rotatedFile(rotTarget, 2)
+        val rot3 = AuditService.rotatedFile(rotTarget, 3)
+        Files.writeString(rot1, "{\"existing\":\"one\"}\n")
+        Files.writeString(rot2, "{\"existing\":\"two\"}\n")
+        Files.writeString(rot3, "{\"existing\":\"three\"}\n")
+        val rotService = auditService(logArguments = true, auditFile = rotTarget.toString(), maxFileSizeBytes = 10L, maxFiles = 3)
+        rotService.isSymbolicLinkCheck = { it == rot2.toAbsolutePath().normalize() }
+        rotService.record("get_history", arguments = mapOf("seq" to "a1"), durationMs = 1)
+        rotService.record("get_history", arguments = mapOf("seq" to "a2"), durationMs = 1)
+        assertEquals("{\"existing\":\"three\"}\n", Files.readString(rot3), ".3 must not be overwritten when .2 fails validation")
+        assertEquals(listOf("a1", "a2"), readSeqs(rotTarget))
+        assertEquals(1.0, meterRegistry.counter(AuditService.ROTATION_FAILURE_METRIC).count())
+
+        // 3. Lock file flagged as symlink -> rotation skipped with metric, record still appended safely.
+        val lockTarget = tempDir.resolve("sim-lock.jsonl")
+        val lockPath = AuditService.auditLockFile(lockTarget)
+        val lockService = auditService(logArguments = true, auditFile = lockTarget.toString(), maxFileSizeBytes = 10L, maxFiles = 3)
+        lockService.isSymbolicLinkCheck = { it == lockPath.toAbsolutePath().normalize() }
+        lockService.record("get_history", arguments = mapOf("seq" to "l1"), durationMs = 1)
+        assertEquals(listOf("l1"), readSeqs(lockTarget))
+        assertEquals(2.0, meterRegistry.counter(AuditService.ROTATION_FAILURE_METRIC).count())
+    }
+
+    @Test
+    fun `no audit file configured performs no disk IO`() {
+        val paths = mockk<PlatformPaths>(relaxed = false)
+        val service = auditService(auditFile = "   ", platformPaths = paths)
+
+        service.record("get_history")
+        service.record("send_message", outcome = AuditOutcome.ERROR, error = "boom")
+
+        assertEquals(2, service.getRecentEntries().size)
+        verify(exactly = 0) { paths.resolveApplicationPath(any(), any()) }
+        verify(exactly = 0) { paths.applicationDataDirectory }
+    }
+
+    private fun readSeqs(file: Path): List<String> =
+        Files.readAllLines(file, StandardCharsets.UTF_8).map { line ->
+            objectMapper.readTree(line)["arguments"]["seq"].asText()
+        }
+
+    private fun assertOwnerOnlyPermissions(path: Path) {
+        val posix = Files.getFileAttributeView(path, PosixFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+        if (posix != null) {
+            assertEquals(
+                setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+                posix.readAttributes().permissions(),
+                "Expected 0600 permissions on $path",
+            )
+            return
+        }
+        val acl = Files.getFileAttributeView(path, AclFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+        if (acl != null) {
+            assertTrue(acl.acl.isNotEmpty(), "Expected owner ACL entry on $path")
+            assertTrue(
+                acl.acl.all { it.principal() == acl.owner },
+                "Expected owner-only ACL on $path, found ${acl.acl.map { it.principal().name }}",
+            )
+        }
     }
 
     @Test

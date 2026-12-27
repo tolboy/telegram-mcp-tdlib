@@ -250,6 +250,39 @@ class FileSecurityServiceTest {
     }
 
     @Test
+    fun `rotated audit files and audit lock file are blocked for upload and download while neighbours stay available`() {
+        val audit = Files.writeString(tempDir.resolve("mcp-audit.jsonl"), "active record")
+        val rotated1 = Files.writeString(tempDir.resolve("mcp-audit.jsonl.1"), "rotated 1")
+        val rotated10 = Files.writeString(tempDir.resolve("mcp-audit.jsonl.10"), "rotated 10")
+        val lock = Files.writeString(tempDir.resolve("mcp-audit.jsonl.lock"), "")
+        val neighbour = Files.writeString(tempDir.resolve("mcp-audit.jsonl.notes.txt"), "safe neighbour")
+        val service = FileSecurityService(ServerModeProperties(
+            fileSecurity = ServerModeProperties.FileSecurityProps(allowedRoots = listOf(tempDir.toString())),
+            audit = ServerModeProperties.AuditProps(file = audit.toString()),
+        ))
+        for (protected in listOf(audit, rotated1, rotated10, lock)) {
+            assertThrows<FileSecurityException>("upload should block ${protected.fileName}") {
+                service.validateForUpload(protected.toString())
+            }
+            assertThrows<FileSecurityException>("download should block ${protected.fileName}") {
+                service.validateForDownload(protected.toString())
+            }
+        }
+        assertThrows<FileSecurityException>("download should block future rotated file") {
+            service.validateForDownload(tempDir.resolve("mcp-audit.jsonl.2").toString())
+        }
+        if (tempDir.resolve("a") == tempDir.resolve("A")) {
+            assertThrows<FileSecurityException>("case-variant rotated file should be blocked on case-insensitive FS") {
+                service.validateForDownload(tempDir.resolve("MCP-AUDIT.JSONL.3").toString())
+            }
+            assertThrows<FileSecurityException>("case-variant lock file should be blocked on case-insensitive FS") {
+                service.validateForDownload(tempDir.resolve("MCP-AUDIT.JSONL.LOCK").toString())
+            }
+        }
+        service.validateForUpload(neighbour.toString())
+    }
+
+    @Test
     fun `internal MCP state is private when its parent is allowed for file operations`() {
         val state = Files.createDirectory(tempDir.resolve("state"))
         val paths = mockk<PlatformPaths> {

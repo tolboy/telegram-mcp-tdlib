@@ -53,6 +53,11 @@ class FileSecurityService(
             .map(::normalizeExtension)
             .toSet()
 
+    private val protectedAuditFile: Path? =
+        props.audit.file.trim().takeIf { it.isNotEmpty() }
+            ?.let { platformPaths.resolveApplicationPath(it, "server-mode.audit.file") }
+            ?.let(::canonicalizeForComparison)
+
     /**
      * TDLib sessions and internal MCP stores remain private even when an
      * operator includes an ancestor of those directories in [allowedRoots].
@@ -307,13 +312,24 @@ class FileSecurityService(
         }
         val overlapsProtected = protectedDirectories.any { protected ->
             canonicalPath.startsWith(protected) || protected.startsWith(canonicalPath)
-        }
+        } || overlapsProtectedAuditArtifact(canonicalPath)
         if (overlapsProtected) {
             log.warn("Refused a path that overlaps a protected server directory")
             throw FileSecurityException(
                 "Path overlaps protected server state (TDLib session data or internal MCP storage)",
             )
         }
+    }
+
+    private fun overlapsProtectedAuditArtifact(canonicalPath: Path): Boolean {
+        val audit = protectedAuditFile ?: return false
+        val auditParent = audit.parent ?: return false
+        val auditName = audit.fileName?.toString() ?: return false
+        if (audit.startsWith(canonicalPath)) return true
+        if (!canonicalPath.startsWith(auditParent) || canonicalPath == auditParent) return false
+        val firstSegment = auditParent.relativize(canonicalPath).getName(0).toString()
+        val ignoreCase = auditParent.resolve("a") == auditParent.resolve("A")
+        return AuditService.isAuditArtifactName(auditName, firstSegment, ignoreCase)
     }
 
     private fun sessionDirectories(

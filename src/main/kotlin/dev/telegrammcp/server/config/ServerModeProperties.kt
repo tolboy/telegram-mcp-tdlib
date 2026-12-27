@@ -170,5 +170,38 @@ data class ServerModeProperties(
          * Blank keeps console logging, metrics, and the in-memory ring only.
          */
         val file: String = "",
-    )
+
+        /**
+         * Maximum active audit file size in bytes before size-based rotation
+         * (default: 50 MiB). Set to 0 to disable rotation and keep unbounded
+         * append-only behaviour.
+         */
+        val maxFileSizeBytes: Long = DEFAULT_MAX_FILE_SIZE_BYTES,
+
+        /**
+         * Number of rotated audit files (`<file>.1` .. `<file>.<N>`) kept
+         * alongside the active log (default: 10). Must be at least 1 when
+         * rotation is enabled.
+         */
+        val maxFiles: Int = DEFAULT_MAX_FILES,
+    ) {
+        init {
+            require(maxFileSizeBytes >= 0L) {
+                "server-mode.audit.max-file-size-bytes (MCP_AUDIT_MAX_FILE_SIZE_BYTES) must be >= 0 " +
+                    "(0 disables rotation); got $maxFileSizeBytes"
+            }
+            require(maxFiles >= 0) {
+                "server-mode.audit.max-files (MCP_AUDIT_MAX_FILES) must be >= 0; got $maxFiles"
+            }
+            require(maxFileSizeBytes == 0L || maxFiles >= 1) {
+                "server-mode.audit.max-files (MCP_AUDIT_MAX_FILES) must be >= 1 when rotation is enabled " +
+                    "(max-file-size-bytes=$maxFileSizeBytes); set max-file-size-bytes=0 to disable rotation"
+            }
+        }
+
+        companion object {
+            const val DEFAULT_MAX_FILE_SIZE_BYTES: Long = 50L * 1024L * 1024L
+            const val DEFAULT_MAX_FILES: Int = 10
+        }
+    }
 }
