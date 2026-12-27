@@ -22,6 +22,7 @@ import org.springframework.core.env.Environment
 import org.springframework.test.context.ActiveProfiles
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
+import java.net.Socket
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -416,6 +417,170 @@ class McpSessionDisallowDeleteOverrideIntegrationTest {
                 HttpResponse.BodyHandlers.ofString(),
             )
             assertEquals(200, reinit.statusCode(), "Idle eviction must still reclaim SDK sessions when disallow-delete=true")
+        }
+    }
+}
+
+/**
+ * Verifies that a client killed or disconnected while holding an open GET SSE stream
+ * (both normal TCP FIN and SO_LINGER 0 RST) releases its slot in both binder and SDK
+ * after the idle timeout under the shipped keep-alive default (unset), while a live
+ * silent stream remains open indefinitely.
+ */
+@SpringBootTest(
+    webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+    properties = [
+        "mcp.sessions.max-sessions=1",
+        "mcp.sessions.max-per-principal=1",
+        "mcp.sessions.idle-timeout=350ms",
+        "mcp.security.clients[0].id=alpha", "mcp.security.clients[0].api-key=alpha-key",
+        "mcp.security.clients[1].id=beta", "mcp.security.clients[1].api-key=beta-key",
+    ],
+)
+@ActiveProfiles("test")
+class McpSessionKilledStreamIntegrationTest {
+    @Autowired lateinit var environment: Environment
+
+    private val port get() = environment.getProperty("local.server.port")!!.toInt()
+    private val baseUrl get() = "http://127.0.0.1:$port"
+
+    private val initBody =
+        """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"killed-stream-test","version":"1"}}}"""
+
+    private fun init(http: HttpClient, key: String): HttpResponse<String> = http.send(
+        HttpRequest.newBuilder(URI("$baseUrl/mcp"))
+            .timeout(Duration.ofSeconds(10))
+            .header("Authorization", "Bearer $key")
+            .header("Accept", "application/json, text/event-stream")
+            .header("Content-Type", "application/json")
+            .POST(HttpRequest.BodyPublishers.ofString(initBody))
+            .build(),
+        HttpResponse.BodyHandlers.ofString(),
+    )
+
+    private fun delete(http: HttpClient, key: String, sessionId: String): HttpResponse<String> = http.send(
+        HttpRequest.newBuilder(URI("$baseUrl/mcp"))
+            .timeout(Duration.ofSeconds(10))
+            .header("Authorization", "Bearer $key")
+            .header("Mcp-Session-Id", sessionId)
+            .DELETE()
+            .build(),
+        HttpResponse.BodyHandlers.ofString(),
+    )
+
+    private fun openRawGetStream(key: String, sessionId: String): Socket {
+        val socket = Socket("127.0.0.1", port)
+        val req = buildString {
+            append("GET /mcp HTTP/1.1\r\n")
+            append("Host: 127.0.0.1:$port\r\n")
+            append("Authorization: Bearer $key\r\n")
+            append("Accept: text/event-stream\r\n")
+            append("Mcp-Session-Id: $sessionId\r\n")
+            append("Connection: keep-alive\r\n")
+            append("\r\n")
+        }
+        socket.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
+        socket.getOutputStream().flush()
+        Thread.sleep(150) // allow Tomcat to start async and attach the SSE listening stream
+        return socket
+    }
+
+    private fun verifyKilledStreamReclaimed(resetWithLingerZero: Boolean) {
+        HttpClient.newHttpClient().use { http ->
+            val initialized = init(http, "alpha-key")
+            assertEquals(200, initialized.statusCode())
+            val sessionId = initialized.headers().firstValue("Mcp-Session-Id").orElseThrow()
+            var reclaimed = false
+            try {
+                val socket = openRawGetStream("alpha-key", sessionId)
+                assertEquals(503, init(http, "beta-key").statusCode(), "Single global slot must be held while stream is open")
+
+                if (resetWithLingerZero) {
+                    socket.setSoLinger(true, 0)
+                }
+                socket.close()
+
+                // Poll beta's initialize (does not touch alpha's session) until both binder and SDK release the slot.
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4)
+                var reinitResponse: HttpResponse<String>? = null
+                while (System.nanoTime() < deadline) {
+                    val res = init(http, "beta-key")
+                    if (res.statusCode() == 200) {
+                        reinitResponse = res
+                        break
+                    }
+                    Thread.sleep(50)
+                }
+                val response = assertNotNull(
+                    reinitResponse,
+                    "Slot was not reclaimed after closing GET SSE socket (reset=$resetWithLingerZero); expected 200 but stayed 503",
+                )
+                reclaimed = true
+                val betaSession = response.headers().firstValue("Mcp-Session-Id").orElseThrow()
+                try {
+                    // Old session must also be gone (404).
+                    assertEquals(404, delete(http, "alpha-key", sessionId).statusCode())
+                } finally {
+                    delete(http, "beta-key", betaSession)
+                }
+            } finally {
+                if (!reclaimed) runCatching { delete(http, "alpha-key", sessionId) }
+            }
+        }
+    }
+
+    @Test
+    fun `killed GET stream with normal close (FIN) frees slot in both binder and SDK`() {
+        verifyKilledStreamReclaimed(resetWithLingerZero = false)
+    }
+
+    @Test
+    fun `killed GET stream with TCP reset (SO_LINGER 0) frees slot in both binder and SDK`() {
+        verifyKilledStreamReclaimed(resetWithLingerZero = true)
+    }
+
+    @Test
+    fun `live silent raw-socket GET stream receiving SSE heartbeats survives indefinitely without requests`() {
+        HttpClient.newHttpClient().use { http ->
+            val initialized = init(http, "alpha-key")
+            assertEquals(200, initialized.statusCode())
+            val sessionId = initialized.headers().firstValue("Mcp-Session-Id").orElseThrow()
+            val socket = openRawGetStream("alpha-key", sessionId)
+            val seen = StringBuilder()
+            val reader = Thread {
+                runCatching {
+                    val buf = ByteArray(1024)
+                    val input = socket.getInputStream()
+                    while (!Thread.currentThread().isInterrupted) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        synchronized(seen) { seen.append(String(buf, 0, n, Charsets.UTF_8)) }
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+            try {
+                // Wait well past 2 * idle-timeout (350ms) with zero POST requests and no ping replies.
+                Thread.sleep(900)
+                val received = synchronized(seen) { seen.toString() }
+                assertTrue(received.contains(": keep-alive"), "Expected SSE comment heartbeat on open GET stream, got: $received")
+                // Session must still be alive in both binder and SDK.
+                val toolsResp = http.send(
+                    HttpRequest.newBuilder(URI("$baseUrl/mcp"))
+                        .timeout(Duration.ofSeconds(10))
+                        .header("Authorization", "Bearer alpha-key")
+                        .header("Accept", "application/json, text/event-stream")
+                        .header("Content-Type", "application/json")
+                        .header("Mcp-Session-Id", sessionId)
+                        .POST(HttpRequest.BodyPublishers.ofString("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}"""))
+                        .build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                )
+                assertEquals(200, toolsResp.statusCode())
+            } finally {
+                reader.interrupt()
+                runCatching { socket.close() }
+                runCatching { delete(http, "alpha-key", sessionId) }
+            }
         }
     }
 }

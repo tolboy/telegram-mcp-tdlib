@@ -156,7 +156,7 @@ class McpSessionPrincipalBinderTest {
         )
         assertNotNull(binder.reserve("a")).use { it.bind("streamed") }
         assertNotNull(binder.reserve("a")).use { it.bind("abandoned") }
-        assertTrue(binder.streamOpened("streamed"))
+        val handle = assertNotNull(binder.streamOpened("streamed"))
 
         now = 1_000
         assertEquals(1, binder.reclaimIdleSessions())
@@ -166,12 +166,42 @@ class McpSessionPrincipalBinderTest {
         assertEquals("Unknown MCP session", binder.decide("abandoned", "a"))
 
         // Closing the stream resets the idle clock to now (1_000).
-        binder.streamClosed("streamed")
+        binder.streamClosed(handle)
         now = 1_050
         assertEquals(0, binder.reclaimIdleSessions())
         now = 1_100
         assertEquals(1, binder.reclaimIdleSessions())
         assertEquals(listOf("abandoned", "streamed"), expired)
+    }
+
+    @Test fun `dead probed stream detected on second write does not refresh idle clock while live stream survives`() {
+        var now = 0L
+        var deadWrites = 0
+        val binder = McpSessionPrincipalBinder(
+            maxSessions = 2,
+            maxSessionsPerPrincipal = 2,
+            idleTimeout = Duration.ofNanos(100),
+            nanoTime = { now },
+        )
+        assertNotNull(binder.reserve("a")).use { it.bind("dead") }
+        assertNotNull(binder.reserve("a")).use { it.bind("live") }
+        // First write after FIN succeeds locally; second write sees RST and returns false.
+        assertNotNull(binder.streamOpened("dead") { ++deadWrites == 1 })
+        assertNotNull(binder.streamOpened("live") { true })
+
+        now = 30
+        assertEquals(0, binder.reclaimIdleSessions()) // write #1 succeeds on both; touched stays 0
+        now = 60
+        assertEquals(0, binder.reclaimIdleSessions()) // write #2 fails on dead (removed without touching), succeeds on live
+        now = 100
+        assertEquals(1, binder.reclaimIdleSessions()) // dead expires right at t=100 (original touched=0)
+        assertEquals("Unknown MCP session", binder.decide("dead", "a"))
+        assertNull(binder.decide("live", "a"))
+
+        // Live stream continues surviving indefinitely across sweeps.
+        now = 500
+        assertEquals(0, binder.reclaimIdleSessions())
+        assertEquals(1, binder.sessionCount("a"))
     }
 
     @Test fun `filter tracks servlet async SSE stream lifecycle and releases failed initialize reservations`() {
@@ -205,13 +235,16 @@ class McpSessionPrincipalBinderTest {
             isAsyncSupported = true
             addHeader(McpSessionPrincipalBinder.HEADER, "s1")
         }
+        val getRes = MockHttpServletResponse()
         lateinit var asyncContext: MockAsyncContext
-        filter.doFilter(getReq, MockHttpServletResponse()) { req, res ->
+        filter.doFilter(getReq, getRes) { req, res ->
+            (res as HttpServletResponse).contentType = "text/event-stream"
             asyncContext = req.startAsync(req, res) as MockAsyncContext
         }
         now = 500
         assertEquals(0, binder.reclaimIdleSessions())
         assertEquals(1, binder.sessionCount("a"))
+        assertTrue(getRes.contentAsString.contains(": keep-alive\n\n"))
 
         // Completing the async SSE stream allows idle reclamation after idleTimeout.
         asyncContext.complete()
@@ -247,9 +280,9 @@ class McpSessionPrincipalBinderTest {
     @Test fun `session properties validate bounds and initialize validator rejects missing protocolVersion`() {
         val defaults = McpSessionProperties()
         assertEquals(4_096, defaults.maxSessions)
-        assertEquals(32, defaults.maxPerPrincipal)
+        assertEquals(256, defaults.maxPerPrincipal)
         assertEquals(Duration.ofMinutes(30), defaults.idleTimeout)
-        assertEquals(Duration.ofMinutes(1), defaults.sweepInterval())
+        assertEquals(Duration.ofSeconds(30), defaults.sweepInterval())
         assertEquals(Duration.ofMillis(50), McpSessionProperties(idleTimeout = Duration.ofMillis(200)).sweepInterval())
 
         assertThrows<IllegalArgumentException> { McpSessionProperties(maxSessions = 0) }

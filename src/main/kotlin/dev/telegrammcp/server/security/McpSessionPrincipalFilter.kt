@@ -4,8 +4,10 @@ import jakarta.servlet.AsyncContext
 import jakarta.servlet.AsyncEvent
 import jakarta.servlet.AsyncListener
 import jakarta.servlet.FilterChain
+import jakarta.servlet.ServletOutputStream
 import jakarta.servlet.ServletRequest
 import jakarta.servlet.ServletResponse
+import jakarta.servlet.WriteListener
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletRequestWrapper
 import jakarta.servlet.http.HttpServletResponse
@@ -13,8 +15,12 @@ import jakarta.servlet.http.HttpServletResponseWrapper
 import org.springframework.security.authentication.AnonymousAuthenticationToken
 import org.springframework.security.core.context.SecurityContextHolder
 import org.springframework.web.filter.OncePerRequestFilter
+import java.io.IOException
 import java.time.Duration
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * Tracks HTTP MCP session ownership, global and per-principal capacity (including
@@ -34,9 +40,17 @@ class McpSessionPrincipalBinder(
         val principal: String,
         var touched: Long,
         var activeRequests: Int = 0,
-        var activeStreams: Int = 0,
+        val streams: LinkedHashSet<StreamHandle> = LinkedHashSet(),
         var expiring: Boolean = false,
     )
+
+    class StreamHandle internal constructor(
+        internal val sessionId: String,
+        internal val probe: (() -> Boolean)? = null,
+    ) {
+        internal var lastProbeTime: Long? = null
+        internal var probing: Boolean = false
+    }
 
     class Reservation internal constructor(
         private val binder: McpSessionPrincipalBinder,
@@ -75,7 +89,8 @@ class McpSessionPrincipalBinder(
             tryReserveLocked(principal)?.let { return it }
         }
         val needGlobal = synchronized(this) { owners.size + totalReservations >= maxSessions }
-        reclaimIdleSessions(principalFilter = if (needGlobal) null else principal)
+        // Never perform SSE socket probes on an HTTP request thread during reserve().
+        reclaimIdleSessions(principalFilter = if (needGlobal) null else principal, probeStreams = false)
         return synchronized(this) { tryReserveLocked(principal) }
     }
 
@@ -136,7 +151,7 @@ class McpSessionPrincipalBinder(
         if (sessionId.isBlank() || sessionId.length > MAX_ID_LENGTH) return "Invalid MCP session id"
         val needsEviction = synchronized(this) {
             val owner = owners[sessionId] ?: return "Unknown MCP session"
-            if (!owner.expiring && owner.activeRequests == 0 && owner.activeStreams == 0 &&
+            if (!owner.expiring && owner.activeRequests == 0 && owner.streams.isEmpty() &&
                 nanoTime() - owner.touched >= idleTimeoutNanos
             ) {
                 owner.expiring = true
@@ -170,18 +185,21 @@ class McpSessionPrincipalBinder(
     }
 
     @Synchronized
-    fun streamOpened(sessionId: String): Boolean {
-        val owner = owners[sessionId] ?: return false
-        owner.activeStreams++
+    fun streamOpened(sessionId: String, probe: (() -> Boolean)? = null): StreamHandle? {
+        val owner = owners[sessionId] ?: return null
+        val handle = StreamHandle(sessionId, probe)
+        owner.streams += handle
         owner.touched = nanoTime()
-        return true
+        return handle
     }
 
     @Synchronized
-    fun streamClosed(sessionId: String) {
-        val owner = owners[sessionId] ?: return
-        if (owner.activeStreams > 0) owner.activeStreams--
-        owner.touched = nanoTime()
+    fun streamClosed(handle: StreamHandle?, refreshTouch: Boolean = true) {
+        if (handle == null) return
+        val owner = owners[handle.sessionId] ?: return
+        if (owner.streams.remove(handle) && refreshTouch) {
+            owner.touched = nanoTime()
+        }
     }
 
     @Synchronized
@@ -195,22 +213,70 @@ class McpSessionPrincipalBinder(
      * [onSessionExpired] outside the lock so ownership and SDK state stay consistent
      * without blocking unrelated requests or risking stream-close deadlocks.
      *
+     * When [probeStreams] is true, probes open SSE streams outside the lock using
+     * their heartbeat probe so dead client sockets (FIN or RST) are detected even
+     * when the servlet container does not poll async sockets for read readiness.
      * On a full sweep ([principalFilter] == null), also invokes [onSessionActive]
-     * for sessions with an open stream so auxiliary state such as resource
-     * subscriptions stays fresh while the stream remains connected.
+     * for live streams so auxiliary state such as resource subscriptions stays fresh.
      */
-    fun reclaimIdleSessions(principalFilter: String? = null): Int {
-        val activeStreamIds = ArrayList<String>()
+    fun reclaimIdleSessions(principalFilter: String? = null, probeStreams: Boolean = true): Int {
+        val probeBatch = ArrayList<StreamHandle>()
+        val confirmedActiveSessionIds = LinkedHashSet<String>()
+        synchronized(this) {
+            for ((sessionId, owner) in owners) {
+                if (owner.expiring || owner.activeRequests > 0) continue
+                if (principalFilter != null && owner.principal != principalFilter) continue
+                for (handle in owner.streams) {
+                    if (probeStreams && handle.probe != null) {
+                        if (!handle.probing) {
+                            handle.probing = true
+                            probeBatch.add(handle)
+                        }
+                    } else if (principalFilter == null) {
+                        confirmedActiveSessionIds.add(sessionId)
+                    }
+                }
+            }
+        }
+
+        for (handle in probeBatch) {
+            val probeTime = nanoTime()
+            val alive = try {
+                handle.probe!!.invoke()
+            } catch (_: Exception) {
+                false
+            }
+            synchronized(this) {
+                handle.probing = false
+                val owner = owners[handle.sessionId]
+                if (owner != null && handle in owner.streams) {
+                    if (alive) {
+                        // The first write after a client TCP FIN can succeed locally
+                        // while eliciting RST; only advance `touched` to the prior
+                        // probe time once this subsequent probe also succeeds.
+                        val previous = handle.lastProbeTime
+                        if (previous != null && (previous - owner.touched) > 0L) {
+                            owner.touched = previous
+                        }
+                        handle.lastProbeTime = probeTime
+                        if (principalFilter == null) confirmedActiveSessionIds.add(handle.sessionId)
+                    } else {
+                        // Dead stream detected: drop without refreshing the idle clock.
+                        owner.streams.remove(handle)
+                    }
+                }
+            }
+        }
+
+        for (sessionId in confirmedActiveSessionIds) {
+            runCatching { onSessionActive(sessionId) }
+        }
+
         val candidates = ArrayList<String>()
         synchronized(this) {
             val now = nanoTime()
             for ((sessionId, owner) in owners) {
-                if (owner.expiring) continue
-                if (owner.activeStreams > 0) {
-                    if (principalFilter == null) activeStreamIds.add(sessionId)
-                    continue
-                }
-                if (owner.activeRequests > 0) continue
+                if (owner.expiring || owner.activeRequests > 0 || owner.streams.isNotEmpty()) continue
                 if (principalFilter != null && owner.principal != principalFilter) continue
                 if (now - owner.touched >= idleTimeoutNanos) {
                     owner.expiring = true
@@ -218,9 +284,7 @@ class McpSessionPrincipalBinder(
                 }
             }
         }
-        for (sessionId in activeStreamIds) {
-            runCatching { onSessionActive(sessionId) }
-        }
+
         var evicted = 0
         for (sessionId in candidates) {
             if (completeEviction(sessionId)) evicted++
@@ -277,7 +341,7 @@ class McpSessionPrincipalBinder(
     companion object {
         private const val MAX_ID_LENGTH = 128
         const val MAX_SESSIONS = 4_096
-        const val MAX_SESSIONS_PER_PRINCIPAL = 32
+        const val MAX_SESSIONS_PER_PRINCIPAL = 256
         val IDLE_TIMEOUT: Duration = Duration.ofMinutes(30)
         const val HEADER = "Mcp-Session-Id"
     }
@@ -314,8 +378,13 @@ class McpSessionPrincipalFilter(
                 return
             }
             try {
-                val trackedRequest = AsyncTrackingRequest(request, binder, session)
-                filterChain.doFilter(trackedRequest, response)
+                val sseResponse = if (request.method.equals("GET", ignoreCase = true)) {
+                    LockingSseResponse(response)
+                } else {
+                    null
+                }
+                val trackedRequest = AsyncTrackingRequest(request, binder, session, sseResponse)
+                filterChain.doFilter(trackedRequest, sseResponse ?: response)
                 // A rejected or failed DELETE must leave the live session protected.
                 if ((request.method.equals("DELETE", true) && response.status in 200..299) || response.status == 404) {
                     binder.forget(session, principal)
@@ -353,6 +422,7 @@ class McpSessionPrincipalFilter(
         request: HttpServletRequest,
         private val binder: McpSessionPrincipalBinder,
         private val sessionId: String,
+        private val sseResponse: LockingSseResponse?,
     ) : HttpServletRequestWrapper(request) {
         private val tracked = AtomicBoolean(false)
 
@@ -364,26 +434,139 @@ class McpSessionPrincipalFilter(
         private fun trackAsync(context: AsyncContext): AsyncContext {
             if (tracked.compareAndSet(false, true)) {
                 val closed = AtomicBoolean(false)
-                val listener = object : AsyncListener {
-                    private fun release() {
-                        if (closed.compareAndSet(false, true)) binder.streamClosed(sessionId)
+                val handleRef = AtomicReference<McpSessionPrincipalBinder.StreamHandle?>()
+                val probe: (() -> Boolean)? = sseResponse?.let { sse ->
+                    {
+                        val alive = sse.sendHeartbeat()
+                        if (!alive) {
+                            // Prevent AsyncListener.onComplete from refreshing the idle clock
+                            // for a peer that already disconnected.
+                            closed.set(true)
+                            runCatching { context.complete() }
+                        }
+                        alive
                     }
-                    override fun onComplete(event: AsyncEvent) = release()
-                    override fun onTimeout(event: AsyncEvent) = release()
-                    override fun onError(event: AsyncEvent) = release()
+                }
+                val listener = object : AsyncListener {
+                    private fun release(refreshTouch: Boolean) {
+                        sseResponse?.markClosed()
+                        if (closed.compareAndSet(false, true)) {
+                            binder.streamClosed(handleRef.get(), refreshTouch = refreshTouch)
+                        }
+                    }
+                    override fun onComplete(event: AsyncEvent) = release(refreshTouch = true)
+                    override fun onTimeout(event: AsyncEvent) = release(refreshTouch = false)
+                    override fun onError(event: AsyncEvent) = release(refreshTouch = false)
                     override fun onStartAsync(event: AsyncEvent) {
                         event.asyncContext?.addListener(this)
                     }
                 }
-                binder.streamOpened(sessionId)
+                val handle = binder.streamOpened(sessionId, probe)
+                handleRef.set(handle)
                 try {
                     context.addListener(listener)
                 } catch (failure: Throwable) {
-                    if (closed.compareAndSet(false, true)) binder.streamClosed(sessionId)
+                    sseResponse?.markClosed()
+                    if (closed.compareAndSet(false, true)) {
+                        binder.streamClosed(handle, refreshTouch = false)
+                    }
                     throw failure
                 }
             }
             return context
         }
+    }
+
+    /**
+     * Serializes SSE writes from the MCP transport with server-side SSE comment
+     * heartbeats (`: keep-alive\n\n`) so heartbeat probes never interleave with
+     * JSON-RPC event frames.
+     */
+    private class LockingSseResponse(
+        response: HttpServletResponse,
+    ) : HttpServletResponseWrapper(response) {
+        private val lock = ReentrantLock()
+        private var wrappedStream: LockingSseOutputStream? = null
+        @Volatile private var broken = false
+
+        override fun getOutputStream(): ServletOutputStream = lock.withLock {
+            wrappedStream ?: LockingSseOutputStream(super.getOutputStream(), lock) { broken }.also {
+                wrappedStream = it
+            }
+        }
+
+        fun sendHeartbeat(): Boolean {
+            if (broken) return false
+            if (status !in 200..299) return true
+            val type = contentType ?: getHeader("Content-Type")
+            if (type == null || !type.startsWith("text/event-stream", ignoreCase = true)) return true
+            return lock.withLock {
+                if (broken) return@withLock false
+                try {
+                    val stream = wrappedStream ?: LockingSseOutputStream(super.getOutputStream(), lock) { broken }.also {
+                        wrappedStream = it
+                    }
+                    stream.writeRawLocked(HEARTBEAT_BYTES)
+                    true
+                } catch (_: IOException) {
+                    broken = true
+                    false
+                } catch (_: IllegalStateException) {
+                    broken = true
+                    false
+                }
+            }
+        }
+
+        fun markClosed() {
+            lock.withLock { broken = true }
+        }
+    }
+
+    private class LockingSseOutputStream(
+        private val delegate: ServletOutputStream,
+        private val lock: ReentrantLock,
+        private val isBroken: () -> Boolean,
+    ) : ServletOutputStream() {
+        override fun write(b: Int) = lock.withLock {
+            if (isBroken()) throw IOException("SSE stream closed")
+            delegate.write(b)
+        }
+
+        override fun write(b: ByteArray) = lock.withLock {
+            if (isBroken()) throw IOException("SSE stream closed")
+            delegate.write(b)
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) = lock.withLock {
+            if (isBroken()) throw IOException("SSE stream closed")
+            delegate.write(b, off, len)
+        }
+
+        override fun flush() {
+            lock.withLock {
+                if (isBroken()) return
+                delegate.flush()
+            }
+        }
+
+        override fun close() = lock.withLock {
+            delegate.close()
+        }
+
+        override fun isReady(): Boolean = !isBroken() && delegate.isReady
+
+        override fun setWriteListener(writeListener: WriteListener?) {
+            delegate.setWriteListener(writeListener)
+        }
+
+        internal fun writeRawLocked(bytes: ByteArray) {
+            delegate.write(bytes)
+            delegate.flush()
+        }
+    }
+
+    companion object {
+        private val HEARTBEAT_BYTES = ": keep-alive\n\n".toByteArray(Charsets.US_ASCII)
     }
 }

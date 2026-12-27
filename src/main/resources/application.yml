@@ -194,7 +194,7 @@ mcp:
   # idle-timeout and release ownership, SDK, and subscription state together.
   sessions:
     max-sessions: ${MCP_MAX_SESSIONS:4096}
-    max-per-principal: ${MCP_MAX_SESSIONS_PER_PRINCIPAL:32}
+    max-per-principal: ${MCP_MAX_SESSIONS_PER_PRINCIPAL:256}
     idle-timeout: ${MCP_SESSION_IDLE_TIMEOUT:30m}
   security:
     mode: ${MCP_AUTH_MODE:api-key}

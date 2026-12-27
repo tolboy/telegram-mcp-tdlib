@@ -98,13 +98,15 @@ changes are dropped with one warning until the backlog drains.
   `DELETE /mcp` (`spring.ai.mcp.server.streamable-http.disallow-delete` is
   `false` by default). Subscriptions are forgotten on a successful `DELETE`,
   when the transport answers 404 for the session, and when an idle session
-  expires. Streamless sessions expire after `mcp.sessions.idle-timeout`
-  (default 30 minutes), releasing ownership, the SDK session, and any
-  subscriptions together; sessions holding an open GET SSE stream stay alive
-  and keep their subscriptions refreshed while the stream remains connected.
-  Session capacity is capped both globally (`mcp.sessions.max-sessions`,
-  default 4,096) and per authenticated principal
-  (`mcp.sessions.max-per-principal`, default 32, including in-flight
+  expires. A client without an open GET stream gets `404` after 30 idle
+  minutes (`mcp.sessions.idle-timeout`) and must initialize again; expiry
+  releases ownership, the SDK session, and any subscriptions together.
+  Sessions holding a live GET SSE stream stay alive and keep their
+  subscriptions refreshed while the stream remains connected; open GET streams
+  are probed with SSE comment heartbeats (`: keep-alive`) so disconnected
+  clients are detected and reclaimed. Session capacity is capped both globally
+  (`mcp.sessions.max-sessions`, default 4,096) and per authenticated principal
+  (`mcp.sessions.max-per-principal`, default 256, including in-flight
   initializations), and at most 4,096 sessions hold subscriptions. Requests
   for an unknown session are answered 404 (and a foreign session 403) by the
   session-principal filter before they reach subscription tracking.

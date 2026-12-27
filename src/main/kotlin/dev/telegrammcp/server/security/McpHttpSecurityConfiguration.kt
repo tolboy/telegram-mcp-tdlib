@@ -95,7 +95,7 @@ data class McpSessionProperties(
         const val MAX_SESSIONS_CEILING = 65_536
         val MAX_IDLE_TIMEOUT: Duration = Duration.ofHours(24)
         val MIN_SWEEP_INTERVAL: Duration = Duration.ofMillis(25)
-        val MAX_SWEEP_INTERVAL: Duration = Duration.ofMinutes(1)
+        val MAX_SWEEP_INTERVAL: Duration = Duration.ofSeconds(30)
     }
 }
 
