@@ -844,14 +844,19 @@ class TelegramAuthOrchestratorHotSwapTest {
     fun `application shutdown does not leave auth state stuck in loggingOut when logout already confirmed`() {
         val authorization = authorizationHandler()
         val built = builtClient()
-        val logOutDispatched = CountDownLatch(1)
+        val logOutHandlerAttached = CountDownLatch(1)
         val factoryClosed = CountDownLatch(1)
-        val logOutFuture = CompletableFuture<TdApi.Ok>()
-
-        every { built.client.sendUnsafe(any<TdApi.LogOut>()) } answers {
-            logOutDispatched.countDown()
-            logOutFuture
+        val logOutFuture = object : CompletableFuture<TdApi.Ok>() {
+            override fun whenComplete(
+                action: java.util.function.BiConsumer<in TdApi.Ok, in Throwable>,
+            ): CompletableFuture<TdApi.Ok> {
+                val chained = super.whenComplete(action)
+                logOutHandlerAttached.countDown()
+                return chained
+            }
         }
+
+        every { built.client.sendUnsafe(any<TdApi.LogOut>()) } returns logOutFuture
         every { built.factory.close() } answers { factoryClosed.countDown() }
 
         orchestrator.acceptBuiltClient(0, built)
@@ -860,7 +865,7 @@ class TelegramAuthOrchestratorHotSwapTest {
         val caller = Executors.newSingleThreadExecutor()
         try {
             val logoutFuture = caller.submit<TelegramAuthOrchestrator.LogoutOutcome> { orchestrator.logout() }
-            assertTrue(logOutDispatched.await(3, TimeUnit.SECONDS))
+            assertTrue(logOutHandlerAttached.await(3, TimeUnit.SECONDS))
 
             // Confirm logout right as shutdown runs: neither the HTTP caller nor authStateHolder
             // should remain stuck in LoggingOut.
