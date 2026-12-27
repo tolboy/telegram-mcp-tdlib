@@ -6,18 +6,31 @@ import ch.qos.logback.classic.spi.ILoggingEvent
 import ch.qos.logback.core.read.ListAppender
 import com.fasterxml.jackson.databind.node.ObjectNode
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
+import dev.telegrammcp.server.client.McpCallCancellation
 import dev.telegrammcp.server.client.TelegramAccountContext
 import dev.telegrammcp.server.client.TelegramAccountRegistry
 import dev.telegrammcp.server.client.TelegramClientService
+import dev.telegrammcp.server.client.ToolCallDeadline
 import dev.telegrammcp.server.config.AntiSpamProperties
 import dev.telegrammcp.server.config.AntiSpamProperties.RuleProps
 import dev.telegrammcp.server.config.ServerModeProperties
 import dev.telegrammcp.server.exception.AntiSpamException
+import dev.telegrammcp.server.exception.FileSecurityException
+import dev.telegrammcp.server.exception.InvalidToolInputException
 import dev.telegrammcp.server.exception.SendOutcomeUnknownException
 import dev.telegrammcp.server.exception.TelegramApiException
+import dev.telegrammcp.server.exception.TelegramTimeoutException
 import dev.telegrammcp.server.model.ParseMode
+import dev.telegrammcp.server.model.ScheduledMessage
 import dev.telegrammcp.server.model.TelegramMessage
 import dev.telegrammcp.server.tool.executeChecked
+import dev.telegrammcp.server.tool.media.SendAlbumTool
+import dev.telegrammcp.server.tool.media.SendFileTool
+import dev.telegrammcp.server.tool.message.CreatePollTool
+import dev.telegrammcp.server.tool.message.ForwardMessageTool
+import dev.telegrammcp.server.tool.message.ReplyToMessageTool
+import dev.telegrammcp.server.tool.message.ScheduleMessageTool
+import dev.telegrammcp.server.tool.message.SendLocationTool
 import dev.telegrammcp.server.tool.message.SendMessageTool
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import io.mockk.every
@@ -45,7 +58,10 @@ import java.time.ZoneId
 import java.time.ZoneOffset
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -200,7 +216,7 @@ class AntiSpamGlobalDailySendCapTest {
 
     @Test
     fun `mixed outgoing tools share the cap while non-send write tools are not counted`() {
-        val guard = newGuard(cap = 12)
+        val guard = newGuard(cap = 13)
 
         guard.check("send_message", mapOf("chat_id" to 1L, "text" to "m1"))
         guard.check("reply_to_message", mapOf("chat_id" to 2L, "message_id" to 1, "text" to "m2"))
@@ -213,9 +229,12 @@ class AntiSpamGlobalDailySendCapTest {
         guard.check("create_poll", mapOf("chat_id" to 9L, "question" to "q", "options" to listOf("a", "b")))
         guard.check("schedule_message", mapOf("chat_id" to 10L, "text" to "later", "send_at" to 9_999_999))
         guard.check("forward_message", mapOf("from_chat_id" to 1L, "to_chat_id" to 11L, "message_ids" to listOf(1)))
-        guard.check("send_album", mapOf("chat_id" to 12L, "items" to listOf(mapOf("file_path" to "a.jpg"))))
+        guard.check(
+            "send_album",
+            mapOf("chat_id" to 12L, "items" to listOf(mapOf("file_path" to "a.jpg"), mapOf("file_path" to "b.jpg"))),
+        )
 
-        // 13th outgoing message via any send tool is rejected.
+        // 14th outgoing message via any send tool is rejected.
         assertThrows<AntiSpamException> {
             guard.check("send_message", mapOf("chat_id" to 13L, "text" to "overflow"))
         }
@@ -509,6 +528,329 @@ class AntiSpamGlobalDailySendCapTest {
             assertTrue(capEx.message.contains("account-wide daily send cap"))
             // Username resolved through injected EntityResolverService.
             verify(exactly = 1) { client.resolveUsername("spring_chat") }
+        }
+    }
+
+    @Test
+    fun `slow storage on one account never blocks a hash-colliding account or idle sweep`() {
+        // "c0" and "an" are valid lowercase account labels with identical String.hashCode() (3117),
+        // forcing the same ConcurrentHashMap bin.
+        assertEquals("c0".hashCode(), "an".hashCode())
+        val registry = TelegramAccountRegistry().also {
+            it.register(TelegramAccountRegistry.AccountHandle("c0", mockk<TelegramClientService>(relaxed = true)))
+            it.register(TelegramAccountRegistry.AccountHandle("an", mockk<TelegramClientService>(relaxed = true)))
+        }
+        val context = TelegramAccountContext(registry)
+        val guard = newGuard(cap = 5, accountContext = context)
+        val slowAccountFile = AntiSpamDailySendStore(fakePaths()).stateFileFor("c0")
+
+        val enteredWrite = CountDownLatch(1)
+        val releaseWrite = CountDownLatch(1)
+        val pool = Executors.newFixedThreadPool(2)
+        mockkObject(DurableFiles)
+        try {
+            every { DurableFiles.write(any(), any()) } answers {
+                val path = firstArg<Path>()
+                if (path == slowAccountFile) {
+                    enteredWrite.countDown()
+                    assertTrue(releaseWrite.await(10, TimeUnit.SECONDS))
+                }
+                callOriginal()
+            }
+
+            val slowFuture = pool.submit {
+                context.withAccount("c0") {
+                    guard.check("send_message", mapOf("chat_id" to 1L, "text" to "slow"))
+                }
+            }
+            assertTrue(enteredWrite.await(5, TimeUnit.SECONDS))
+
+            // Unrelated account "an" (same CHM hash bin) and evictIdle() must complete immediately while "c0" is stuck.
+            val fastDone = CountDownLatch(1)
+            val fastFuture = pool.submit {
+                context.withAccount("an") {
+                    guard.check("send_message", mapOf("chat_id" to 2L, "text" to "fast"))
+                }
+                guard.evictIdle()
+                fastDone.countDown()
+            }
+            assertTrue(
+                fastDone.await(2, TimeUnit.SECONDS),
+                "Unrelated account in the same map bin was blocked by slow disk I/O on another account",
+            )
+            fastFuture.get(2, TimeUnit.SECONDS)
+
+            releaseWrite.countDown()
+            slowFuture.get(5, TimeUnit.SECONDS)
+        } finally {
+            releaseWrite.countDown()
+            pool.shutdownNow()
+            unmockkObject(DurableFiles)
+        }
+    }
+
+    @Test
+    fun `waiting on account admission lock honors tool deadline and MCP cancellation`() {
+        val registry = TelegramAccountRegistry().also {
+            it.register(TelegramAccountRegistry.AccountHandle("work", mockk<TelegramClientService>(relaxed = true)))
+        }
+        val context = TelegramAccountContext(registry)
+        val guard = newGuard(cap = 5, accountContext = context)
+
+        val enteredWrite = CountDownLatch(1)
+        val releaseWrite = CountDownLatch(1)
+        val pool = Executors.newFixedThreadPool(3)
+        mockkObject(DurableFiles)
+        try {
+            every { DurableFiles.write(any(), any()) } answers {
+                enteredWrite.countDown()
+                assertTrue(releaseWrite.await(10, TimeUnit.SECONDS))
+                callOriginal()
+            }
+
+            val holderFuture = pool.submit {
+                context.withAccount("work") {
+                    guard.check("send_message", mapOf("chat_id" to 1L, "text" to "holder"))
+                }
+            }
+            assertTrue(enteredWrite.await(5, TimeUnit.SECONDS))
+
+            // 1. Caller waiting on the same account with a short ToolCallDeadline must fail fast with TOOL_DEADLINE.
+            val deadlineError = AtomicReference<Throwable?>()
+            val deadlineFuture = pool.submit {
+                context.withAccount("work") {
+                    ToolCallDeadline.run(Duration.ofMillis(120)) {
+                        try {
+                            guard.check("send_message", mapOf("chat_id" to 2L, "text" to "deadline-waiter"))
+                        } catch (error: Throwable) {
+                            deadlineError.set(error)
+                        }
+                    }
+                }
+            }
+            deadlineFuture.get(3, TimeUnit.SECONDS)
+            val timeout = deadlineError.get() as? TelegramTimeoutException
+            assertTrue(timeout != null, "Expected TelegramTimeoutException on deadline expiry, got: ${deadlineError.get()}")
+            assertEquals(TelegramTimeoutException.Reason.TOOL_DEADLINE, timeout.reason)
+            assertFalse(timeout.requestSent)
+
+            // 2. Caller waiting on the same account must abort promptly on MCP cancellation.
+            val cancelError = AtomicReference<Throwable?>()
+            val cancelStarted = CountDownLatch(1)
+            val cancelKey = "anti-spam-cancel-test"
+            val cancelFuture = pool.submit {
+                McpCallCancellation.bind(cancelKey)
+                try {
+                    context.withAccount("work") {
+                        cancelStarted.countDown()
+                        try {
+                            guard.check("send_message", mapOf("chat_id" to 3L, "text" to "cancel-waiter"))
+                        } catch (error: Throwable) {
+                            cancelError.set(error)
+                        }
+                    }
+                } finally {
+                    McpCallCancellation.unbind()
+                }
+            }
+            assertTrue(cancelStarted.await(5, TimeUnit.SECONDS))
+            McpCallCancellation.cancel(cancelKey)
+            cancelFuture.get(3, TimeUnit.SECONDS)
+            val cancelled = cancelError.get() as? TelegramTimeoutException
+            assertTrue(cancelled != null, "Expected TelegramTimeoutException on cancellation, got: ${cancelError.get()}")
+            assertEquals(TelegramTimeoutException.Reason.LOCAL_CANCEL, cancelled.reason)
+            assertFalse(cancelled.requestSent)
+
+            releaseWrite.countDown()
+            holderFuture.get(5, TimeUnit.SECONDS)
+        } finally {
+            releaseWrite.countDown()
+            pool.shutdownNow()
+            unmockkObject(DurableFiles)
+        }
+    }
+
+    @Test
+    fun `window timestamp and UTC day are read after store lock wait and timeout leaves buckets intact`() {
+        val clock = MutableClock(Instant.parse("2026-12-26T23:59:59Z"))
+        val guard = newGuard(
+            cap = 5,
+            clock = clock,
+            rules = mapOf(
+                "send_message" to RuleProps(maxOps = 1, maxOpsExternal = 1, windowMs = 1_000L, windowMsExternal = 1_000L, keyField = "chat_id"),
+            ),
+        )
+
+        // Seed chat 77 at 23:59:59Z -> occupies 1/1 in its 1s window.
+        guard.check("send_message", mapOf("chat_id" to 77L, "text" to "seed"))
+
+        // Simulate waiting 2s on store.lock across UTC midnight (to 2026-12-27T00:00:01Z) for chat 88.
+        val advanced = AtomicBoolean(false)
+        mockkObject(DurableFiles)
+        try {
+            every { DurableFiles.locked(any(), any<() -> Any>()) } answers {
+                if (advanced.compareAndSet(false, true)) {
+                    clock.advance(Duration.ofSeconds(2))
+                }
+                callOriginal()
+            }
+            every { DurableFiles.lockedPrepared(any(), any<() -> Any>()) } answers {
+                if (advanced.compareAndSet(false, true)) {
+                    clock.advance(Duration.ofSeconds(2))
+                }
+                callOriginal()
+            }
+            guard.check("send_message", mapOf("chat_id" to 88L, "text" to "after-wait"))
+        } finally {
+            unmockkObject(DurableFiles)
+        }
+
+        // The persisted record must use the post-wait UTC date (2026-12-27, count=1 after rollover).
+        val stateFile = AntiSpamDailySendStore(fakePaths()).stateFileFor("default")
+        val node = mapper.readTree(Files.readString(stateFile)) as ObjectNode
+        assertEquals("2026-12-27", node["date"].asText())
+        assertEquals(1L, node["count"].asLong())
+
+        // And the window timestamp for chat 88 must be 00:00:01Z (post-wait), so an immediate second call hits maxOps=1!
+        assertThrows<AntiSpamException>("Post-wait timestamp must still enforce the 1s sliding window") {
+            guard.check("send_message", mapOf("chat_id" to 88L, "text" to "second-immediate"))
+        }
+
+        // Now verify a deadline exception while waiting on store.lock does NOT mutate/prune existing buckets.
+        val windowsBeforeTimeout = guard.trackedWindowCount()
+        assertEquals(2, windowsBeforeTimeout)
+        mockkObject(DurableFiles)
+        try {
+            val deadlineEx = TelegramTimeoutException(
+                "state-store", TelegramTimeoutException.Reason.TOOL_DEADLINE,
+                requestSent = false, retryable = true, waitedMillis = 50,
+            )
+            every { DurableFiles.locked(any(), any<() -> Any>()) } throws deadlineEx
+            every { DurableFiles.lockedPrepared(any(), any<() -> Any>()) } throws deadlineEx
+            assertThrows<TelegramTimeoutException> {
+                guard.check("send_message", mapOf("chat_id" to 99L, "text" to "timed-out"))
+            }
+        } finally {
+            unmockkObject(DurableFiles)
+        }
+        assertEquals(windowsBeforeTimeout, guard.trackedWindowCount())
+        // Chat 88's active window is still intact after the timeout on chat 99.
+        assertThrows<AntiSpamException> {
+            guard.check("send_message", mapOf("chat_id" to 88L, "text" to "still-rate-limited"))
+        }
+    }
+
+    @Test
+    fun `read-only and confirmation checks on send tools still run before any Telegram lookup`() {
+        val client = mockk<TelegramClientService>()
+        val resolver = EntityResolverService(client)
+        val guard = newGuard(cap = 5)
+        val readOnlyGuard = OperationGuardService(ServerModeProperties(readOnly = true), guard)
+        val guardrails = mockk<GuardrailService>(relaxed = true)
+        val audit = mockk<AuditService>(relaxed = true)
+        val metrics = SimpleMeterRegistry()
+        val exchange = mockk<McpSyncServerExchange>(relaxed = true)
+
+        val sendTool = SendMessageTool(
+            client, resolver, guardrails, readOnlyGuard, audit, mapper, metrics,
+            SendOperationService(mockk { every { currentAccount() } returns "default" }, fakePaths(), mapper),
+        )
+        val forwardTool = ForwardMessageTool(client, resolver, guardrails, readOnlyGuard, audit, mapper, metrics)
+        val scheduleTool = ScheduleMessageTool(client, resolver, guardrails, readOnlyGuard, audit, mapper, metrics)
+        val pollTool = CreatePollTool(client, resolver, guardrails, readOnlyGuard, audit, mapper, metrics)
+
+        assertTrue(sendTool.executeChecked(exchange, mapOf("chat_id" to "@never_lookup", "text" to "hi")).isError)
+        assertTrue(forwardTool.executeChecked(exchange, mapOf("from_chat_id" to "@src_chat", "to_chat_id" to "@dst_chat", "message_ids" to listOf(1))).isError)
+        assertTrue(scheduleTool.executeChecked(exchange, mapOf("chat_id" to "@never_lookup", "text" to "hi", "send_at" to Instant.now().plusSeconds(600).epochSecond)).isError)
+        assertTrue(pollTool.executeChecked(exchange, mapOf("chat_id" to "@never_lookup", "question" to "Q?", "options" to listOf("A", "B"))).isError)
+
+        verify(exactly = 0) { client.resolveUsername(any()) }
+        verify(exactly = 0) { client.resolvePhone(any()) }
+        verify(exactly = 0) { client.resolveSelfChat() }
+    }
+
+    @Test
+    fun `malformed unkeyed and keyed calls across send tools charge neither daily cap nor windows`() {
+        val client = mockk<TelegramClientService>()
+        val registry = TelegramAccountRegistry().also {
+            it.register(TelegramAccountRegistry.AccountHandle("work", client))
+        }
+        val accountContext = TelegramAccountContext(registry)
+        val resolver = EntityResolverService(client, accountContext)
+        val clock = MutableClock(Instant.parse("2026-12-26T12:00:00Z"))
+        val guard = newGuard(
+            cap = 2,
+            clock = clock,
+            accountContext = accountContext,
+            rules = mapOf(
+                "forward_message" to RuleProps(maxOps = 1, maxOpsExternal = 1, windowMs = 60_000L, windowMsExternal = 60_000L, keyField = "to_chat_id"),
+                "send_album" to RuleProps(maxOps = 1, maxOpsExternal = 1, windowMs = 60_000L, windowMsExternal = 60_000L, keyField = "chat_id"),
+                "send_message" to RuleProps(maxOps = 1, maxOpsExternal = 1, windowMs = 60_000L, windowMsExternal = 60_000L, keyField = "chat_id"),
+                "reply_to_message" to RuleProps(maxOps = 1, maxOpsExternal = 1, windowMs = 60_000L, windowMsExternal = 60_000L, keyField = "chat_id"),
+                "schedule_message" to RuleProps(maxOps = 1, maxOpsExternal = 1, windowMs = 60_000L, windowMsExternal = 60_000L, keyField = "chat_id"),
+                "send_file" to RuleProps(maxOps = 1, maxOpsExternal = 1, windowMs = 60_000L, windowMsExternal = 60_000L, keyField = "chat_id"),
+                "send_location" to RuleProps(maxOps = 1, maxOpsExternal = 1, windowMs = 60_000L, windowMsExternal = 60_000L, keyField = "chat_id"),
+                "create_poll" to RuleProps(maxOps = 1, maxOpsExternal = 1, windowMs = 60_000L, windowMsExternal = 60_000L, keyField = "chat_id"),
+            ),
+        )
+        val opGuard = OperationGuardService(ServerModeProperties(readOnly = false), guard)
+        val guardrails = mockk<GuardrailService>(relaxed = true)
+        val audit = mockk<AuditService>(relaxed = true)
+        val metrics = SimpleMeterRegistry()
+        val sendOps = SendOperationService(accountContext, fakePaths(), mapper)
+        val files = mockk<FileSecurityService>()
+        every { files.validateForUpload(any()) } throws FileSecurityException("outside allowed roots")
+
+        val forwardTool = ForwardMessageTool(client, resolver, guardrails, opGuard, audit, mapper, metrics, sendOps)
+        val albumTool = SendAlbumTool(client, resolver, guardrails, files, opGuard, audit, mapper, metrics, sendOps)
+        val sendTool = SendMessageTool(client, resolver, guardrails, opGuard, audit, mapper, metrics, sendOps)
+        val replyTool = ReplyToMessageTool(client, resolver, guardrails, opGuard, audit, mapper, metrics, sendOps)
+        val scheduleTool = ScheduleMessageTool(client, resolver, guardrails, opGuard, audit, mapper, metrics, sendOps)
+        val fileTool = SendFileTool(client, resolver, guardrails, files, opGuard, audit, mapper, metrics, sendOps)
+        val locationTool = SendLocationTool(client, resolver, guardrails, opGuard, audit, mapper, metrics, sendOps)
+        val pollTool = CreatePollTool(client, resolver, guardrails, opGuard, audit, mapper, metrics)
+        val exchange = mockk<McpSyncServerExchange>(relaxed = true)
+
+        val okMsg = TelegramMessage(1, 42L, "chat", "me", text = "ok", date = clock.instant())
+        every { client.forwardMessages(1L, 42L, listOf(10L)) } returns listOf(okMsg)
+        every { client.sendMessage(42L, "real", ParseMode.PLAIN, null, null) } returns okMsg
+
+        accountContext.withAccount("work") {
+            // Malformed unkeyed AND keyed calls across send tools:
+            assertTrue(forwardTool.executeChecked(exchange, mapOf("from_chat_id" to 1, "to_chat_id" to 42, "message_ids" to List(1000) { 0 })).isError)
+            assertTrue(forwardTool.executeChecked(exchange, mapOf("from_chat_id" to 1, "to_chat_id" to 42, "message_ids" to emptyList<Int>())).isError)
+            assertTrue(forwardTool.executeChecked(exchange, mapOf("from_chat_id" to 1, "to_chat_id" to 42, "message_ids" to listOf(1, 1))).isError)
+            assertTrue(albumTool.executeChecked(exchange, mapOf("chat_id" to 42, "items" to List(1000) { mapOf("file_path" to "/a.jpg", "type" to "photo") })).isError)
+            assertTrue(albumTool.executeChecked(exchange, mapOf("chat_id" to 42, "items" to listOf(mapOf("file_path" to "/a.jpg", "type" to "photo")))).isError)
+            assertTrue(sendTool.executeChecked(exchange, mapOf("chat_id" to 42, "text" to "   ")).isError)
+            assertTrue(sendTool.executeChecked(exchange, mapOf("chat_id" to 42, "text" to "x".repeat(4097))).isError)
+            assertTrue(sendTool.executeChecked(exchange, mapOf("chat_id" to 42, "text" to "hi", "parse_mode" to "xml")).isError)
+            assertTrue(replyTool.executeChecked(exchange, mapOf("chat_id" to 42, "message_id" to 5, "text" to "  ")).isError)
+            assertTrue(scheduleTool.executeChecked(exchange, mapOf("chat_id" to 42, "text" to "hi", "send_at" to 1)).isError)
+            assertTrue(scheduleTool.executeChecked(exchange, mapOf("chat_id" to 42, "text" to "hi", "send_at" to 1, "idempotency_key" to "past-new-key")).isError)
+            assertTrue(fileTool.executeChecked(exchange, mapOf("chat_id" to 42, "file_path" to "/etc/passwd")).isError)
+            assertTrue(locationTool.executeChecked(exchange, mapOf("chat_id" to 42, "latitude" to 91, "longitude" to 0)).isError)
+            assertTrue(pollTool.executeChecked(exchange, mapOf("chat_id" to 42, "question" to "Q?", "options" to listOf("only-one"))).isError)
+
+            // Zero windows and zero daily-cap files should have been created by any malformed call!
+            assertEquals(0, guard.trackedWindowCount(), "Malformed calls must not charge sliding windows")
+            assertFalse(
+                Files.exists(AntiSpamDailySendStore(fakePaths()).stateFileFor("work")),
+                "Malformed calls must not charge or create the persisted daily cap",
+            )
+
+            // Direct guard calls with invalid forward_message / send_album sizes must also reject without charging.
+            assertThrows<InvalidToolInputException> {
+                guard.check("forward_message", mapOf("from_chat_id" to 1, "to_chat_id" to 42, "message_ids" to List(1000) { 0 }))
+            }
+            assertThrows<InvalidToolInputException> {
+                guard.check("send_album", mapOf("chat_id" to 42, "items" to listOf(mapOf("file_path" to "/a.jpg"))))
+            }
+            assertEquals(0, guard.trackedWindowCount())
+
+            // Both valid sends (1 forward + 1 message = cap of 2) now succeed cleanly!
+            assertFalse(forwardTool.executeChecked(exchange, mapOf("from_chat_id" to 1, "to_chat_id" to 42, "message_ids" to listOf(10))).isError)
+            assertFalse(sendTool.executeChecked(exchange, mapOf("chat_id" to 42, "text" to "real")).isError)
         }
     }
 

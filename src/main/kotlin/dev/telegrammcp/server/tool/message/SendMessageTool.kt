@@ -131,14 +131,12 @@ class SendMessageTool(
         failureMessage = "Failed to send message",
         auditService = auditService,
     ) {
+            operationGuardService.checkPolicy(TOOL_NAME, arguments)
             val key = if (arguments.containsKey("idempotency_key")) {
-                arguments["idempotency_key"] as? String ?: throw InvalidToolInputException("idempotency_key must be a string")
+                (arguments["idempotency_key"] as? String
+                    ?: throw InvalidToolInputException("idempotency_key must be a string"))
+                    .also(SendOperationJournal::validateKey)
             } else null
-            if (key == null) operationGuardService.checkPermission(TOOL_NAME, arguments)
-            else {
-                operationGuardService.checkPolicy(TOOL_NAME, arguments)
-                SendOperationJournal.validateKey(key)
-            }
 
             val chatId = resolveChatId(arguments)
             val text = extractText(arguments)
@@ -155,6 +153,7 @@ class SendMessageTool(
             guardrailService.validateChatAccess(chatId)
 
             if (key == null) {
+                operationGuardService.checkPermission(TOOL_NAME, arguments)
                 telegramClient.sendMessage(chatId, text, parseMode, replyMarkup, messageThreadId)
             } else {
                 sendOperations.send(

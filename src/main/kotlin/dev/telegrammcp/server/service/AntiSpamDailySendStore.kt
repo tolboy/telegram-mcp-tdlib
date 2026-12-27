@@ -10,7 +10,11 @@ import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.security.MessageDigest
+import java.time.Clock
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneOffset
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Durable per-account daily outgoing-message counter stored under the
@@ -28,6 +32,7 @@ internal class AntiSpamDailySendStore(
     private val paths: PlatformPaths,
 ) {
     private val mapper: ObjectMapper = jacksonObjectMapper()
+    private val preparedDirectories = ConcurrentHashMap.newKeySet<Path>()
 
     internal val rootDirectory: Path
         get() = paths.applicationDataDirectory.resolve(DIRECTORY_NAME)
@@ -36,16 +41,23 @@ internal class AntiSpamDailySendStore(
         accountDirectory(account).resolve(STATE_FILE_NAME)
 
     internal sealed interface ConsumeResult {
-        data class Admitted(val newCount: Long) : ConsumeResult
-        data class Rejected(val currentCount: Long, val remaining: Long) : ConsumeResult
+        val timestamp: Instant
+
+        data class Admitted(val newCount: Long, override val timestamp: Instant) : ConsumeResult
+        data class Rejected(
+            val currentCount: Long,
+            val remaining: Long,
+            override val timestamp: Instant,
+        ) : ConsumeResult
     }
 
     /**
-     * Atomically reads the account's persisted count for [today], checks
-     * whether adding [cost] stays within [cap], and durably writes the updated
-     * count before returning [ConsumeResult.Admitted].
+     * Acquires the per-account file lock, reads the current UTC time from
+     * [clock] AFTER waiting on the lock, verifies the persisted count for that
+     * UTC day stays within [cap] when adding [cost], and durably writes the
+     * updated count before returning [ConsumeResult.Admitted].
      */
-    fun tryConsume(account: String, today: LocalDate, cost: Int, cap: Int): ConsumeResult {
+    fun tryConsume(account: String, clock: Clock, cost: Int, cap: Int): ConsumeResult {
         require(cost > 0) { "Message cost must be positive" }
         require(cap > 0) { "Global daily send cap must be positive" }
 
@@ -54,11 +66,11 @@ internal class AntiSpamDailySendStore(
         val stateFile = accountDir.resolve(STATE_FILE_NAME)
 
         return try {
-            ensureRegularDirectoryIfExists(root)
-            DurableFiles.privateDirectory(root)
-            ensureRegularDirectoryIfExists(accountDir)
+            prepareAccountDirectory(root, accountDir)
 
-            DurableFiles.locked(accountDir) {
+            DurableFiles.lockedPrepared(accountDir) {
+                val nowInstant = clock.instant()
+                val today = nowInstant.atOffset(ZoneOffset.UTC).toLocalDate()
                 val stored = readState(stateFile)
                 val current = when {
                     stored == null -> 0L
@@ -74,11 +86,11 @@ internal class AntiSpamDailySendStore(
                 val costLong = cost.toLong()
                 if (current >= capLong || costLong > capLong - current) {
                     val remaining = (capLong - current).coerceAtLeast(0L)
-                    ConsumeResult.Rejected(currentCount = current, remaining = remaining)
+                    ConsumeResult.Rejected(currentCount = current, remaining = remaining, timestamp = nowInstant)
                 } else {
                     val updated = current + costLong
                     writeState(stateFile, DailySendRecord(date = today, count = updated))
-                    ConsumeResult.Admitted(newCount = updated)
+                    ConsumeResult.Admitted(newCount = updated, timestamp = nowInstant)
                 }
             }
         } catch (error: DailySendStoreException) {
@@ -93,6 +105,20 @@ internal class AntiSpamDailySendStore(
                 error,
             )
         }
+    }
+
+    private fun prepareAccountDirectory(root: Path, accountDir: Path) {
+        ensureRegularDirectoryIfExists(root)
+        ensureRegularDirectoryIfExists(accountDir)
+        if (accountDir in preparedDirectories && Files.isDirectory(accountDir, NOFOLLOW_LINKS)) {
+            return
+        }
+        DurableFiles.privateDirectory(root)
+        DurableFiles.privateDirectory(accountDir)
+        if (preparedDirectories.size >= MAX_PREPARED_CACHE_SIZE) {
+            preparedDirectories.clear()
+        }
+        preparedDirectories.add(accountDir)
     }
 
     private fun readState(file: Path): DailySendRecord? {
@@ -176,6 +202,7 @@ internal class AntiSpamDailySendStore(
         const val DIRECTORY_NAME = "anti-spam-daily-sends"
         private const val STATE_FILE_NAME = "daily-send-count.json"
         private const val MAX_STATE_FILE_BYTES = 256L
+        private const val MAX_PREPARED_CACHE_SIZE = 1_024
         private val ALLOWED_KEYS = setOf("date", "count")
 
         internal fun accountDigest(account: String): String =

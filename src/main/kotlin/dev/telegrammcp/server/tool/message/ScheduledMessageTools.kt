@@ -87,17 +87,21 @@ class ScheduleMessageTool(
             val repeatPeriod = ScheduledMessageInputs.repeatPeriod(arguments)
             val silent = ScheduledMessageInputs.optionalBoolean(arguments, "disable_notification")
             val parseMode = ToolInputParsers.parseMode(arguments)
-            dev.telegrammcp.server.tool.RecoverableSend.execute(sendOperations, operationGuardService, TOOL_NAME,
-                arguments, chatId, listOf(text, sendAt, repeatPeriod, silent, parseMode.name), scheduled = true) {
-                // Replay remains possible after the originally requested time has passed.
-                ScheduledMessageInputs.futureEpochSeconds(arguments, "send_at")
+            dev.telegrammcp.server.tool.RecoverableSend.execute(
+                sendOperations, operationGuardService, TOOL_NAME,
+                arguments, chatId, listOf(text, sendAt, repeatPeriod, silent, parseMode.name),
+                scheduled = true,
+                // Replay remains possible after the originally requested time has passed;
+                // new sends (keyed and unkeyed) validate future send_at before charging quota.
+                validateBeforeCharge = { ScheduledMessageInputs.futureEpochSeconds(arguments, "send_at") },
+            ) {
                 telegramClient.scheduleMessage(
-                chatId = chatId,
-                text = text,
-                sendAtEpochSeconds = sendAt,
-                repeatPeriodSeconds = repeatPeriod,
-                disableNotification = silent,
-                parseMode = parseMode,
+                    chatId = chatId,
+                    text = text,
+                    sendAtEpochSeconds = sendAt,
+                    repeatPeriodSeconds = repeatPeriod,
+                    disableNotification = silent,
+                    parseMode = parseMode,
                 )
             }
         }
