@@ -1,5 +1,9 @@
 package dev.telegrammcp.server.service
 
+import ch.qos.logback.classic.Level
+import ch.qos.logback.classic.Logger
+import ch.qos.logback.classic.spi.ILoggingEvent
+import ch.qos.logback.core.read.ListAppender
 import com.fasterxml.jackson.databind.node.ObjectNode
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import dev.telegrammcp.server.client.TelegramAccountContext
@@ -26,6 +30,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertDoesNotThrow
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
+import org.slf4j.LoggerFactory
 import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.boot.test.context.runner.ApplicationContextRunner
 import org.springframework.context.annotation.Bean
@@ -105,6 +110,49 @@ class AntiSpamGlobalDailySendCapTest {
             AntiSpamProperties(globalDailySendCap = -1, overridesFile = null)
         }
         assertTrue(ex.message.orEmpty().contains("global-daily-send-cap"))
+    }
+
+    @Test
+    fun `disabled guard with positive globalDailySendCap logs one startup warning and stays inactive`() {
+        val logger = LoggerFactory.getLogger(AntiSpamGuardService::class.java) as Logger
+        val appender = ListAppender<ILoggingEvent>().apply { start() }
+        logger.addAppender(appender)
+        try {
+            val disabledWithCap = AntiSpamProperties(enabled = false, globalDailySendCap = 5, overridesFile = null)
+            val guard = AntiSpamGuardService(
+                props = disabledWithCap,
+                meterRegistry = SimpleMeterRegistry(),
+                policy = AntiSpamPolicyService(disabledWithCap),
+                platformPaths = fakePaths(),
+            )
+            repeat(10) { i ->
+                assertDoesNotThrow {
+                    guard.check("send_message", mapOf("chat_id" to (100L + i), "text" to "msg-$i"))
+                }
+            }
+            assertFalse(Files.exists(tempDir.resolve(AntiSpamDailySendStore.DIRECTORY_NAME)))
+
+            val warnings = appender.list.filter { it.level == Level.WARN }
+            assertEquals(1, warnings.size, "Expected exactly one startup WARN, got: ${warnings.map { it.formattedMessage }}")
+            val message = warnings.single().formattedMessage
+            assertTrue(message.contains("anti-spam.enabled=false"), message)
+            assertTrue(message.contains("global-daily-send-cap=5"), message)
+
+            // No warning when cap is 0 or when the guard is enabled.
+            appender.list.clear()
+            val disabledNoCap = AntiSpamProperties(enabled = false, globalDailySendCap = 0, overridesFile = null)
+            AntiSpamGuardService(disabledNoCap, SimpleMeterRegistry(), AntiSpamPolicyService(disabledNoCap))
+            val enabledWithCap = AntiSpamProperties(enabled = true, globalDailySendCap = 5, overridesFile = null)
+            AntiSpamGuardService(
+                enabledWithCap,
+                SimpleMeterRegistry(),
+                AntiSpamPolicyService(enabledWithCap),
+                platformPaths = fakePaths(),
+            )
+            assertTrue(appender.list.none { it.level == Level.WARN })
+        } finally {
+            logger.detachAppender(appender)
+        }
     }
 
     @Test

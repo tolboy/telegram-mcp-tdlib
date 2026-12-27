@@ -51,19 +51,30 @@ class AntiSpamGuardService @Autowired constructor(
     private val platformPaths: PlatformPaths? = null,
 ) {
 
+    private val log = StructuredLogger.forClass<AntiSpamGuardService>()
+
     private var clock: Clock = Clock.systemUTC()
     private var maxActiveWindowsPerTool: Int = DEFAULT_MAX_ACTIVE_WINDOWS_PER_TOOL
     private var maxActiveDedupPerTool: Int = DEFAULT_MAX_ACTIVE_DEDUP_PER_TOOL
     private var maxTrackedToolsPerAccount: Int = DEFAULT_MAX_TRACKED_TOOLS_PER_ACCOUNT
     private var sweepIntervalMs: Long = DEFAULT_SWEEP_INTERVAL_MS
 
-    private val dailySendStore: AntiSpamDailySendStore? = if (props.globalDailySendCap > 0) {
+    private val dailySendStore: AntiSpamDailySendStore? = if (props.enabled && props.globalDailySendCap > 0) {
         val paths = requireNotNull(platformPaths) {
             "PlatformPaths is required when anti-spam.global-daily-send-cap is enabled"
         }
         AntiSpamDailySendStore(paths)
     } else {
         null
+    }
+
+    init {
+        if (!props.enabled && props.globalDailySendCap > 0) {
+            log.warn(
+                "Anti-spam guard is disabled (anti-spam.enabled=false), so anti-spam.global-daily-send-cap={} is inactive",
+                props.globalDailySendCap,
+            )
+        }
     }
 
     internal constructor(
@@ -85,8 +96,6 @@ class AntiSpamGuardService @Autowired constructor(
         this.maxTrackedToolsPerAccount = maxTrackedToolsPerAccount
         this.sweepIntervalMs = sweepIntervalMs
     }
-
-    private val log = StructuredLogger.forClass<AntiSpamGuardService>()
 
     /** Built-in rules — overridable from configuration via [AntiSpamProperties.rules]. */
     private val builtInRules: Map<String, RuleProps> = mapOf(
