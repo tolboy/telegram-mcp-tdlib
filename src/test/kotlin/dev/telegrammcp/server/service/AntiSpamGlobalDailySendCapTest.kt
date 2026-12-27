@@ -1,0 +1,480 @@
+package dev.telegrammcp.server.service
+
+import com.fasterxml.jackson.databind.node.ObjectNode
+import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
+import dev.telegrammcp.server.client.TelegramAccountContext
+import dev.telegrammcp.server.client.TelegramAccountRegistry
+import dev.telegrammcp.server.client.TelegramClientService
+import dev.telegrammcp.server.config.AntiSpamProperties
+import dev.telegrammcp.server.config.AntiSpamProperties.RuleProps
+import dev.telegrammcp.server.config.ServerModeProperties
+import dev.telegrammcp.server.exception.AntiSpamException
+import dev.telegrammcp.server.exception.SendOutcomeUnknownException
+import dev.telegrammcp.server.exception.TelegramApiException
+import dev.telegrammcp.server.model.ParseMode
+import dev.telegrammcp.server.model.TelegramMessage
+import dev.telegrammcp.server.tool.executeChecked
+import dev.telegrammcp.server.tool.message.SendMessageTool
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry
+import io.mockk.every
+import io.mockk.mockk
+import io.mockk.mockkObject
+import io.mockk.unmockkObject
+import io.mockk.verify
+import io.modelcontextprotocol.server.McpSyncServerExchange
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertDoesNotThrow
+import org.junit.jupiter.api.assertThrows
+import org.junit.jupiter.api.io.TempDir
+import org.springframework.boot.context.properties.EnableConfigurationProperties
+import org.springframework.boot.test.context.runner.ApplicationContextRunner
+import org.springframework.context.annotation.Bean
+import org.springframework.context.annotation.Configuration
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.Path
+import java.time.Clock
+import java.time.Duration
+import java.time.Instant
+import java.time.ZoneId
+import java.time.ZoneOffset
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class AntiSpamGlobalDailySendCapTest {
+
+    @TempDir
+    lateinit var tempDir: Path
+
+    private val mapper = jacksonObjectMapper().findAndRegisterModules()
+
+    private fun fakePaths(root: Path = tempDir): PlatformPaths = mockk {
+        every { applicationDataDirectory } returns root
+    }
+
+    private fun newGuard(
+        cap: Int,
+        clock: Clock = MutableClock(Instant.parse("2026-12-26T18:30:00Z")),
+        internalChatIds: List<Long> = emptyList(),
+        rules: Map<String, RuleProps> = emptyMap(),
+        accountContext: TelegramAccountContext? = null,
+        root: Path = tempDir,
+        policyOut: ((AntiSpamPolicyService) -> Unit)? = null,
+    ): AntiSpamGuardService {
+        val props = AntiSpamProperties(
+            enabled = true,
+            internalChatIds = internalChatIds,
+            globalDailySendCap = cap,
+            rules = rules,
+            overridesFile = null,
+        )
+        val policy = AntiSpamPolicyService(props)
+        policyOut?.invoke(policy)
+        return AntiSpamGuardService(
+            props = props,
+            meterRegistry = SimpleMeterRegistry(),
+            policy = policy,
+            accountContext = accountContext,
+            entityResolver = null,
+            platformPaths = fakePaths(root),
+            clock = clock,
+        )
+    }
+
+    @Test
+    fun `cap is off by default and creates no state directory or file`() {
+        val props = AntiSpamProperties(overridesFile = null)
+        assertEquals(0, props.globalDailySendCap)
+
+        val guard = newGuard(cap = 0)
+        repeat(20) { i ->
+            guard.check("send_message", mapOf("chat_id" to (1000L + i), "text" to "msg-$i"))
+        }
+
+        val storeDir = tempDir.resolve(AntiSpamDailySendStore.DIRECTORY_NAME)
+        assertFalse(Files.exists(storeDir), "cap=0 must not create any store directory or file")
+    }
+
+    @Test
+    fun `negative globalDailySendCap is rejected at startup`() {
+        val ex = assertThrows<IllegalArgumentException> {
+            AntiSpamProperties(globalDailySendCap = -1, overridesFile = null)
+        }
+        assertTrue(ex.message.orEmpty().contains("global-daily-send-cap"))
+    }
+
+    @Test
+    fun `sends across many external and internal chats hit the cap with retry-after to next UTC midnight`() {
+        // 2026-12-26T23:55:00Z -> 5 minutes (300_000 ms) until 2026-12-27T00:00:00Z.
+        val clock = MutableClock(Instant.parse("2026-12-26T23:55:00Z"))
+        val guard = newGuard(cap = 5, clock = clock, internalChatIds = listOf(99L))
+
+        // 3 sends to distinct external chats + 2 sends to internal chat = 5.
+        guard.check("send_message", mapOf("chat_id" to 101L, "text" to "e1"))
+        guard.check("send_message", mapOf("chat_id" to 102L, "text" to "e2"))
+        guard.check("send_message", mapOf("chat_id" to 103L, "text" to "e3"))
+        guard.check("send_message", mapOf("chat_id" to 99L, "text" to "i1"))
+        guard.check("send_message", mapOf("chat_id" to 99L, "text" to "i2"))
+
+        // Next send to an external chat is blocked.
+        val extEx = assertThrows<AntiSpamException> {
+            guard.check("send_message", mapOf("chat_id" to 104L, "text" to "e4"))
+        }
+        assertTrue(extEx.message.contains("account-wide daily send cap"))
+        assertEquals(300_000L, extEx.retryAfterMs)
+
+        // Internal chat is ALSO blocked by the account-wide cap.
+        val intEx = assertThrows<AntiSpamException> {
+            guard.check("send_message", mapOf("chat_id" to 99L, "text" to "i3"))
+        }
+        assertTrue(intEx.message.contains("account-wide daily send cap"))
+        assertEquals(300_000L, intEx.retryAfterMs)
+
+        // Server's own notifier bypass stays exempt.
+        assertDoesNotThrow {
+            guard.withBypass {
+                guard.check("send_message", mapOf("chat_id" to 99L, "text" to "anti-spam digest"))
+            }
+        }
+
+        // Verify persisted JSON contains strictly date and count.
+        val stateFile = AntiSpamDailySendStore(fakePaths()).stateFileFor("default")
+        assertTrue(Files.isRegularFile(stateFile))
+        val node = mapper.readTree(Files.readString(stateFile)) as ObjectNode
+        assertEquals(setOf("date", "count"), node.fieldNames().asSequence().toSet())
+        assertEquals("2026-12-26", node["date"].asText())
+        assertEquals(5L, node["count"].asLong())
+    }
+
+    @Test
+    fun `mixed outgoing tools share the cap while non-send write tools are not counted`() {
+        val guard = newGuard(cap = 12)
+
+        guard.check("send_message", mapOf("chat_id" to 1L, "text" to "m1"))
+        guard.check("reply_to_message", mapOf("chat_id" to 2L, "message_id" to 1, "text" to "m2"))
+        guard.check("send_file", mapOf("chat_id" to 3L, "file_path" to "a.txt"))
+        guard.check("send_voice", mapOf("chat_id" to 4L, "file_path" to "a.ogg"))
+        guard.check("send_sticker", mapOf("chat_id" to 5L, "file_path" to "a.webp"))
+        guard.check("send_location", mapOf("chat_id" to 6L, "latitude" to 0.0, "longitude" to 0.0))
+        guard.check("send_venue", mapOf("chat_id" to 7L, "title" to "t", "address" to "a"))
+        guard.check("send_contact", mapOf("chat_id" to 8L, "phone_number" to "+15551234567", "first_name" to "A"))
+        guard.check("create_poll", mapOf("chat_id" to 9L, "question" to "q", "options" to listOf("a", "b")))
+        guard.check("schedule_message", mapOf("chat_id" to 10L, "text" to "later", "send_at" to 9_999_999))
+        guard.check("forward_message", mapOf("from_chat_id" to 1L, "to_chat_id" to 11L, "message_ids" to listOf(1)))
+        guard.check("send_album", mapOf("chat_id" to 12L, "items" to listOf(mapOf("file_path" to "a.jpg"))))
+
+        // 13th outgoing message via any send tool is rejected.
+        assertThrows<AntiSpamException> {
+            guard.check("send_message", mapOf("chat_id" to 13L, "text" to "overflow"))
+        }
+
+        // Non-send write tools are NOT counted and continue to work.
+        assertDoesNotThrow {
+            guard.check("edit_message", mapOf("chat_id" to 1L, "message_id" to 1, "text" to "edited"))
+            guard.check("send_reaction", mapOf("chat_id" to 1L, "message_id" to 1, "emoji" to "👍"))
+            guard.check("remove_reaction", mapOf("chat_id" to 1L, "message_id" to 1, "emoji" to "👍"))
+            guard.check("save_draft", mapOf("chat_id" to 1L, "text" to "draft"))
+            guard.check("clear_draft", mapOf("chat_id" to 1L))
+            guard.check("send_chat_action", mapOf("chat_id" to 1L, "action" to "typing"))
+            guard.check("reschedule_message", mapOf("chat_id" to 10L, "message_id" to 1, "send_at" to 9_999_999))
+            guard.check("cancel_scheduled_message", mapOf("chat_id" to 10L, "message_id" to 1))
+        }
+    }
+
+    @Test
+    fun `forwarding N messages or sending an N-item album costs N and rejects whole call when insufficient`() {
+        val guard = newGuard(cap = 5)
+
+        // Forward 3 messages -> count = 3 (remaining = 2).
+        guard.check("forward_message", mapOf("from_chat_id" to 1L, "to_chat_id" to 2L, "message_ids" to listOf(10, 11, 12)))
+
+        // Album of 3 items requires 3 > remaining 2 -> whole call rejected, nothing charged.
+        val albumEx = assertThrows<AntiSpamException> {
+            guard.check(
+                "send_album",
+                mapOf("chat_id" to 3L, "items" to listOf(mapOf("a" to 1), mapOf("a" to 2), mapOf("a" to 3))),
+            )
+        }
+        assertTrue(albumEx.message.contains("account-wide daily send cap"))
+        assertTrue(albumEx.message.contains("3 messages"))
+        assertTrue(albumEx.message.contains("2 remaining"))
+
+        // Forward of 4 messages also rejected, nothing charged.
+        assertThrows<AntiSpamException> {
+            guard.check("forward_message", mapOf("from_chat_id" to 1L, "to_chat_id" to 4L, "message_ids" to listOf(1, 2, 3, 4)))
+        }
+
+        // Remaining allowance is still 2 -> 2-item album succeeds (count = 5).
+        assertDoesNotThrow {
+            guard.check(
+                "send_album",
+                mapOf("chat_id" to 3L, "items" to listOf(mapOf("a" to 1), mapOf("a" to 2))),
+            )
+        }
+
+        // Next 1-message send is rejected.
+        assertThrows<AntiSpamException> {
+            guard.check("send_message", mapOf("chat_id" to 5L, "text" to "one-too-many"))
+        }
+    }
+
+    @Test
+    fun `runtime overrides cannot raise or disable the account-wide daily cap`() {
+        lateinit var policy: AntiSpamPolicyService
+        val guard = newGuard(cap = 2) { policy = it }
+        policy.setOverride("send_message", RuleProps(maxOps = 60, maxOpsExternal = 60, dailyMax = 500, exempt = true))
+
+        guard.check("send_message", mapOf("chat_id" to 1L, "text" to "one"))
+        guard.check("send_message", mapOf("chat_id" to 2L, "text" to "two"))
+        assertThrows<AntiSpamException> {
+            guard.check("send_message", mapOf("chat_id" to 3L, "text" to "three"))
+        }
+    }
+
+    @Test
+    fun `two accounts have isolated account-wide caps and separate persisted state`() {
+        val registry = TelegramAccountRegistry().also {
+            it.register(TelegramAccountRegistry.AccountHandle("work", mockk<TelegramClientService>(relaxed = true)))
+            it.register(TelegramAccountRegistry.AccountHandle("personal", mockk<TelegramClientService>(relaxed = true)))
+        }
+        val context = TelegramAccountContext(registry)
+        val guard = newGuard(cap = 2, accountContext = context)
+
+        context.withAccount("work") {
+            guard.check("send_message", mapOf("chat_id" to 10L, "text" to "w1"))
+            guard.check("send_message", mapOf("chat_id" to 11L, "text" to "w2"))
+            assertThrows<AntiSpamException> {
+                guard.check("send_message", mapOf("chat_id" to 12L, "text" to "w3"))
+            }
+        }
+
+        context.withAccount("personal") {
+            assertDoesNotThrow {
+                guard.check("send_message", mapOf("chat_id" to 10L, "text" to "p1"))
+                guard.check("send_message", mapOf("chat_id" to 11L, "text" to "p2"))
+            }
+            assertThrows<AntiSpamException> {
+                guard.check("send_message", mapOf("chat_id" to 12L, "text" to "p3"))
+            }
+        }
+    }
+
+    @Test
+    fun `persisted daily count survives restart and resets on UTC day rollover`() {
+        val clock = MutableClock(Instant.parse("2026-12-26T23:50:00Z"))
+        val beforeRestart = newGuard(cap = 3, clock = clock)
+        beforeRestart.check("send_message", mapOf("chat_id" to 1L, "text" to "a"))
+        beforeRestart.check("send_message", mapOf("chat_id" to 2L, "text" to "b"))
+
+        // Simulate server restart with a brand-new AntiSpamGuardService instance.
+        val afterRestart = newGuard(cap = 3, clock = clock)
+        assertDoesNotThrow {
+            afterRestart.check("send_message", mapOf("chat_id" to 3L, "text" to "c"))
+        }
+        assertThrows<AntiSpamException> {
+            afterRestart.check("send_message", mapOf("chat_id" to 4L, "text" to "d"))
+        }
+
+        // Advance past UTC midnight -> count rolls over cleanly to 0 for the new day.
+        clock.advance(Duration.ofMinutes(15))
+        assertDoesNotThrow {
+            afterRestart.check("send_message", mapOf("chat_id" to 4L, "text" to "new-day-1"))
+            afterRestart.check("send_message", mapOf("chat_id" to 5L, "text" to "new-day-2"))
+            afterRestart.check("send_message", mapOf("chat_id" to 6L, "text" to "new-day-3"))
+        }
+        assertThrows<AntiSpamException> {
+            afterRestart.check("send_message", mapOf("chat_id" to 7L, "text" to "new-day-4"))
+        }
+    }
+
+    @Test
+    fun `corrupt state and save failures reject sends instead of resetting to zero`() {
+        val clock = MutableClock(Instant.parse("2026-12-26T12:00:00Z"))
+        val guard = newGuard(cap = 5, clock = clock)
+        guard.check("send_message", mapOf("chat_id" to 1L, "text" to "initial"))
+
+        val stateFile = AntiSpamDailySendStore(fakePaths()).stateFileFor("default")
+        val corruptPayloads = listOf(
+            "{not-json",
+            "",
+            """{"date":"2026-12-26"}""",
+            """{"date":"2026-12-26","count":-1}""",
+            """{"date":"2026-12-26","count":1,"extra":true}""",
+            """{"date":"2099-01-01","count":1}""",
+        )
+        for (payload in corruptPayloads) {
+            Files.writeString(stateFile, payload)
+            val ex = assertThrows<AntiSpamException>("expected rejection for payload: $payload") {
+                guard.check("send_message", mapOf("chat_id" to 2L, "text" to "blocked-$payload"))
+            }
+            assertTrue(ex.message.contains("account-wide daily send cap state"))
+            assertEquals(null, ex.retryAfterMs)
+        }
+
+        // Restore valid state (count = 1), then simulate disk write failure -> must reject and NOT consume window quota.
+        Files.writeString(stateFile, """{"date":"2026-12-26","count":1}""")
+        val strictGuard = newGuard(
+            cap = 5,
+            clock = clock,
+            rules = mapOf("send_message" to RuleProps(maxOps = 1, maxOpsExternal = 1, windowMs = 60_000L, keyField = "chat_id")),
+        )
+        mockkObject(DurableFiles)
+        try {
+            every { DurableFiles.write(any(), any()) } throws IOException("disk full")
+            val ex = assertThrows<AntiSpamException> {
+                strictGuard.check("send_message", mapOf("chat_id" to 42L, "text" to "save-fail"))
+            }
+            assertTrue(ex.message.contains("account-wide daily send cap state"))
+        } finally {
+            unmockkObject(DurableFiles)
+        }
+
+        // After disk recovers, chat 42's 1/min window must still be available (failed save consumed no quota).
+        assertDoesNotThrow {
+            strictGuard.check("send_message", mapOf("chat_id" to 42L, "text" to "after-recovery"))
+        }
+    }
+
+    @Test
+    fun `concurrent sends racing at the account-wide cap admit exactly the cap`() {
+        val guard = newGuard(cap = 7)
+        val threads = 24
+        val ready = CountDownLatch(threads)
+        val start = CountDownLatch(1)
+        val admitted = AtomicInteger(0)
+        val rejected = AtomicInteger(0)
+        val pool = Executors.newFixedThreadPool(threads)
+        try {
+            val futures = (0 until threads).map { i ->
+                pool.submit {
+                    ready.countDown()
+                    start.await()
+                    try {
+                        guard.check("send_message", mapOf("chat_id" to (5000L + i), "text" to "concurrent-$i"))
+                        admitted.incrementAndGet()
+                    } catch (_: AntiSpamException) {
+                        rejected.incrementAndGet()
+                    }
+                }
+            }
+            ready.await()
+            start.countDown()
+            futures.forEach { it.get() }
+        } finally {
+            pool.shutdownNow()
+        }
+        assertEquals(7, admitted.get())
+        assertEquals(threads - 7, rejected.get())
+
+        val stateFile = AntiSpamDailySendStore(fakePaths()).stateFileFor("default")
+        val node = mapper.readTree(Files.readString(stateFile)) as ObjectNode
+        assertEquals(7L, node["count"].asLong())
+    }
+
+    @Test
+    fun `keyed send replay does not charge the cap and failed or unknown sends stay charged`() {
+        val client = mockk<TelegramClientService>()
+        val registry = TelegramAccountRegistry().also {
+            it.register(TelegramAccountRegistry.AccountHandle("work", client))
+        }
+        val accountContext = TelegramAccountContext(registry)
+        val resolver = EntityResolverService(client, accountContext)
+        val clock = MutableClock(Instant.parse("2026-12-26T15:00:00Z"))
+        val guard = newGuard(cap = 3, clock = clock, accountContext = accountContext)
+        val opGuard = OperationGuardService(ServerModeProperties(readOnly = false), guard)
+        val sendOps = SendOperationService(accountContext, fakePaths(), mapper)
+        val tool = SendMessageTool(
+            client, resolver, mockk(relaxed = true), opGuard, mockk(relaxed = true), mapper, SimpleMeterRegistry(), sendOps,
+        )
+        val exchange = mockk<McpSyncServerExchange>(relaxed = true)
+
+        every { client.sendMessage(10L, "ok", ParseMode.PLAIN, null, null) } returns
+            TelegramMessage(1, 10L, "chat", "me", text = "ok", date = clock.instant())
+        every { client.sendMessage(20L, "unknown", ParseMode.PLAIN, null, null) } throws
+            SendOutcomeUnknownException(20L, cause = java.util.concurrent.TimeoutException())
+        every { client.sendMessage(30L, "failed", ParseMode.PLAIN, null, null) } throws
+            TelegramApiException(500, "INTERNAL")
+
+        accountContext.withAccount("work") {
+            // 1. Keyed send succeeds (count = 1); replaying it 5 times charges nothing.
+            val args1 = mapOf<String, Any>("chat_id" to 10, "text" to "ok", "idempotency_key" to "k1")
+            assertFalse(tool.executeChecked(exchange, args1).isError)
+            repeat(5) {
+                val replay = tool.executeChecked(exchange, args1)
+                assertFalse(replay.isError)
+            }
+
+            // 2. Admitted send whose outcome is UNKNOWN stays charged (count = 2); replaying UNKNOWN charges nothing.
+            val args2 = mapOf<String, Any>("chat_id" to 20, "text" to "unknown", "idempotency_key" to "k2")
+            assertTrue(tool.executeChecked(exchange, args2).isError)
+            assertFalse(tool.executeChecked(exchange, args2).isError) // returns UNKNOWN receipt
+
+            // 3. Admitted send that fails after admission stays charged (count = 3, no refund).
+            assertTrue(tool.executeChecked(exchange, mapOf("chat_id" to 30, "text" to "failed")).isError)
+
+            // 4. Cap (3) is now exhausted -> 4th distinct send is blocked before calling Telegram!
+            val blocked = tool.executeChecked(exchange, mapOf("chat_id" to 40, "text" to "fourth"))
+            assertTrue(blocked.isError)
+            verify(exactly = 0) { client.sendMessage(40L, any(), any(), any(), any()) }
+        }
+    }
+
+    @Test
+    fun `spring startup rejects negative cap and wires EntityResolverService and PlatformPaths when enabled`() {
+        val failingRunner = ApplicationContextRunner()
+            .withUserConfiguration(TestAntiSpamConfig::class.java)
+            .withPropertyValues(
+                "anti-spam.global-daily-send-cap=-1",
+                "anti-spam.overrides-file=",
+            )
+        failingRunner.run { context ->
+            assertTrue(context.startupFailure != null, "Negative global-daily-send-cap must fail Spring startup")
+        }
+
+        val client = mockk<TelegramClientService>()
+        every { client.resolveUsername("spring_chat") } returns 777L
+        val wiringRunner = ApplicationContextRunner()
+            .withUserConfiguration(TestAntiSpamConfig::class.java)
+            .withBean(TelegramClientService::class.java, { client })
+            .withBean(PlatformPaths::class.java, { fakePaths() })
+            .withBean(io.micrometer.core.instrument.MeterRegistry::class.java, { SimpleMeterRegistry() })
+            .withBean(EntityResolverService::class.java)
+            .withBean(AntiSpamPolicyService::class.java)
+            .withBean(AntiSpamGuardService::class.java)
+            .withPropertyValues(
+                "anti-spam.global-daily-send-cap=2",
+                "anti-spam.overrides-file=",
+            )
+        wiringRunner.run { context ->
+            assertEquals(null, context.startupFailure)
+            val guard = context.getBean(AntiSpamGuardService::class.java)
+            guard.check("send_message", mapOf("chat_id" to "@spring_chat", "text" to "one"))
+            guard.check("send_message", mapOf("chat_id" to 777, "text" to "two"))
+            // Third call hits global cap = 2, proving PlatformPaths was injected.
+            val capEx = assertThrows<AntiSpamException> {
+                guard.check("send_message", mapOf("chat_id" to 888, "text" to "three"))
+            }
+            assertTrue(capEx.message.contains("account-wide daily send cap"))
+            // Username resolved through injected EntityResolverService.
+            verify(exactly = 1) { client.resolveUsername("spring_chat") }
+        }
+    }
+
+    @Configuration
+    @EnableConfigurationProperties(AntiSpamProperties::class)
+    open class TestAntiSpamConfig
+
+    private class MutableClock(private var current: Instant) : Clock() {
+        fun advance(duration: Duration) {
+            current = current.plus(duration)
+        }
+
+        override fun getZone(): ZoneId = ZoneOffset.UTC
+        override fun withZone(zone: ZoneId): Clock = this
+        override fun instant(): Instant = current
+    }
+}

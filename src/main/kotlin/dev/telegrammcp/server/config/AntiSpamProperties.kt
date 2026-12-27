@@ -30,6 +30,12 @@ data class AntiSpamProperties(
     /** Chat IDs treated as the privileged admin context (looser limits). */
     val internalChatIds: List<Long> = emptyList(),
 
+    /**
+     * Account-wide daily cap on outgoing messages across all chats (internal and
+     * external). `0` disables the cap; negative values are rejected at startup.
+     */
+    val globalDailySendCap: Int = 0,
+
     /** Rule used for any tool that has neither a built-in nor configured rule. */
     val defaultRule: RuleProps = RuleProps(maxOps = 60, windowMs = 60_000L),
 
@@ -55,6 +61,12 @@ data class AntiSpamProperties(
      */
     val overridesFile: String? = "anti-spam-overrides.json",
 ) {
+    init {
+        require(globalDailySendCap >= 0) {
+            "anti-spam.global-daily-send-cap must be >= 0 (0 disables the cap), got $globalDailySendCap"
+        }
+    }
+
     data class RuleProps(
         /** Max operations within [windowMs] (per `keyField` if set, else global). */
         val maxOps: Int = 60,

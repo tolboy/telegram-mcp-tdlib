@@ -1,5 +1,6 @@
 package dev.telegrammcp.server.security
 
+import dev.telegrammcp.server.service.AntiSpamGuardService
 import dev.telegrammcp.server.service.OperationGuardService
 import org.junit.jupiter.api.Test
 import java.nio.file.Files
@@ -57,6 +58,31 @@ class WriteToolGuardCoverageTest {
             stalePolicyEntries.isEmpty(),
             "WRITE_TOOLS entries without a matching TOOL_NAME constant " +
                 "(renamed or removed tool leaves policy unenforced): ${stalePolicyEntries.sorted()}",
+        )
+    }
+
+    @Test
+    fun `every write tool is explicitly classified for the account-wide daily send cap`() {
+        val sendTools = AntiSpamGuardService.GLOBAL_DAILY_SEND_TOOLS
+        val nonSendTools = AntiSpamGuardService.NON_SEND_WRITE_TOOLS
+
+        val overlap = sendTools intersect nonSendTools
+        assertTrue(
+            overlap.isEmpty(),
+            "Write tools listed in both GLOBAL_DAILY_SEND_TOOLS and NON_SEND_WRITE_TOOLS: ${overlap.sorted()}",
+        )
+
+        val unclassified = OperationGuardService.WRITE_TOOLS - (sendTools + nonSendTools)
+        assertTrue(
+            unclassified.isEmpty(),
+            "New write tool(s) must be explicitly classified in AntiSpamGuardService.GLOBAL_DAILY_SEND_TOOLS " +
+                "or NON_SEND_WRITE_TOOLS: ${unclassified.sorted()}",
+        )
+
+        val stale = (sendTools + nonSendTools) - OperationGuardService.WRITE_TOOLS
+        assertTrue(
+            stale.isEmpty(),
+            "Send-cap classification contains tool(s) no longer in OperationGuardService.WRITE_TOOLS: ${stale.sorted()}",
         )
     }
 

@@ -316,6 +316,8 @@ management:
 anti-spam:
   enabled: ${ANTI_SPAM_ENABLED:true}
   internal-chat-ids: ${ANTI_SPAM_INTERNAL_CHAT_IDS:}
+  # Account-wide daily cap on outgoing messages across all chats (0 = off).
+  global-daily-send-cap: ${ANTI_SPAM_GLOBAL_DAILY_SEND_CAP:0}
   notifier:
     enabled: ${ANTI_SPAM_NOTIFIER_ENABLED:true}
     interval-seconds: ${ANTI_SPAM_NOTIFIER_INTERVAL_SECONDS:60}

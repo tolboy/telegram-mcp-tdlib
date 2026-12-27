@@ -48,6 +48,7 @@ class AntiSpamGuardService @Autowired constructor(
     private val policy: AntiSpamPolicyService,
     private val accountContext: TelegramAccountContext? = null,
     private val entityResolver: EntityResolverService? = null,
+    private val platformPaths: PlatformPaths? = null,
 ) {
 
     private var clock: Clock = Clock.systemUTC()
@@ -56,18 +57,28 @@ class AntiSpamGuardService @Autowired constructor(
     private var maxTrackedToolsPerAccount: Int = DEFAULT_MAX_TRACKED_TOOLS_PER_ACCOUNT
     private var sweepIntervalMs: Long = DEFAULT_SWEEP_INTERVAL_MS
 
+    private val dailySendStore: AntiSpamDailySendStore? = if (props.globalDailySendCap > 0) {
+        val paths = requireNotNull(platformPaths) {
+            "PlatformPaths is required when anti-spam.global-daily-send-cap is enabled"
+        }
+        AntiSpamDailySendStore(paths)
+    } else {
+        null
+    }
+
     internal constructor(
         props: AntiSpamProperties,
         meterRegistry: MeterRegistry,
         policy: AntiSpamPolicyService,
         accountContext: TelegramAccountContext? = null,
         entityResolver: EntityResolverService? = null,
+        platformPaths: PlatformPaths? = null,
         clock: Clock,
         maxActiveWindowsPerTool: Int = DEFAULT_MAX_ACTIVE_WINDOWS_PER_TOOL,
         maxActiveDedupPerTool: Int = DEFAULT_MAX_ACTIVE_DEDUP_PER_TOOL,
         maxTrackedToolsPerAccount: Int = DEFAULT_MAX_TRACKED_TOOLS_PER_ACCOUNT,
         sweepIntervalMs: Long = DEFAULT_SWEEP_INTERVAL_MS,
-    ) : this(props, meterRegistry, policy, accountContext, entityResolver) {
+    ) : this(props, meterRegistry, policy, accountContext, entityResolver, platformPaths) {
         this.clock = clock
         this.maxActiveWindowsPerTool = maxActiveWindowsPerTool
         this.maxActiveDedupPerTool = maxActiveDedupPerTool
@@ -352,7 +363,8 @@ class AntiSpamGuardService @Autowired constructor(
         if (!props.enabled || bypass.get()) return
 
         val rule = effectiveRule(toolName)
-        if (rule.exempt) return
+        val globalSendCost = if (dailySendStore != null) messageCost(toolName, arguments) else 0
+        if (rule.exempt && globalSendCost == 0) return
 
         // Resolve target chat outside the admission lock so network lookups
         // never block concurrent quota checks.
@@ -368,7 +380,7 @@ class AntiSpamGuardService @Autowired constructor(
             rule.maxOpsExternal != null || rule.windowMsExternal != null -> "$scope|*"
             else -> "*"
         }
-        val dedupKey = if (rule.dedupTextField != null) {
+        val dedupKey = if (!rule.exempt && rule.dedupTextField != null) {
             val text = arguments[rule.dedupTextField]?.toString()
             if (!text.isNullOrEmpty()) "${target.key ?: "*"}|${sha256Hex(text)}" else null
         } else {
@@ -392,103 +404,135 @@ class AntiSpamGuardService @Autowired constructor(
 
             val toolState = accountState.tools[toolName]
 
-            // 1. Daily cap (isolated per account and tool; resets on UTC day boundary).
-            if (rule.dailyMax > 0) {
-                val currentDaily = if (toolState != null && toolState.dailyDate == today) toolState.dailyCount else 0L
-                if (currentDaily >= rule.dailyMax) {
-                    rejection = Rejection("daily limit ${rule.dailyMax}/day reached", null)
+            if (!rule.exempt) {
+                // 1. Daily cap (isolated per account and tool; resets on UTC day boundary).
+                if (rule.dailyMax > 0) {
+                    val currentDaily = if (toolState != null && toolState.dailyDate == today) toolState.dailyCount else 0L
+                    if (currentDaily >= rule.dailyMax) {
+                        rejection = Rejection("daily limit ${rule.dailyMax}/day reached", null)
+                    }
                 }
-            }
 
-            // 2. Sliding window (per canonical key; fail-closed if active table is full).
-            if (rejection == null) {
-                if (maxOps <= 0) {
-                    rejection = Rejection(
-                        "rate limit $maxOps ops per ${windowMs / 1000}s" +
-                            if (external) " (external)" else "",
-                        windowMs.coerceAtLeast(1L),
-                    )
-                } else {
-                    var bucket = toolState?.windows?.get(windowSubKey)
-                    if (bucket != null) {
-                        bucket.pruneForCheck(now, windowMs)
-                        if (bucket.timestamps.isEmpty()) {
-                            toolState?.windows?.remove(windowSubKey)
-                            bucket = null
-                        } else if (bucket.timestamps.size >= maxOps) {
-                            val oldest = bucket.timestamps.peekFirst() ?: now
-                            val retryAfterMs = (windowMs - (now - oldest)).coerceAtLeast(1L)
+                // 2. Sliding window (per canonical key; fail-closed if active table is full).
+                if (rejection == null) {
+                    if (maxOps <= 0) {
+                        rejection = Rejection(
+                            "rate limit $maxOps ops per ${windowMs / 1000}s" +
+                                if (external) " (external)" else "",
+                            windowMs.coerceAtLeast(1L),
+                        )
+                    } else {
+                        var bucket = toolState?.windows?.get(windowSubKey)
+                        if (bucket != null) {
+                            bucket.pruneForCheck(now, windowMs)
+                            if (bucket.timestamps.isEmpty()) {
+                                toolState?.windows?.remove(windowSubKey)
+                                bucket = null
+                            } else if (bucket.timestamps.size >= maxOps) {
+                                val oldest = bucket.timestamps.peekFirst() ?: now
+                                val retryAfterMs = (windowMs - (now - oldest)).coerceAtLeast(1L)
+                                rejection = Rejection(
+                                    "rate limit $maxOps ops per ${windowMs / 1000}s" +
+                                        if (external) " (external)" else "",
+                                    retryAfterMs,
+                                )
+                            }
+                        }
+
+                        if (rejection == null && bucket == null) {
+                            if (toolState == null && accountState.tools.size >= maxTrackedToolsPerAccount) {
+                                sweepAccount(accountState, now, today)
+                                if (accountState.tools.size >= maxTrackedToolsPerAccount) {
+                                    rejection = Rejection(
+                                        "rate limit state capacity reached",
+                                        earliestAccountRetryAfterMs(accountState, now, today),
+                                    )
+                                }
+                            } else if (toolState != null && toolState.windows.size >= maxActiveWindowsPerTool) {
+                                sweepTool(toolName, toolState, now, today)
+                                if (toolState.windows.size >= maxActiveWindowsPerTool) {
+                                    rejection = Rejection(
+                                        "rate limit active-target capacity reached",
+                                        earliestWindowRetryAfterMs(toolState, rule, now),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Duplicate detection (per canonical key + SHA-256 of dedup text).
+                if (rejection == null && dedupKey != null) {
+                    var previous = toolState?.dedup?.get(dedupKey)
+                    if (previous != null) {
+                        if (now - previous.lastSeenMs < rule.dedupWindowMs) {
+                            val retryAfterMs = (rule.dedupWindowMs - (now - previous.lastSeenMs)).coerceAtLeast(1L)
                             rejection = Rejection(
-                                "rate limit $maxOps ops per ${windowMs / 1000}s" +
-                                    if (external) " (external)" else "",
+                                "duplicate text within ${rule.dedupWindowMs / 1000}s",
                                 retryAfterMs,
+                            )
+                        } else {
+                            toolState?.dedup?.remove(dedupKey)
+                            previous = null
+                        }
+                    }
+                    if (rejection == null && previous == null && toolState != null && toolState.dedup.size >= maxActiveDedupPerTool) {
+                        sweepTool(toolName, toolState, now, today)
+                        if (toolState.dedup.size >= maxActiveDedupPerTool) {
+                            rejection = Rejection(
+                                "duplicate-detection capacity reached",
+                                earliestDedupRetryAfterMs(toolState, rule, now),
                             )
                         }
                     }
+                }
+            }
 
-                    if (rejection == null && bucket == null) {
-                        if (toolState == null && accountState.tools.size >= maxTrackedToolsPerAccount) {
-                            sweepAccount(accountState, now, today)
-                            if (accountState.tools.size >= maxTrackedToolsPerAccount) {
-                                rejection = Rejection(
-                                    "rate limit state capacity reached",
-                                    earliestAccountRetryAfterMs(accountState, now, today),
-                                )
+            // 4. Account-wide daily outgoing message cap (atomic with the checks above;
+            //    persisted before mutating in-memory quota so a storage failure charges nothing).
+            if (rejection == null && globalSendCost > 0) {
+                val store = dailySendStore!!
+                try {
+                    when (val result = store.tryConsume(account, today, globalSendCost, props.globalDailySendCap)) {
+                        is AntiSpamDailySendStore.ConsumeResult.Admitted -> Unit
+                        is AntiSpamDailySendStore.ConsumeResult.Rejected -> {
+                            val cap = props.globalDailySendCap
+                            val detail = if (globalSendCost > 1) {
+                                "account-wide daily send cap ($cap/day) reached " +
+                                    "(request requires $globalSendCost messages, ${result.remaining} remaining)"
+                            } else {
+                                "account-wide daily send cap ($cap/day) reached"
                             }
-                        } else if (toolState != null && toolState.windows.size >= maxActiveWindowsPerTool) {
-                            sweepTool(toolName, toolState, now, today)
-                            if (toolState.windows.size >= maxActiveWindowsPerTool) {
-                                rejection = Rejection(
-                                    "rate limit active-target capacity reached",
-                                    earliestWindowRetryAfterMs(toolState, rule, now),
-                                )
-                            }
+                            rejection = Rejection(detail, millisUntilNextUtcMidnight(nowInstant, today))
                         }
                     }
+                } catch (error: AntiSpamDailySendStore.DailySendStoreException) {
+                    log.warn(
+                        "Anti-spam account-wide daily send store failure for account '{}': {}",
+                        account,
+                        error.cause?.javaClass?.simpleName ?: error.javaClass.simpleName,
+                    )
+                    rejection = Rejection(error.message, null)
                 }
             }
 
-            // 3. Duplicate detection (per canonical key + SHA-256 of dedup text).
-            if (rejection == null && dedupKey != null) {
-                var previous = toolState?.dedup?.get(dedupKey)
-                if (previous != null) {
-                    if (now - previous.lastSeenMs < rule.dedupWindowMs) {
-                        val retryAfterMs = (rule.dedupWindowMs - (now - previous.lastSeenMs)).coerceAtLeast(1L)
-                        rejection = Rejection(
-                            "duplicate text within ${rule.dedupWindowMs / 1000}s",
-                            retryAfterMs,
-                        )
-                    } else {
-                        toolState?.dedup?.remove(dedupKey)
-                        previous = null
-                    }
-                }
-                if (rejection == null && previous == null && toolState != null && toolState.dedup.size >= maxActiveDedupPerTool) {
-                    sweepTool(toolName, toolState, now, today)
-                    if (toolState.dedup.size >= maxActiveDedupPerTool) {
-                        rejection = Rejection(
-                            "duplicate-detection capacity reached",
-                            earliestDedupRetryAfterMs(toolState, rule, now),
-                        )
-                    }
-                }
-            }
-
-            // 4. Atomic commit: only reached when every check passes.
+            // 5. Atomic commit: only reached when every check (including durable global cap) passes.
             if (rejection == null) {
-                val state = toolState ?: ToolQuotaState().also { accountState.tools[toolName] = it }
-                val bucket = state.windows.computeIfAbsent(windowSubKey) { WindowBucket(windowMs = windowMs) }
-                bucket.windowMs = windowMs
-                bucket.timestamps.addLast(now)
-                if (dedupKey != null) {
-                    state.dedup[dedupKey] = DedupEntry(lastSeenMs = now, dedupWindowMs = rule.dedupWindowMs)
-                }
-                if (rule.dailyMax > 0) {
-                    if (state.dailyDate != today) {
-                        state.dailyDate = today
-                        state.dailyCount = 0L
+                if (!rule.exempt) {
+                    val state = toolState ?: ToolQuotaState().also { accountState.tools[toolName] = it }
+                    val bucket = state.windows.computeIfAbsent(windowSubKey) { WindowBucket(windowMs = windowMs) }
+                    bucket.windowMs = windowMs
+                    bucket.timestamps.addLast(now)
+                    if (dedupKey != null) {
+                        state.dedup[dedupKey] = DedupEntry(lastSeenMs = now, dedupWindowMs = rule.dedupWindowMs)
                     }
-                    state.dailyCount++
+                    if (rule.dailyMax > 0) {
+                        if (state.dailyDate != today) {
+                            state.dailyDate = today
+                            state.dailyCount = 0L
+                        }
+                        state.dailyCount++
+                    }
                 }
             } else if (toolState != null && toolState.isIdle(today)) {
                 accountState.tools.remove(toolName)
@@ -741,6 +785,11 @@ class AntiSpamGuardService @Autowired constructor(
             .digest(text.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
 
+    private fun millisUntilNextUtcMidnight(nowInstant: Instant, today: LocalDate): Long {
+        val nextMidnightMs = today.plusDays(1).atStartOfDay().toInstant(ZoneOffset.UTC).toEpochMilli()
+        return (nextMidnightMs - nowInstant.toEpochMilli()).coerceAtLeast(1L)
+    }
+
     private data class ResolvedTarget(
         val chatId: Long?,
         val key: String?,
@@ -818,5 +867,114 @@ class AntiSpamGuardService @Autowired constructor(
         internal const val DEFAULT_MAX_ACTIVE_DEDUP_PER_TOOL = 16_384
         internal const val DEFAULT_MAX_TRACKED_TOOLS_PER_ACCOUNT = 256
         internal const val DEFAULT_SWEEP_INTERVAL_MS = 60_000L
+
+        /**
+         * Write tools that post new outgoing message content to a Telegram chat
+         * and therefore count toward [AntiSpamProperties.globalDailySendCap].
+         */
+        val GLOBAL_DAILY_SEND_TOOLS: Set<String> = setOf(
+            "send_message",
+            "reply_to_message",
+            "forward_message",
+            "send_file",
+            "send_voice",
+            "send_sticker",
+            "send_album",
+            "send_location",
+            "send_venue",
+            "send_contact",
+            "create_poll",
+            "schedule_message",
+        )
+
+        /**
+         * Write tools explicitly classified as NOT posting new outgoing chat
+         * messages. Every tool in [OperationGuardService.WRITE_TOOLS] must live
+         * in either [GLOBAL_DAILY_SEND_TOOLS] or this set.
+         */
+        val NON_SEND_WRITE_TOOLS: Set<String> = setOf(
+            "edit_message",
+            "delete_message",
+            "pin_message",
+            "unpin_message",
+            "unpin_all_messages",
+            "send_chat_action",
+            "create_group",
+            "create_channel",
+            "create_supergroup",
+            "create_topic",
+            "edit_forum_topic",
+            "close_forum_topic",
+            "reopen_forum_topic",
+            "set_forum_topics_enabled",
+            "invite_to_group",
+            "leave_chat",
+            "edit_chat_title",
+            "edit_chat_photo",
+            "delete_chat_photo",
+            "set_chat_description",
+            "set_slow_mode",
+            "promote_admin",
+            "demote_admin",
+            "ban_user",
+            "unban_user",
+            "process_join_request",
+            "delete_messages_by_sender",
+            "add_contact",
+            "delete_contact",
+            "block_user",
+            "unblock_user",
+            "download_media",
+            "transcribe_voice_note",
+            "translate_message",
+            "prepare_reply",
+            "summarize_message",
+            "update_profile",
+            "set_profile_photo",
+            "delete_profile_photo",
+            "save_draft",
+            "clear_draft",
+            "archive_chat",
+            "unarchive_chat",
+            "mute_chat",
+            "unmute_chat",
+            "mark_as_read",
+            "send_reaction",
+            "remove_reaction",
+            "vote_poll",
+            "close_poll",
+            "press_inline_button",
+            "get_invite_link",
+            "revoke_invite_link",
+            "join_chat_by_link",
+            "subscribe_public_channel",
+            "configure_chat_folder",
+            "delete_chat_folder",
+            "reorder_chat_folders",
+            "reschedule_message",
+            "cancel_scheduled_message",
+            "set_privacy_settings",
+            "set_bot_commands",
+            "set_group_permissions",
+            "set_member_permissions",
+            "set_admin_rights",
+            "register_internal_chat",
+        )
+
+        /** Number of outgoing messages a tool invocation represents for the global daily cap. */
+        internal fun messageCost(toolName: String, arguments: Map<String, Any>): Int {
+            if (toolName !in GLOBAL_DAILY_SEND_TOOLS) return 0
+            return when (toolName) {
+                "forward_message" -> itemCount(arguments["message_ids"])
+                "send_album" -> itemCount(arguments["items"])
+                else -> 1
+            }
+        }
+
+        private fun itemCount(raw: Any?): Int = when (raw) {
+            is Collection<*> -> raw.size.coerceAtLeast(1)
+            is Array<*> -> raw.size.coerceAtLeast(1)
+            else -> 1
+        }
     }
 }

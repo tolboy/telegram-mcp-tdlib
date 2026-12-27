@@ -264,6 +264,7 @@ class FileSecurityServiceTest {
             "exports/account-scope/job-0.page",
             "send-operations/scope/receipts.jsonl",
             "account-artifact-owners/default.owner",
+            "anti-spam-daily-sends/scope/daily-send-count.json",
             "daemon/api-key",
         )
         for (relativePath in internalFiles) {

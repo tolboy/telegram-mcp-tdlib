@@ -62,6 +62,7 @@
       # default applies. Paths (*_FILE, permissions) are paths inside the
       # container, so mount those files. scripts/tests checks this list.
       ANTI_SPAM_ENABLED:
+      ANTI_SPAM_GLOBAL_DAILY_SEND_CAP:
       ANTI_SPAM_NOTIFIER_ENABLED:
       ANTI_SPAM_NOTIFIER_INTERVAL_SECONDS:
       ANTI_SPAM_OVERRIDES_FILE:
@@ -215,6 +216,7 @@
       PUBLIC_SEARCH_CHAT_ALLOWLIST: ${PUBLIC_SEARCH_CHAT_ALLOWLIST:-}
       # Passed through only when set; see telegram-mcp above.
       ANTI_SPAM_ENABLED:
+      ANTI_SPAM_GLOBAL_DAILY_SEND_CAP:
       ANTI_SPAM_NOTIFIER_ENABLED:
       ANTI_SPAM_NOTIFIER_INTERVAL_SECONDS:
       ANTI_SPAM_OVERRIDES_FILE:

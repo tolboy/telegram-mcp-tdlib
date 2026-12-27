@@ -534,6 +534,9 @@ Docker, mount the secret file into the container and set the container path.
 | `MCP_AUDIT_ENABLED`        | No       | `true`          | Enable audit logging                     |
 | `MCP_AUDIT_LOG_ARGS`       | No       | `false`         | Include tool arguments in audit logs     |
 | `MCP_AUDIT_FILE`           | No       | —               | Optional append-only JSONL audit trail; a relative path resolves below the application data directory. Use a persistent encrypted volume |
+| `ANTI_SPAM_ENABLED`        | No       | `true`          | Enable per-tool/per-chat anti-spam rate limits and duplicate detection |
+| `ANTI_SPAM_INTERNAL_CHAT_IDS` | No    | —               | Comma-separated numeric chat IDs treated as internal admin context (looser per-chat limits and digest targets) |
+| `ANTI_SPAM_GLOBAL_DAILY_SEND_CAP` | No | `0`            | Account-wide daily cap (UTC) on outgoing messages across all chats, including internal chats (`0` = off; persisted under the application data directory; forwards and albums count every message) |
 | `MCP_BIND_HOST`            | No       | `127.0.0.1`     | Host interface used by docker-compose port publishing |
 | `MCP_AUTH_MODE`            | No       | `api-key`       | `api-key` or opt-in external `oauth` for HTTP deployments |
 | `SERVER_PORT`              | No       | `8080`          | HTTP port                                |
