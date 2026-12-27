@@ -1,16 +1,21 @@
 package dev.telegrammcp.server.service
 
+import dev.telegrammcp.server.client.TelegramAccountContext
 import dev.telegrammcp.server.config.AntiSpamProperties
 import dev.telegrammcp.server.config.AntiSpamProperties.RuleProps
-import dev.telegrammcp.server.client.TelegramAccountContext
 import dev.telegrammcp.server.exception.AntiSpamException
+import dev.telegrammcp.server.model.EntityIdentifier
 import dev.telegrammcp.server.util.StructuredLogger
 import io.micrometer.core.instrument.MeterRegistry
+import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.stereotype.Service
+import java.security.MessageDigest
+import java.time.Clock
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
 import java.util.ArrayDeque
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedDeque
 import java.util.concurrent.atomic.AtomicLong
@@ -28,21 +33,47 @@ import java.util.concurrent.atomic.AtomicLong
  *  - Apply tighter limits to **external** chats (anything outside
  *    [AntiSpamProperties.internalChatIds], i.e. not an explicitly trusted internal chat).
  *
- * The guard is invoked from [OperationGuardService.checkPermission] so every
- * tool that already calls the operation guard inherits anti-spam protection
- * for free — no per-tool wiring required.
+ * The guard is invoked from [OperationGuardService.checkPermission] after
+ * read-only and confirmation checks pass, so every tool that calls the
+ * operation guard inherits anti-spam protection without per-tool wiring.
  *
  * Throttled events accumulate in an in-memory queue that
  * [AntiSpamNotifier] drains and digests into a single message back to the
  * admin chat.
  */
 @Service
-class AntiSpamGuardService(
+class AntiSpamGuardService @Autowired constructor(
     private val props: AntiSpamProperties,
     private val meterRegistry: MeterRegistry,
     private val policy: AntiSpamPolicyService,
     private val accountContext: TelegramAccountContext? = null,
+    private val entityResolver: EntityResolverService? = null,
 ) {
+
+    private var clock: Clock = Clock.systemUTC()
+    private var maxActiveWindowsPerTool: Int = DEFAULT_MAX_ACTIVE_WINDOWS_PER_TOOL
+    private var maxActiveDedupPerTool: Int = DEFAULT_MAX_ACTIVE_DEDUP_PER_TOOL
+    private var maxTrackedToolsPerAccount: Int = DEFAULT_MAX_TRACKED_TOOLS_PER_ACCOUNT
+    private var sweepIntervalMs: Long = DEFAULT_SWEEP_INTERVAL_MS
+
+    internal constructor(
+        props: AntiSpamProperties,
+        meterRegistry: MeterRegistry,
+        policy: AntiSpamPolicyService,
+        accountContext: TelegramAccountContext? = null,
+        entityResolver: EntityResolverService? = null,
+        clock: Clock,
+        maxActiveWindowsPerTool: Int = DEFAULT_MAX_ACTIVE_WINDOWS_PER_TOOL,
+        maxActiveDedupPerTool: Int = DEFAULT_MAX_ACTIVE_DEDUP_PER_TOOL,
+        maxTrackedToolsPerAccount: Int = DEFAULT_MAX_TRACKED_TOOLS_PER_ACCOUNT,
+        sweepIntervalMs: Long = DEFAULT_SWEEP_INTERVAL_MS,
+    ) : this(props, meterRegistry, policy, accountContext, entityResolver) {
+        this.clock = clock
+        this.maxActiveWindowsPerTool = maxActiveWindowsPerTool
+        this.maxActiveDedupPerTool = maxActiveDedupPerTool
+        this.maxTrackedToolsPerAccount = maxTrackedToolsPerAccount
+        this.sweepIntervalMs = sweepIntervalMs
+    }
 
     private val log = StructuredLogger.forClass<AntiSpamGuardService>()
 
@@ -98,6 +129,22 @@ class AntiSpamGuardService(
             maxOpsExternal = 6, windowMsExternal = 60_000L,
             keyField = "chat_id",
             dedupTextField = "text", dedupWindowMs = 60_000L,
+        ),
+        "schedule_message" to RuleProps(
+            maxOps = 30, windowMs = 60_000L,
+            maxOpsExternal = 6, windowMsExternal = 60_000L,
+            keyField = "chat_id",
+            dedupTextField = "text", dedupWindowMs = 60_000L,
+        ),
+        // Rescheduling edits an existing scheduled message (no text payload), so
+        // internal chats match edit_message (20/min) while external chats stay as
+        // tight as send_message/schedule_message (6/min) because rescheduling can
+        // pull messages forward to fire immediately or add repetition and issues
+        // multiple TDLib RPCs per call.
+        "reschedule_message" to RuleProps(
+            maxOps = 20, windowMs = 60_000L,
+            maxOpsExternal = 6, windowMsExternal = 60_000L,
+            keyField = "chat_id",
         ),
         "edit_message" to RuleProps(
             maxOps = 20, windowMs = 60_000L,
@@ -227,14 +274,15 @@ class AntiSpamGuardService(
         "search_public_messages" to RuleProps(exempt = true),
     )
 
-    /** (toolName + scope + key) → sliding window of timestamps. */
-    private val windows = ConcurrentHashMap<String, ArrayDeque<Long>>()
+    /**
+     * Per-account quota state. All admission checks and commits for an account
+     * execute atomically inside [ConcurrentHashMap.compute] on this map, while
+     * entity resolution stays outside the lock.
+     */
+    private val statesByAccount = ConcurrentHashMap<String, AccountQuotaState>()
 
-    /** (toolName + isoDate) → ops that day. */
-    private val dailyCounters = ConcurrentHashMap<String, AtomicLong>()
-
-    /** (toolName + key + textHash) → last-seen timestamp for duplicate detection. */
-    private val dedupCache = ConcurrentHashMap<String, Long>()
+    /** Timestamp of the last global idle-state sweep across all accounts. */
+    private val lastGlobalSweepMs = AtomicLong(Long.MIN_VALUE)
 
     /** Internal chats are account-scoped; a numeric Telegram chat ID may recur across sessions. */
     private val internalChatIdsByAccount = ConcurrentHashMap<String, MutableSet<Long>>().apply {
@@ -296,7 +344,9 @@ class AntiSpamGuardService(
 
     /**
      * Verifies that [toolName] with [arguments] is allowed by anti-spam policy.
-     * Records the operation if allowed; throws [AntiSpamException] if not.
+     * Atomically evaluates daily cap, sliding window, and duplicate detection,
+     * committing quota only when every check passes; throws [AntiSpamException]
+     * without consuming quota otherwise.
      */
     fun check(toolName: String, arguments: Map<String, Any>) {
         if (!props.enabled || bypass.get()) return
@@ -304,76 +354,151 @@ class AntiSpamGuardService(
         val rule = effectiveRule(toolName)
         if (rule.exempt) return
 
-        val now = System.currentTimeMillis()
-        val keyValue = extractKey(arguments, rule.keyField)
+        // Resolve target chat outside the admission lock so network lookups
+        // never block concurrent quota checks.
         val account = currentAccountLabel()
-        val targetChatId = extractChatId(arguments)
-        val external = !isInternalTarget(account, targetChatId)
+        val target = resolveTarget(arguments, rule)
+        val external = !isInternalTarget(account, target.chatId)
 
-        // 1. Daily cap (isolated per account and tool).
-        if (rule.dailyMax > 0) {
-            val today = LocalDate.now(ZoneOffset.UTC).toString()
-            val dayKey = "$account|$toolName|$today"
-            val counter = dailyCounters.computeIfAbsent(dayKey) { AtomicLong(0) }
-            if (counter.get() >= rule.dailyMax) {
-                rejectAndRecord(account, toolName, arguments, "daily limit ${rule.dailyMax}/day reached", null, external)
-            }
-        }
-
-        // 2. Sliding window (per key + scope).
         val maxOps = if (external) rule.maxOpsExternal ?: rule.maxOps else rule.maxOps
         val windowMs = if (external) rule.windowMsExternal ?: rule.windowMs else rule.windowMs
         val scope = if (external) "ext" else "int"
-        val windowKey = "$account|$toolName|$scope|${keyValue ?: "*"}"
-        val deque = windows.computeIfAbsent(windowKey) { ArrayDeque() }
-        synchronized(deque) {
-            while (true) {
-                val first = deque.peekFirst() ?: break
-                if (now - first > windowMs) deque.pollFirst() else break
-            }
-            if (deque.size >= maxOps) {
-                val oldest = deque.peekFirst() ?: now
-                val retryAfterMs = (windowMs - (now - oldest)).coerceAtLeast(0)
-                rejectAndRecord(
-                    account,
-                    toolName,
-                    arguments,
-                    "rate limit $maxOps ops per ${windowMs / 1000}s" +
-                        if (external) " (external)" else "",
-                    retryAfterMs,
-                    external,
-                )
-            }
+        val windowSubKey = when {
+            rule.keyField != null -> target.key ?: "*"
+            rule.maxOpsExternal != null || rule.windowMsExternal != null -> "$scope|*"
+            else -> "*"
         }
-
-        // 3. Duplicate detection (per key + dedup text).
-        if (rule.dedupTextField != null) {
+        val dedupKey = if (rule.dedupTextField != null) {
             val text = arguments[rule.dedupTextField]?.toString()
-            if (!text.isNullOrEmpty()) {
-                val hash = "$account|$toolName|${keyValue ?: "*"}|${text.hashCode()}"
-                val previous = dedupCache[hash]
-                if (previous != null && now - previous < rule.dedupWindowMs) {
-                    val retryAfterMs = (rule.dedupWindowMs - (now - previous)).coerceAtLeast(0)
-                    rejectAndRecord(
-                        account,
-                        toolName,
-                        arguments,
-                        "duplicate text within ${rule.dedupWindowMs / 1000}s",
-                        retryAfterMs,
-                        external,
-                    )
-                }
-                dedupCache[hash] = now
-                pruneDedup(now)
-            }
+            if (!text.isNullOrEmpty()) "${target.key ?: "*"}|${sha256Hex(text)}" else null
+        } else {
+            null
         }
 
-        // 4. Commit: append to window, increment daily counter.
-        synchronized(deque) { deque.addLast(now) }
-        if (rule.dailyMax > 0) {
-            val today = LocalDate.now(ZoneOffset.UTC).toString()
-            val dayKey = "$account|$toolName|$today"
-            dailyCounters.computeIfAbsent(dayKey) { AtomicLong(0) }.incrementAndGet()
+        val nowInstant = clock.instant()
+        val now = nowInstant.toEpochMilli()
+        val today = nowInstant.atOffset(ZoneOffset.UTC).toLocalDate()
+
+        maybeGlobalSweep(now, today)
+
+        var rejection: Rejection? = null
+        statesByAccount.compute(account) { _, existing ->
+            val accountState = existing ?: AccountQuotaState()
+            if (accountState.lastSweepMs == Long.MIN_VALUE) {
+                accountState.lastSweepMs = now
+            } else if (now - accountState.lastSweepMs >= sweepIntervalMs) {
+                sweepAccount(accountState, now, today)
+            }
+
+            val toolState = accountState.tools[toolName]
+
+            // 1. Daily cap (isolated per account and tool; resets on UTC day boundary).
+            if (rule.dailyMax > 0) {
+                val currentDaily = if (toolState != null && toolState.dailyDate == today) toolState.dailyCount else 0L
+                if (currentDaily >= rule.dailyMax) {
+                    rejection = Rejection("daily limit ${rule.dailyMax}/day reached", null)
+                }
+            }
+
+            // 2. Sliding window (per canonical key; fail-closed if active table is full).
+            if (rejection == null) {
+                if (maxOps <= 0) {
+                    rejection = Rejection(
+                        "rate limit $maxOps ops per ${windowMs / 1000}s" +
+                            if (external) " (external)" else "",
+                        windowMs.coerceAtLeast(1L),
+                    )
+                } else {
+                    var bucket = toolState?.windows?.get(windowSubKey)
+                    if (bucket != null) {
+                        bucket.pruneForCheck(now, windowMs)
+                        if (bucket.timestamps.isEmpty()) {
+                            toolState?.windows?.remove(windowSubKey)
+                            bucket = null
+                        } else if (bucket.timestamps.size >= maxOps) {
+                            val oldest = bucket.timestamps.peekFirst() ?: now
+                            val retryAfterMs = (windowMs - (now - oldest)).coerceAtLeast(1L)
+                            rejection = Rejection(
+                                "rate limit $maxOps ops per ${windowMs / 1000}s" +
+                                    if (external) " (external)" else "",
+                                retryAfterMs,
+                            )
+                        }
+                    }
+
+                    if (rejection == null && bucket == null) {
+                        if (toolState == null && accountState.tools.size >= maxTrackedToolsPerAccount) {
+                            sweepAccount(accountState, now, today)
+                            if (accountState.tools.size >= maxTrackedToolsPerAccount) {
+                                rejection = Rejection(
+                                    "rate limit state capacity reached",
+                                    earliestAccountRetryAfterMs(accountState, now, today),
+                                )
+                            }
+                        } else if (toolState != null && toolState.windows.size >= maxActiveWindowsPerTool) {
+                            sweepTool(toolName, toolState, now, today)
+                            if (toolState.windows.size >= maxActiveWindowsPerTool) {
+                                rejection = Rejection(
+                                    "rate limit active-target capacity reached",
+                                    earliestWindowRetryAfterMs(toolState, rule, now),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Duplicate detection (per canonical key + SHA-256 of dedup text).
+            if (rejection == null && dedupKey != null) {
+                var previous = toolState?.dedup?.get(dedupKey)
+                if (previous != null) {
+                    if (now - previous.lastSeenMs < rule.dedupWindowMs) {
+                        val retryAfterMs = (rule.dedupWindowMs - (now - previous.lastSeenMs)).coerceAtLeast(1L)
+                        rejection = Rejection(
+                            "duplicate text within ${rule.dedupWindowMs / 1000}s",
+                            retryAfterMs,
+                        )
+                    } else {
+                        toolState?.dedup?.remove(dedupKey)
+                        previous = null
+                    }
+                }
+                if (rejection == null && previous == null && toolState != null && toolState.dedup.size >= maxActiveDedupPerTool) {
+                    sweepTool(toolName, toolState, now, today)
+                    if (toolState.dedup.size >= maxActiveDedupPerTool) {
+                        rejection = Rejection(
+                            "duplicate-detection capacity reached",
+                            earliestDedupRetryAfterMs(toolState, rule, now),
+                        )
+                    }
+                }
+            }
+
+            // 4. Atomic commit: only reached when every check passes.
+            if (rejection == null) {
+                val state = toolState ?: ToolQuotaState().also { accountState.tools[toolName] = it }
+                val bucket = state.windows.computeIfAbsent(windowSubKey) { WindowBucket(windowMs = windowMs) }
+                bucket.windowMs = windowMs
+                bucket.timestamps.addLast(now)
+                if (dedupKey != null) {
+                    state.dedup[dedupKey] = DedupEntry(lastSeenMs = now, dedupWindowMs = rule.dedupWindowMs)
+                }
+                if (rule.dailyMax > 0) {
+                    if (state.dailyDate != today) {
+                        state.dailyDate = today
+                        state.dailyCount = 0L
+                    }
+                    state.dailyCount++
+                }
+            } else if (toolState != null && toolState.isIdle(today)) {
+                accountState.tools.remove(toolName)
+            }
+
+            if (accountState.tools.isEmpty()) null else accountState
+        }
+
+        rejection?.let { denied ->
+            rejectAndRecord(account, toolName, target.chatId, denied.reason, denied.retryAfterMs, external, nowInstant)
         }
 
         meterRegistry.counter(
@@ -383,17 +508,148 @@ class AntiSpamGuardService(
         ).increment()
     }
 
+    /** Evicts all expired windows, duplicate entries, and stale daily counters across all accounts. */
+    internal fun evictIdle() {
+        val nowInstant = clock.instant()
+        sweepAll(nowInstant.toEpochMilli(), nowInstant.atOffset(ZoneOffset.UTC).toLocalDate())
+    }
+
+    internal fun trackedWindowCount(): Int = sumAcrossAccounts { accountState ->
+        accountState.tools.values.sumOf { it.windows.size }
+    }
+
+    internal fun trackedDedupCount(): Int = sumAcrossAccounts { accountState ->
+        accountState.tools.values.sumOf { it.dedup.size }
+    }
+
+    internal fun trackedDailyCounterCount(): Int = sumAcrossAccounts { accountState ->
+        accountState.tools.values.count { it.dailyCount > 0L }
+    }
+
+    internal fun trackedAccountCount(): Int = statesByAccount.size
+
+    private fun sumAcrossAccounts(selector: (AccountQuotaState) -> Int): Int {
+        var total = 0
+        for (account in statesByAccount.keys.toList()) {
+            statesByAccount.computeIfPresent(account) { _, state ->
+                total += selector(state)
+                state
+            }
+        }
+        return total
+    }
+
+    private fun maybeGlobalSweep(now: Long, today: LocalDate) {
+        val last = lastGlobalSweepMs.get()
+        if (last == Long.MIN_VALUE) {
+            lastGlobalSweepMs.compareAndSet(Long.MIN_VALUE, now)
+            return
+        }
+        if (now - last < sweepIntervalMs) return
+        if (lastGlobalSweepMs.compareAndSet(last, now)) {
+            sweepAll(now, today)
+        }
+    }
+
+    private fun sweepAll(now: Long, today: LocalDate) {
+        for (account in statesByAccount.keys.toList()) {
+            statesByAccount.computeIfPresent(account) { _, state ->
+                sweepAccount(state, now, today)
+                if (state.tools.isEmpty()) null else state
+            }
+        }
+    }
+
+    private fun sweepAccount(accountState: AccountQuotaState, now: Long, today: LocalDate) {
+        accountState.lastSweepMs = now
+        val iterator = accountState.tools.entries.iterator()
+        while (iterator.hasNext()) {
+            val (toolName, toolState) = iterator.next()
+            sweepTool(toolName, toolState, now, today)
+            if (toolState.isIdle(today)) {
+                iterator.remove()
+            }
+        }
+    }
+
+    private fun sweepTool(toolName: String, toolState: ToolQuotaState, now: Long, today: LocalDate) {
+        val rule = effectiveRule(toolName)
+        val maxRuleWindowMs = maxOf(rule.windowMs, rule.windowMsExternal ?: rule.windowMs)
+        val windowIterator = toolState.windows.entries.iterator()
+        while (windowIterator.hasNext()) {
+            val bucket = windowIterator.next().value
+            bucket.pruneForSweep(now, maxRuleWindowMs)
+            if (bucket.timestamps.isEmpty()) {
+                windowIterator.remove()
+            }
+        }
+
+        val dedupIterator = toolState.dedup.entries.iterator()
+        while (dedupIterator.hasNext()) {
+            val entry = dedupIterator.next().value
+            val span = maxOf(entry.dedupWindowMs, rule.dedupWindowMs)
+            if (now - entry.lastSeenMs >= span) {
+                dedupIterator.remove()
+            }
+        }
+
+        if (toolState.dailyDate != null && toolState.dailyDate != today) {
+            toolState.dailyDate = null
+            toolState.dailyCount = 0L
+        }
+    }
+
+    private fun earliestWindowRetryAfterMs(toolState: ToolQuotaState, rule: RuleProps, now: Long): Long {
+        val maxRuleWindowMs = maxOf(rule.windowMs, rule.windowMsExternal ?: rule.windowMs)
+        val earliest = toolState.windows.values
+            .map { it.activeUntilMs(maxRuleWindowMs) }
+            .minOrNull()
+            ?: return maxRuleWindowMs.coerceAtLeast(1L)
+        return (earliest - now).coerceAtLeast(1L)
+    }
+
+    private fun earliestDedupRetryAfterMs(toolState: ToolQuotaState, rule: RuleProps, now: Long): Long {
+        val earliest = toolState.dedup.values
+            .map { it.activeUntilMs(rule.dedupWindowMs) }
+            .minOrNull()
+            ?: return rule.dedupWindowMs.coerceAtLeast(1L)
+        return (earliest - now).coerceAtLeast(1L)
+    }
+
+    private fun earliestAccountRetryAfterMs(accountState: AccountQuotaState, now: Long, today: LocalDate): Long {
+        var earliest = Long.MAX_VALUE
+        val nextMidnightMs = today.plusDays(1).atStartOfDay().toInstant(ZoneOffset.UTC).toEpochMilli()
+        for ((toolName, toolState) in accountState.tools) {
+            val rule = effectiveRule(toolName)
+            var toolIdleAt = Long.MIN_VALUE
+            val maxRuleWindowMs = maxOf(rule.windowMs, rule.windowMsExternal ?: rule.windowMs)
+            for (bucket in toolState.windows.values) {
+                toolIdleAt = maxOf(toolIdleAt, bucket.activeUntilMs(maxRuleWindowMs))
+            }
+            for (entry in toolState.dedup.values) {
+                toolIdleAt = maxOf(toolIdleAt, entry.activeUntilMs(rule.dedupWindowMs))
+            }
+            if (toolState.dailyDate == today && toolState.dailyCount > 0L) {
+                toolIdleAt = maxOf(toolIdleAt, nextMidnightMs)
+            }
+            if (toolIdleAt > Long.MIN_VALUE) {
+                earliest = minOf(earliest, toolIdleAt)
+            }
+        }
+        return if (earliest == Long.MAX_VALUE) 1_000L else (earliest - now).coerceAtLeast(1L)
+    }
+
     private fun rejectAndRecord(
         account: String,
         toolName: String,
-        arguments: Map<String, Any>,
+        targetChatId: Long?,
         reason: String,
         retryAfterMs: Long?,
         external: Boolean,
+        timestamp: Instant,
     ): Nothing {
-        val targetChatId = extractChatId(arguments)
         val event = ThrottleEvent(
-            timestamp = Instant.now(),
+            timestamp = timestamp,
             account = account,
             toolName = toolName,
             reason = reason,
@@ -426,19 +682,50 @@ class AntiSpamGuardService(
         return policy.effectiveRule(toolName, base)
     }
 
-    private fun extractKey(arguments: Map<String, Any>, field: String?): String? {
-        if (field == null) return null
-        return arguments[field]?.toString()
+    private fun resolveTarget(arguments: Map<String, Any>, rule: RuleProps): ResolvedTarget {
+        val rawChat = if (rule.keyField in CHAT_TARGET_FIELDS) {
+            arguments[rule.keyField]
+        } else {
+            arguments["chat_id"] ?: arguments["to_chat_id"]
+        }
+
+        var resolvedChatId: Long? = null
+        var canonicalChatKey: String? = null
+        if (rawChat != null) {
+            val identifier = EntityIdentifier.parse(rawChat)
+            when (identifier) {
+                is EntityIdentifier.NumericId -> {
+                    resolvedChatId = identifier.id
+                    canonicalChatKey = identifier.id.toString()
+                }
+                is EntityIdentifier.Username,
+                is EntityIdentifier.PhoneNumber,
+                is EntityIdentifier.SelfChat,
+                -> {
+                    if (entityResolver != null) {
+                        val id = entityResolver.resolve(rawChat)
+                        resolvedChatId = id
+                        canonicalChatKey = id.toString()
+                    } else {
+                        canonicalChatKey = canonicalUnresolvedKey(identifier)
+                    }
+                }
+            }
+        }
+
+        val key = when {
+            rule.keyField == null -> null
+            rule.keyField in CHAT_TARGET_FIELDS -> canonicalChatKey
+            else -> arguments[rule.keyField]?.toString()
+        }
+        return ResolvedTarget(chatId = resolvedChatId, key = key)
     }
 
-    private fun extractChatId(arguments: Map<String, Any>): Long? {
-        // Most tools use "chat_id"; forward_message uses "to_chat_id".
-        val raw = arguments["chat_id"] ?: arguments["to_chat_id"] ?: return null
-        return when (raw) {
-            is Number -> raw.toLong()
-            is String -> raw.trim().toLongOrNull()
-            else -> null
-        }
+    private fun canonicalUnresolvedKey(identifier: EntityIdentifier): String = when (identifier) {
+        is EntityIdentifier.NumericId -> identifier.id.toString()
+        is EntityIdentifier.Username -> "username:${identifier.username.lowercase(Locale.ROOT)}"
+        is EntityIdentifier.PhoneNumber -> "phone:${identifier.phone}"
+        is EntityIdentifier.SelfChat -> "self"
     }
 
     private fun isInternalTarget(account: String, chatId: Long?): Boolean {
@@ -449,11 +736,67 @@ class AntiSpamGuardService(
     private fun currentAccountLabel(): String =
         runCatching { accountContext?.currentAccount() }.getOrNull() ?: "default"
 
-    private fun pruneDedup(now: Long) {
-        // Drop dedup entries older than 1 hour to keep the map bounded.
-        if (dedupCache.size < 1000) return
-        val threshold = now - 60 * 60_000L
-        dedupCache.entries.removeIf { it.value < threshold }
+    private fun sha256Hex(text: String): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(text.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    private data class ResolvedTarget(
+        val chatId: Long?,
+        val key: String?,
+    )
+
+    private data class Rejection(
+        val reason: String,
+        val retryAfterMs: Long?,
+    )
+
+    private class AccountQuotaState {
+        val tools = HashMap<String, ToolQuotaState>()
+        var lastSweepMs: Long = Long.MIN_VALUE
+    }
+
+    private class ToolQuotaState {
+        var dailyDate: LocalDate? = null
+        var dailyCount: Long = 0L
+        val windows = HashMap<String, WindowBucket>()
+        val dedup = HashMap<String, DedupEntry>()
+
+        fun isIdle(today: LocalDate): Boolean =
+            windows.isEmpty() && dedup.isEmpty() && (dailyCount == 0L || dailyDate != today)
+    }
+
+    private class WindowBucket(
+        val timestamps: ArrayDeque<Long> = ArrayDeque(),
+        var windowMs: Long,
+    ) {
+        fun pruneForCheck(now: Long, effectiveWindowMs: Long) {
+            while (true) {
+                val first = timestamps.peekFirst() ?: break
+                if (now - first >= effectiveWindowMs) timestamps.pollFirst() else break
+            }
+        }
+
+        fun pruneForSweep(now: Long, maxRuleWindowMs: Long) {
+            val span = maxOf(windowMs, maxRuleWindowMs)
+            while (true) {
+                val first = timestamps.peekFirst() ?: break
+                if (now - first >= span) timestamps.pollFirst() else break
+            }
+        }
+
+        fun activeUntilMs(maxRuleWindowMs: Long): Long {
+            val newest = timestamps.peekLast() ?: return Long.MIN_VALUE
+            return newest + maxOf(windowMs, maxRuleWindowMs)
+        }
+    }
+
+    private data class DedupEntry(
+        val lastSeenMs: Long,
+        val dedupWindowMs: Long,
+    ) {
+        fun activeUntilMs(effectiveDedupWindowMs: Long): Long =
+            lastSeenMs + maxOf(dedupWindowMs, effectiveDedupWindowMs)
     }
 
     /**
@@ -468,4 +811,12 @@ class AntiSpamGuardService(
         val external: Boolean,
         val retryAfterMs: Long?,
     )
+
+    companion object {
+        private val CHAT_TARGET_FIELDS = setOf("chat_id", "to_chat_id")
+        internal const val DEFAULT_MAX_ACTIVE_WINDOWS_PER_TOOL = 4_096
+        internal const val DEFAULT_MAX_ACTIVE_DEDUP_PER_TOOL = 16_384
+        internal const val DEFAULT_MAX_TRACKED_TOOLS_PER_ACCOUNT = 256
+        internal const val DEFAULT_SWEEP_INTERVAL_MS = 60_000L
+    }
 }

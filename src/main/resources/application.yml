@@ -337,6 +337,12 @@ anti-spam:
     reply_to_message:
       max-ops-ceiling: 30
       daily-max-ceiling: 500
+    schedule_message:
+      max-ops-ceiling: 30
+      daily-max-ceiling: 500
+    reschedule_message:
+      max-ops-ceiling: 20
+      daily-max-ceiling: 500
     join_chat_by_link:
       daily-max-ceiling: 30
     subscribe_public_channel:
