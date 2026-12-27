@@ -7,6 +7,7 @@ import dev.telegrammcp.server.resource.ResourceSubscriptionRegistry
 import dev.telegrammcp.server.resource.TelegramResourceAccess
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
+import org.springframework.ai.mcp.server.common.autoconfigure.properties.McpServerStreamableHttpProperties
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import org.springframework.context.annotation.Profile
@@ -39,6 +40,7 @@ class SecurityConfig(
     private val resourceSubscriptions: ResourceSubscriptionRegistry?,
     private val resourceAccess: TelegramResourceAccess?,
     private val sessionBinder: McpSessionPrincipalBinder?,
+    private val streamableProperties: McpServerStreamableHttpProperties?,
 ) {
 
     @Bean
@@ -64,7 +66,10 @@ class SecurityConfig(
                 CsrfFilter::class.java,
             )
             .addFilterAfter(
-                McpSessionPrincipalFilter(sessionBinder ?: McpSessionPrincipalBinder()),
+                McpSessionPrincipalFilter(
+                    sessionBinder ?: McpSessionPrincipalBinder(),
+                    streamableProperties?.mcpEndpoint ?: "/mcp",
+                ),
                 AuthorizationFilter::class.java,
             )
             .authorizeHttpRequests { auth ->

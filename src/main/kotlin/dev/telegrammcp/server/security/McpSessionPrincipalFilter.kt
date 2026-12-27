@@ -337,10 +337,16 @@ class McpSessionPrincipalBinder(
 
 class McpSessionPrincipalFilter(
     private val binder: McpSessionPrincipalBinder = McpSessionPrincipalBinder(),
+    private val mcpEndpoint: String = "/mcp",
 ) : OncePerRequestFilter() {
+    private fun normalizedPath(request: HttpServletRequest): String =
+        request.requestURI.removePrefix(request.contextPath.orEmpty())
+
     override fun shouldNotFilter(request: HttpServletRequest): Boolean {
-        val path = request.requestURI.removePrefix(request.contextPath.orEmpty())
-        return path != "/mcp" && !path.startsWith("/mcp/")
+        val path = normalizedPath(request)
+        val underDefault = path == "/mcp" || path.startsWith("/mcp/")
+        val underConfigured = path == mcpEndpoint || path.startsWith("$mcpEndpoint/")
+        return !underDefault && !underConfigured
     }
 
     override fun doFilterInternal(request: HttpServletRequest, response: HttpServletResponse, filterChain: FilterChain) {
@@ -382,6 +388,13 @@ class McpSessionPrincipalFilter(
             }
             return
         }
+        // Only a sessionless POST to the MCP endpoint can initialize a session.
+        // Daemon control routes (/mcp/daemon/...) and non-initializing requests
+        // stay authenticated above without consuming session capacity.
+        if (!request.method.equals("POST", ignoreCase = true) || normalizedPath(request) != mcpEndpoint) {
+            filterChain.doFilter(request, response)
+            return
+        }
         val reservation = binder.reserve(principal)
         if (reservation == null) {
             response.status = HttpServletResponse.SC_SERVICE_UNAVAILABLE
@@ -415,9 +428,9 @@ class McpSessionPrincipalFilter(
     }
 
     /**
-     * Tracks an async GET until the container completes it. Deleting the session
-     * completes a replay GET here, because that request never joins the SDK's
-     * listening stream and the transport would otherwise leave it open.
+     * Tracks an async stream until the container completes it. If the session is
+     * deleted before the transport closes the stream, the removal callback also
+     * completes the async context.
      */
     private class AsyncTrackingRequest(
         request: HttpServletRequest,

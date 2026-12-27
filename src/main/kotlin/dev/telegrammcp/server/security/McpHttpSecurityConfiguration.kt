@@ -123,24 +123,27 @@ class McpHttpSecurityConfiguration {
         @Qualifier("mcpServerJsonMapper") mapper: JsonMapper,
         properties: McpServerStreamableHttpProperties,
         sessionProperties: McpSessionProperties,
-    ): WebMvcStreamableServerTransportProvider = WebMvcStreamableServerTransportProvider.builder()
-        .jsonMapper(JacksonMcpJsonMapper(mapper))
-        .mcpEndpoint(properties.mcpEndpoint)
-        .keepAliveInterval(properties.keepAliveInterval)
-        // Keep internal DELETE available so expired sessions are closed and removed
-        // from the SDK transport; external DELETE honors properties.isDisallowDelete
-        // in webMvcStreamableServerRouterFunction.
-        .disallowDelete(false)
-        // Disable Spring AI's internal Flux.interval(T, T) idle sweep: it runs at
-        // period T (so slots can linger up to ~2T) and evicts active GET SSE streams
-        // that send no further requests. McpSessionPrincipalBinder + sweeper own expiry.
-        .sessionIdleTimeout(null)
-        .maxSessions(sessionProperties.maxSessions.toLong())
-        .contextExtractor { request ->
-            if (request is InternalDeleteServerRequest) McpTransportContext.EMPTY
-            else McpRequestIdentity.capture()
-        }
-        .build()
+    ): WebMvcStreamableServerTransportProvider {
+        validateKeepAliveInterval(properties.keepAliveInterval)
+        return WebMvcStreamableServerTransportProvider.builder()
+            .jsonMapper(JacksonMcpJsonMapper(mapper))
+            .mcpEndpoint(properties.mcpEndpoint)
+            .keepAliveInterval(properties.keepAliveInterval)
+            // Keep internal DELETE available so expired sessions are closed and removed
+            // from the SDK transport; external DELETE honors properties.isDisallowDelete
+            // in webMvcStreamableServerRouterFunction.
+            .disallowDelete(false)
+            // Disable Spring AI's internal Flux.interval(T, T) idle sweep: it runs at
+            // period T (so slots can linger up to ~2T) and evicts active GET SSE streams
+            // that send no further requests. McpSessionPrincipalBinder + sweeper own expiry.
+            .sessionIdleTimeout(null)
+            .maxSessions(sessionProperties.maxSessions.toLong())
+            .contextExtractor { request ->
+                if (request is InternalDeleteServerRequest) McpTransportContext.EMPTY
+                else McpRequestIdentity.capture()
+            }
+            .build()
+    }
 
     @Bean
     @Profile("!stdio")
@@ -159,83 +162,110 @@ class McpHttpSecurityConfiguration {
         @Qualifier("mcpServerJsonMapper") mcpJsonMapper: JsonMapper,
         properties: McpServerStreamableHttpProperties,
         binder: McpSessionPrincipalBinder,
-    ): RouterFunction<ServerResponse> = transport.routerFunction.filter { request, next ->
-        if (properties.isDisallowDelete && request.method() == HttpMethod.DELETE) {
-            return@filter ServerResponse.status(HttpStatus.METHOD_NOT_ALLOWED).build()
-        }
-        if (request.method() == HttpMethod.POST &&
-            request.headers().header(McpSessionPrincipalBinder.HEADER).isEmpty()
-        ) {
-            // No legitimate sessionless MCP request (only `initialize`) exceeds 1 MiB.
-            // Enforce the limit consistently for both declared Content-Length and chunked
-            // bodies (including truncated CachedBodyRequest from McpCancellationFilter)
-            // before reaching the SDK transport.
-            if (request.servletRequest().contentLengthLong > McpRoutingHeaderPolicy.MAX_BODY_BYTES) {
-                return@filter payloadTooLargeResponse()
+    ): RouterFunction<ServerResponse> {
+        val sdkJsonMapper = JacksonMcpJsonMapper(mcpJsonMapper)
+        return transport.routerFunction.filter { request, next ->
+            if (properties.isDisallowDelete && request.method() == HttpMethod.DELETE) {
+                return@filter ServerResponse.status(HttpStatus.METHOD_NOT_ALLOWED).build()
             }
-            val cached = findCachedBody(request.servletRequest())
-            val (bytes, forwarded) = if (cached != null) {
-                if (cached.size > McpRoutingHeaderPolicy.MAX_BODY_BYTES) {
+            if (request.method() == HttpMethod.POST &&
+                request.headers().header(McpSessionPrincipalBinder.HEADER).isEmpty()
+            ) {
+                // No legitimate sessionless MCP request (only `initialize`) exceeds 1 MiB.
+                // Enforce the limit consistently for both declared Content-Length and chunked
+                // bodies (including truncated CachedBodyRequest from McpCancellationFilter)
+                // before reaching the SDK transport.
+                if (request.servletRequest().contentLengthLong > McpRoutingHeaderPolicy.MAX_BODY_BYTES) {
                     return@filter payloadTooLargeResponse()
                 }
-                cached to request
-            } else {
-                val read = request.servletRequest().inputStream.readNBytes(McpRoutingHeaderPolicy.MAX_BODY_BYTES + 1)
-                if (read.size > McpRoutingHeaderPolicy.MAX_BODY_BYTES) {
-                    return@filter payloadTooLargeResponse()
-                }
-                read to ServerRequest.from(request).body(read).build()
-            }
-            // Spring AI 2.1.0 + MCP SDK 2.2.1 insert the session into transport.sessions
-            // before initResult.block(), where missing params or null protocolVersion throw
-            // and leak an unowned session. Reject early with 400 using the same JSON mapper.
-            if (isInvalidInitializeRequest(bytes, mcpJsonMapper)) {
-                return@filter ServerResponse.badRequest()
-                    .body(
-                        McpError.builder(McpSchema.ErrorCodes.INVALID_PARAMS)
-                            .message("Invalid initialize request: protocolVersion is required")
-                            .build(),
-                    )
-            }
-            // Defense in depth: track any session created during handleInitRequest and
-            // evict it immediately if initialize fails via any other SDK failure path.
-            initSessionTracker.remove()
-            try {
-                val response = next.handle(forwarded)
-                val startedId = initSessionTracker.get()
-                val headerId = response.headers().getFirst(McpSessionPrincipalBinder.HEADER)
-                val succeeded = response.statusCode().is2xxSuccessful && headerId != null
-                if (!succeeded) {
-                    val orphanId = startedId ?: headerId
-                    if (orphanId != null) {
-                        binder.evictOrphanSession(orphanId)
+                val cached = findCachedBody(request.servletRequest())
+                val (bytes, forwarded) = if (cached != null) {
+                    if (cached.size > McpRoutingHeaderPolicy.MAX_BODY_BYTES) {
+                        return@filter payloadTooLargeResponse()
                     }
+                    cached to request
                 } else {
-                    request.servletRequest().setAttribute(McpSessionPrincipalFilter.STARTED_SESSION_ATTR, headerId)
-                    if (startedId != null && startedId != headerId) {
-                        binder.evictOrphanSession(startedId)
+                    val read = request.servletRequest().inputStream.readNBytes(McpRoutingHeaderPolicy.MAX_BODY_BYTES + 1)
+                    if (read.size > McpRoutingHeaderPolicy.MAX_BODY_BYTES) {
+                        return@filter payloadTooLargeResponse()
                     }
+                    read to ServerRequest.from(request).body(read).build()
                 }
-                return@filter response
-            } catch (failure: Throwable) {
-                val orphanId = initSessionTracker.get()
-                if (orphanId != null) {
-                    runCatching { binder.evictOrphanSession(orphanId) }
+                // Spring AI 2.1.0 + MCP SDK 2.2.1 insert the session into transport.sessions
+                // before initResult.block(), where missing params or null protocolVersion throw
+                // and leak an unowned session. Reject early with 400 using the same JSON mapper.
+                if (isInvalidInitializeRequest(bytes, mcpJsonMapper)) {
+                    return@filter ServerResponse.badRequest()
+                        .body(
+                            McpError.builder(McpSchema.ErrorCodes.INVALID_PARAMS)
+                                .message("Invalid initialize request: protocolVersion is required")
+                                .build(),
+                        )
                 }
-                throw failure
-            } finally {
+                // Defense in depth: track any session created during handleInitRequest and
+                // evict it immediately if initialize fails via any other SDK failure path.
                 initSessionTracker.remove()
+                try {
+                    val response = next.handle(forwarded)
+                    val startedId = initSessionTracker.get()
+                    val headerId = response.headers().getFirst(McpSessionPrincipalBinder.HEADER)
+                    val succeeded = response.statusCode().is2xxSuccessful && headerId != null
+                    if (!succeeded) {
+                        val orphanId = startedId ?: headerId
+                        if (orphanId != null) {
+                            binder.evictOrphanSession(orphanId)
+                        }
+                    } else {
+                        request.servletRequest().setAttribute(McpSessionPrincipalFilter.STARTED_SESSION_ATTR, headerId)
+                        if (startedId != null && startedId != headerId) {
+                            binder.evictOrphanSession(startedId)
+                        }
+                    }
+                    return@filter response
+                } catch (failure: Throwable) {
+                    val orphanId = initSessionTracker.get()
+                    if (orphanId != null) {
+                        runCatching { binder.evictOrphanSession(orphanId) }
+                    }
+                    throw failure
+                } finally {
+                    initSessionTracker.remove()
+                }
             }
+            // MCP SDK 2.2.1's replay() is always empty, and Spring AI's Last-Event-ID
+            // branch never installs a listening stream or completes async, which would
+            // pin the slot without pings. Hide Last-Event-ID so a reconnecting GET
+            // attaches as the session's normal listening stream.
+            val effectiveRequest = if (request.method() == HttpMethod.GET &&
+                request.headers().header(LAST_EVENT_ID_HEADER).isNotEmpty()
+            ) {
+                ServerRequest.from(request).headers { it.remove(LAST_EVENT_ID_HEADER) }.build()
+            } else {
+                request
+            }
+            val response = next.handle(effectiveRequest)
+            // A late reply to a timed-out server request (for example a keep-alive ping
+            // after client sleep) fails inside McpStreamableServerSession.accept with an
+            // unknown request id, making Spring AI return 500. Answer 202 so clients and
+            // the bundled HTTP-to-STDIO bridge stay connected.
+            if (request.method() == HttpMethod.POST &&
+                request.headers().header(McpSessionPrincipalBinder.HEADER).isNotEmpty() &&
+                response.statusCode().value() == HttpServletResponse.SC_INTERNAL_SERVER_ERROR
+            ) {
+                val cached = findCachedBody(request.servletRequest())
+                if (cached != null && isJsonRpcResponseWithId(cached, sdkJsonMapper)) {
+                    return@filter ServerResponse.accepted().build()
+                }
+            }
+            // The transport's own 404 means the SDK no longer has this session.
+            // A routing miss never enters this router, so it does not set the attribute.
+            if (response.statusCode().value() == HttpServletResponse.SC_NOT_FOUND &&
+                request.headers().header(McpSessionPrincipalBinder.HEADER).isNotEmpty()
+            ) {
+                request.servletRequest().setAttribute(McpSessionPrincipalFilter.SESSION_MISSING_ATTR, true)
+            }
+            response
         }
-        val response = next.handle(request)
-        // The transport's own 404 means the SDK no longer has this session.
-        // A routing miss never enters this router, so it does not set the attribute.
-        if (response.statusCode().value() == HttpServletResponse.SC_NOT_FOUND &&
-            request.headers().header(McpSessionPrincipalBinder.HEADER).isNotEmpty()
-        ) {
-            request.servletRequest().setAttribute(McpSessionPrincipalFilter.SESSION_MISSING_ATTR, true)
-        }
-        response
     }
 
     @Bean
@@ -337,14 +367,27 @@ class McpHttpSecurityConfiguration {
     }
 
     companion object {
+        private const val LAST_EVENT_ID_HEADER = "Last-Event-ID"
+
+        internal fun validateKeepAliveInterval(interval: Duration?) {
+            if (interval != null) {
+                require(!interval.isNegative && !interval.isZero) {
+                    "spring.ai.mcp.server.streamable-http.keep-alive-interval must be positive"
+                }
+            }
+        }
+
         private fun payloadTooLargeResponse(): ServerResponse =
             ServerResponse.status(HttpServletResponse.SC_REQUEST_ENTITY_TOO_LARGE)
                 .contentType(MediaType.APPLICATION_JSON)
-                .body(
-                    McpError.builder(McpSchema.ErrorCodes.INVALID_REQUEST)
-                        .message("Request body exceeds 1 MiB")
-                        .build(),
-                )
+                .body(McpRoutingHeaderPolicy.TOO_LARGE_BYTES)
+
+        internal fun isJsonRpcResponseWithId(bytes: ByteArray, mapper: JacksonMcpJsonMapper): Boolean {
+            val message = runCatching {
+                McpSchema.deserializeJsonRpcMessage(mapper, String(bytes, Charsets.UTF_8))
+            }.getOrNull()
+            return message is McpSchema.JSONRPCResponse && message.id() != null
+        }
 
         private fun findCachedBody(request: ServletRequest): ByteArray? {
             var current: ServletRequest? = request

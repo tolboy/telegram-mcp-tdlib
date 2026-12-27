@@ -428,4 +428,52 @@ class McpSessionPrincipalBinderTest {
         assertEquals(listOf("orphan-99"), evicted)
         assertNull(binder.decide("owned-1", "alice"))
     }
+
+    @Test fun `capacity is reserved only for sessionless POST to the MCP endpoint`() {
+        val binder = McpSessionPrincipalBinder(maxSessions = 1, maxSessionsPerPrincipal = 1)
+        val filter = McpSessionPrincipalFilter(binder)
+
+        // Fill alice's single slot via POST /mcp.
+        SecurityContextHolder.getContext().authentication = ApiKeyAuthToken("alice")
+        val initRes = MockHttpServletResponse()
+        filter.doFilter(MockHttpServletRequest("POST", "/mcp"), initRes) { _, downstream ->
+            (downstream as HttpServletResponse).setHeader(McpSessionPrincipalBinder.HEADER, "s1")
+        }
+        assertEquals(200, initRes.status)
+
+        // Another sessionless POST /mcp must still be rejected with 503.
+        val secondInit = MockHttpServletResponse()
+        filter.doFilter(MockHttpServletRequest("POST", "/mcp"), secondInit) { _, _ ->
+            error("second initialize must not pass when cap is full")
+        }
+        assertEquals(503, secondInit.status)
+
+        // Daemon control routes and non-initializing MCP requests must NOT reserve a slot.
+        for ((method, path) in listOf(
+            "GET" to "/mcp/daemon/status",
+            "POST" to "/mcp/daemon/stop",
+            "GET" to "/mcp",
+            "DELETE" to "/mcp",
+            "GET" to "/mcp/",
+            "POST" to "/mcp/",
+        )) {
+            var reachedChain = false
+            val res = MockHttpServletResponse()
+            filter.doFilter(MockHttpServletRequest(method, path), res) { _, downstream ->
+                reachedChain = true
+                (downstream as HttpServletResponse).status = 200
+            }
+            assertTrue(reachedChain, "$method $path should reach the chain when session cap is full")
+            assertEquals(200, res.status, "$method $path should not return 503")
+            assertEquals(0, binder.reservationCount(), "$method $path must not hold a reservation")
+        }
+
+        // Authentication still applies to daemon control routes.
+        SecurityContextHolder.clearContext()
+        val unauth = MockHttpServletResponse()
+        filter.doFilter(MockHttpServletRequest("GET", "/mcp/daemon/status"), unauth) { _, _ ->
+            error("unauthenticated daemon status must not pass")
+        }
+        assertEquals(401, unauth.status)
+    }
 }

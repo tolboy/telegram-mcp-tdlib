@@ -274,6 +274,10 @@ class McpSessionLifecycleIntegrationTest {
                                 resp.statusCode(),
                                 "Expected 413 for oversized sessionless POST (chunked=$chunked, size=${payload.size})",
                             )
+                            assertTooLargeJsonRpcEnvelope(
+                                resp.body(),
+                                "oversized sessionless POST (chunked=$chunked, size=${payload.size})",
+                            )
                         }
                     }
                 }
@@ -298,6 +302,7 @@ class McpSessionLifecycleIntegrationTest {
                         HttpResponse.BodyHandlers.ofString(),
                     )
                     assertEquals(413, routed.statusCode(), "Mcp-Method oversized initialize must be 413 (chunked=$chunked)")
+                    assertTooLargeJsonRpcEnvelope(routed.body(), "Mcp-Method oversized initialize (chunked=$chunked)")
                 }
 
                 // All 3 global slots (2 alpha, 1 beta) must remain available in both binder and SDK.
@@ -438,6 +443,18 @@ class McpSessionLifecycleIntegrationTest {
         }
     }
 
+    private fun assertTooLargeJsonRpcEnvelope(body: String, context: String) {
+        val tree = jacksonObjectMapper().readTree(body)
+        assertEquals("2.0", tree.path("jsonrpc").asText(), "$context: expected JSON-RPC 2.0 envelope, got $body")
+        assertTrue(tree.has("id") && tree.get("id").isNull, "$context: expected id:null, got $body")
+        assertEquals(-32600, tree.path("error").path("code").asInt(), "$context: expected error.code -32600, got $body")
+        assertEquals(
+            "Request body exceeds 1 MiB",
+            tree.path("error").path("message").asText(),
+            "$context: expected size-limit message, got $body",
+        )
+    }
+
     companion object {
         private const val INIT_BODY =
             """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"lifecycle-test","version":"1"}}}"""
@@ -477,6 +494,7 @@ class McpSessionLifecycleIntegrationTest {
     webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
     properties = [
         "spring.ai.mcp.server.streamable-http.disallow-delete=true",
+        "spring.ai.mcp.server.streamable-http.keep-alive-interval=200ms",
         "mcp.sessions.max-sessions=1",
         "mcp.sessions.max-per-principal=1",
         "mcp.sessions.idle-timeout=300ms",
@@ -487,14 +505,25 @@ class McpSessionLifecycleIntegrationTest {
 @ActiveProfiles("test")
 class McpSessionDisallowDeleteOverrideIntegrationTest {
     @Autowired lateinit var environment: Environment
+    @Autowired lateinit var binder: McpSessionPrincipalBinder
 
-    private val baseUrl get() = "http://127.0.0.1:${environment.getProperty("local.server.port")}"
+    private val port get() = environment.getProperty("local.server.port")!!.toInt()
+    private val baseUrl get() = "http://127.0.0.1:$port"
+    private val initBody =
+        """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"disallow-delete-test","version":"1"}}}"""
+
+    private fun awaitEmptySlots() {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4)
+        while (binder.sessionCount() > 0 && System.nanoTime() < deadline) {
+            Thread.sleep(40)
+        }
+        assertEquals(0, binder.sessionCount(), "Expected session slot to clear between tests")
+    }
 
     @Test
     fun `explicit disallow-delete returns 405, preserves ownership, and still allows idle reclamation`() {
+        awaitEmptySlots()
         HttpClient.newHttpClient().use { http ->
-            val initBody =
-                """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"disallow-delete-test","version":"1"}}}"""
             val initialized = http.send(
                 HttpRequest.newBuilder(URI("$baseUrl/mcp"))
                     .header("Authorization", "Bearer owner-key")
@@ -540,6 +569,79 @@ class McpSessionDisallowDeleteOverrideIntegrationTest {
                 HttpResponse.BodyHandlers.ofString(),
             )
             assertEquals(200, reinit.statusCode(), "Idle eviction must still reclaim SDK sessions when disallow-delete=true")
+            awaitEmptySlots()
+        }
+    }
+
+    @Test
+    fun `GET with Last-Event-ID frees its slot without DELETE when disallow-delete is true`() {
+        awaitEmptySlots()
+        HttpClient.newHttpClient().use { http ->
+            val initialized = http.send(
+                HttpRequest.newBuilder(URI("$baseUrl/mcp"))
+                    .header("Authorization", "Bearer owner-key")
+                    .header("Accept", "application/json, text/event-stream")
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(initBody))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString(),
+            )
+            assertEquals(200, initialized.statusCode())
+            val sessionId = initialized.headers().firstValue("Mcp-Session-Id").orElseThrow()
+
+            val socket = Socket("127.0.0.1", port)
+            try {
+                val req = buildString {
+                    append("GET /mcp HTTP/1.1\r\n")
+                    append("Host: 127.0.0.1:$port\r\n")
+                    append("Authorization: Bearer owner-key\r\n")
+                    append("Accept: text/event-stream\r\n")
+                    append("Mcp-Session-Id: $sessionId\r\n")
+                    append("Last-Event-ID: 0\r\n")
+                    append("Connection: keep-alive\r\n")
+                    append("\r\n")
+                }
+                socket.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
+                socket.getOutputStream().flush()
+                Thread.sleep(150)
+
+                val blocked = http.send(
+                    HttpRequest.newBuilder(URI("$baseUrl/mcp"))
+                        .header("Authorization", "Bearer other-key")
+                        .header("Accept", "application/json, text/event-stream")
+                        .header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString(initBody))
+                        .build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                )
+                assertEquals(503, blocked.statusCode())
+            } finally {
+                runCatching { socket.close() }
+            }
+
+            // Without DELETE (disallow-delete=true), pings must detect the dropped stream
+            // and idle eviction must free the slot for another client.
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4)
+            var reinitStatus = -1
+            while (System.nanoTime() < deadline) {
+                reinitStatus = http.send(
+                    HttpRequest.newBuilder(URI("$baseUrl/mcp"))
+                        .header("Authorization", "Bearer other-key")
+                        .header("Accept", "application/json, text/event-stream")
+                        .header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString(initBody))
+                        .build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                ).statusCode()
+                if (reinitStatus == 200) break
+                Thread.sleep(50)
+            }
+            assertEquals(
+                200,
+                reinitStatus,
+                "Slot held by a dropped GET with Last-Event-ID must become reusable without DELETE under disallow-delete=true",
+            )
+            awaitEmptySlots()
         }
     }
 }
@@ -556,6 +658,7 @@ class McpSessionDisallowDeleteOverrideIntegrationTest {
         "mcp.sessions.max-sessions=1",
         "mcp.sessions.max-per-principal=1",
         "mcp.sessions.idle-timeout=350ms",
+        "spring.ai.mcp.server.request-timeout=150ms",
         "spring.ai.mcp.server.streamable-http.keep-alive-interval=200ms",
         "mcp.security.clients[0].id=alpha", "mcp.security.clients[0].api-key=alpha-key",
         "mcp.security.clients[1].id=beta", "mcp.security.clients[1].api-key=beta-key",
@@ -696,6 +799,162 @@ class McpSessionKilledStreamIntegrationTest {
                 }
                 assertTrue(ended, "Last-Event-ID GET must end when the session is deleted")
             } finally {
+                runCatching { socket.close() }
+                runCatching { delete(http, "alpha-key", sessionId) }
+            }
+        }
+    }
+
+    @Test
+    fun `GET with Last-Event-ID frees its slot after disconnect without DELETE`() {
+        HttpClient.newHttpClient().use { http ->
+            val initialized = init(http, "alpha-key")
+            assertEquals(200, initialized.statusCode())
+            val sessionId = initialized.headers().firstValue("Mcp-Session-Id").orElseThrow()
+            var reclaimed = false
+            try {
+                val socket = Socket("127.0.0.1", port)
+                try {
+                    val req = buildString {
+                        append("GET /mcp HTTP/1.1\r\n")
+                        append("Host: 127.0.0.1:$port\r\n")
+                        append("Authorization: Bearer alpha-key\r\n")
+                        append("Accept: text/event-stream\r\n")
+                        append("Mcp-Session-Id: $sessionId\r\n")
+                        append("Last-Event-ID: 0\r\n")
+                        append("Connection: keep-alive\r\n")
+                        append("\r\n")
+                    }
+                    socket.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
+                    socket.getOutputStream().flush()
+                    Thread.sleep(150)
+                    assertEquals(503, init(http, "beta-key").statusCode())
+                } finally {
+                    runCatching { socket.close() }
+                }
+
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4)
+                var reinitResponse: HttpResponse<String>? = null
+                while (System.nanoTime() < deadline) {
+                    val res = init(http, "beta-key")
+                    if (res.statusCode() == 200) {
+                        reinitResponse = res
+                        break
+                    }
+                    Thread.sleep(50)
+                }
+                val response = assertNotNull(
+                    reinitResponse,
+                    "Slot held by a dropped GET with Last-Event-ID must become reusable without DELETE",
+                )
+                reclaimed = true
+                val betaSession = response.headers().firstValue("Mcp-Session-Id").orElseThrow()
+                try {
+                    assertEquals(404, delete(http, "alpha-key", sessionId).statusCode())
+                } finally {
+                    delete(http, "beta-key", betaSession)
+                }
+            } finally {
+                if (!reclaimed) runCatching { delete(http, "alpha-key", sessionId) }
+            }
+        }
+    }
+
+    @Test
+    fun `late reply to an expired SDK ping returns 202 and a subsequent tool call still works`() {
+        HttpClient.newHttpClient().use { http ->
+            val initialized = init(http, "alpha-key")
+            assertEquals(200, initialized.statusCode())
+            val sessionId = initialized.headers().firstValue("Mcp-Session-Id").orElseThrow()
+            http.send(
+                HttpRequest.newBuilder(URI("$baseUrl/mcp"))
+                    .timeout(Duration.ofSeconds(10))
+                    .header("Authorization", "Bearer alpha-key")
+                    .header("Accept", "application/json, text/event-stream")
+                    .header("Content-Type", "application/json")
+                    .header("Mcp-Session-Id", sessionId)
+                    .POST(HttpRequest.BodyPublishers.ofString("""{"jsonrpc":"2.0","method":"notifications/initialized"}"""))
+                    .build(),
+                HttpResponse.BodyHandlers.discarding(),
+            )
+            val socket = openRawGetStream("alpha-key", sessionId)
+            val seen = StringBuilder()
+            val reader = Thread {
+                runCatching {
+                    val buf = ByteArray(1024)
+                    val input = socket.getInputStream()
+                    while (!Thread.currentThread().isInterrupted) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        synchronized(seen) { seen.append(String(buf, 0, n, Charsets.UTF_8)) }
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+            try {
+                // Wait for a real SDK ping frame and extract its JSON-RPC id.
+                val pingIdRegex = Regex("""data:\s*(\{[^\r\n]*"method"\s*:\s*"ping"[^\r\n]*\})""")
+                var pingJson: String? = null
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4)
+                while (System.nanoTime() < deadline) {
+                    val text = synchronized(seen) { seen.toString() }
+                    pingJson = pingIdRegex.find(text)?.groupValues?.get(1)
+                    if (pingJson != null) break
+                    Thread.sleep(30)
+                }
+                val mapper = jacksonObjectMapper()
+                val pingNode = mapper.readTree(assertNotNull(pingJson, "Expected an SDK ping frame on GET stream"))
+                val pingIdJson = mapper.writeValueAsString(pingNode.get("id"))
+
+                // Let the SDK's request-timeout (150ms) expire and remove the pending ping id.
+                Thread.sleep(300)
+
+                val lateReply = http.send(
+                    HttpRequest.newBuilder(URI("$baseUrl/mcp"))
+                        .timeout(Duration.ofSeconds(10))
+                        .header("Authorization", "Bearer alpha-key")
+                        .header("Accept", "application/json, text/event-stream")
+                        .header("Content-Type", "application/json")
+                        .header("Mcp-Session-Id", sessionId)
+                        .POST(HttpRequest.BodyPublishers.ofString("""{"jsonrpc":"2.0","id":$pingIdJson,"result":{}}"""))
+                        .build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                )
+                assertEquals(202, lateReply.statusCode(), "Late reply to an expired ping must not fail with 500")
+
+                // A real tool call on the same session must still succeed afterward.
+                val toolCall = http.send(
+                    HttpRequest.newBuilder(URI("$baseUrl/mcp"))
+                        .timeout(Duration.ofSeconds(10))
+                        .header("Authorization", "Bearer alpha-key")
+                        .header("Accept", "application/json, text/event-stream")
+                        .header("Content-Type", "application/json")
+                        .header("Mcp-Session-Id", sessionId)
+                        .POST(
+                            HttpRequest.BodyPublishers.ofString(
+                                """{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"validate_widget","arguments":{"html":"<b>ok</b>"}}}""",
+                            ),
+                        )
+                        .build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                )
+                assertEquals(200, toolCall.statusCode(), "Tool call after late ping reply must succeed")
+                assertTrue(toolCall.body().contains("valid"), "Expected validate_widget result, got: ${toolCall.body()}")
+
+                // Malformed JSON-RPC response must still fail rather than being masked as 202.
+                val malformed = http.send(
+                    HttpRequest.newBuilder(URI("$baseUrl/mcp"))
+                        .timeout(Duration.ofSeconds(10))
+                        .header("Authorization", "Bearer alpha-key")
+                        .header("Accept", "application/json, text/event-stream")
+                        .header("Content-Type", "application/json")
+                        .header("Mcp-Session-Id", sessionId)
+                        .POST(HttpRequest.BodyPublishers.ofString("""{"jsonrpc":"2.0","id":"bad","error":"not-an-object"}"""))
+                        .build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                )
+                assertTrue(malformed.statusCode() >= 400, "Malformed JSON-RPC response must not return 202")
+            } finally {
+                reader.interrupt()
                 runCatching { socket.close() }
                 runCatching { delete(http, "alpha-key", sessionId) }
             }
@@ -982,6 +1241,129 @@ class McpSessionStalledStreamIntegrationTest {
                 sockets.forEach { runCatching { it.close() } }
                 pool.shutdownNow()
                 created.forEach { (key, id) -> runCatching { delete(http, key, id) } }
+            }
+        }
+    }
+}
+
+/**
+ * Verifies that daemon control routes under /mcp/daemon/... stay reachable when
+ * the caller's per-principal session cap is full, while keeping authentication
+ * and X-Daemon-Instance checks enforced.
+ */
+@SpringBootTest(
+    webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+    properties = [
+        "daemon.instance=test-daemon-instance",
+        "mcp.sessions.max-sessions=2",
+        "mcp.sessions.max-per-principal=1",
+        "mcp.security.clients[0].id=daemon-owner", "mcp.security.clients[0].api-key=daemon-key",
+    ],
+)
+@ActiveProfiles("test")
+class McpSessionDaemonControlIntegrationTest {
+    @Autowired lateinit var environment: Environment
+
+    private val baseUrl get() = "http://127.0.0.1:${environment.getProperty("local.server.port")}"
+    private val initBody =
+        """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"daemon-control-test","version":"1"}}}"""
+
+    @Test
+    fun `daemon control routes do not consume session slots while auth and instance checks remain enforced`() {
+        HttpClient.newHttpClient().use { http ->
+            val initialized = http.send(
+                HttpRequest.newBuilder(URI("$baseUrl/mcp"))
+                    .timeout(Duration.ofSeconds(10))
+                    .header("Authorization", "Bearer daemon-key")
+                    .header("Accept", "application/json, text/event-stream")
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(initBody))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString(),
+            )
+            assertEquals(200, initialized.statusCode())
+            val sessionId = initialized.headers().firstValue("Mcp-Session-Id").orElseThrow()
+            try {
+                // Per-principal cap (1) is full, so another MCP initialize returns 503.
+                val secondInit = http.send(
+                    HttpRequest.newBuilder(URI("$baseUrl/mcp"))
+                        .timeout(Duration.ofSeconds(10))
+                        .header("Authorization", "Bearer daemon-key")
+                        .header("Accept", "application/json, text/event-stream")
+                        .header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString(initBody))
+                        .build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                )
+                assertEquals(503, secondInit.statusCode())
+
+                // Daemon status with valid auth + matching instance still returns 200.
+                val statusOk = http.send(
+                    HttpRequest.newBuilder(URI("$baseUrl/mcp/daemon/status"))
+                        .timeout(Duration.ofSeconds(10))
+                        .header("Authorization", "Bearer daemon-key")
+                        .header("X-Daemon-Instance", "test-daemon-instance")
+                        .GET()
+                        .build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                )
+                assertEquals(200, statusOk.statusCode())
+                assertEquals(
+                    "test-daemon-instance",
+                    jacksonObjectMapper().readTree(statusOk.body()).path("instance").asText(),
+                )
+
+                // Missing instance header is rejected by DaemonController (not 503 from session cap).
+                val statusWrongInstance = http.send(
+                    HttpRequest.newBuilder(URI("$baseUrl/mcp/daemon/status"))
+                        .timeout(Duration.ofSeconds(10))
+                        .header("Authorization", "Bearer daemon-key")
+                        .GET()
+                        .build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                )
+                assertTrue(
+                    statusWrongInstance.statusCode() >= 400 && statusWrongInstance.statusCode() != 503,
+                    "Missing X-Daemon-Instance must be rejected by DaemonController, got ${statusWrongInstance.statusCode()}",
+                )
+                assertFalse(statusWrongInstance.body().contains("test-daemon-instance"))
+
+                val stopWrongInstance = http.send(
+                    HttpRequest.newBuilder(URI("$baseUrl/mcp/daemon/stop"))
+                        .timeout(Duration.ofSeconds(10))
+                        .header("Authorization", "Bearer daemon-key")
+                        .POST(HttpRequest.BodyPublishers.noBody())
+                        .build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                )
+                assertTrue(
+                    stopWrongInstance.statusCode() >= 400 && stopWrongInstance.statusCode() != 503,
+                    "Missing X-Daemon-Instance on stop must be rejected by DaemonController, got ${stopWrongInstance.statusCode()}",
+                )
+                assertFalse(stopWrongInstance.body().contains("STOPPING"))
+
+                // Unauthenticated daemon status still returns 401.
+                val statusUnauth = http.send(
+                    HttpRequest.newBuilder(URI("$baseUrl/mcp/daemon/status"))
+                        .timeout(Duration.ofSeconds(10))
+                        .header("X-Daemon-Instance", "test-daemon-instance")
+                        .GET()
+                        .build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                )
+                assertEquals(401, statusUnauth.statusCode())
+            } finally {
+                runCatching {
+                    http.send(
+                        HttpRequest.newBuilder(URI("$baseUrl/mcp"))
+                            .timeout(Duration.ofSeconds(10))
+                            .header("Authorization", "Bearer daemon-key")
+                            .header("Mcp-Session-Id", sessionId)
+                            .DELETE()
+                            .build(),
+                        HttpResponse.BodyHandlers.discarding(),
+                    )
+                }
             }
         }
     }
