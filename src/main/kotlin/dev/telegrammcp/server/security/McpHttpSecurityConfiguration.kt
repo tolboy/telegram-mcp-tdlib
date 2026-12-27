@@ -334,9 +334,13 @@ class McpHttpSecurityConfiguration {
         accounts: AccountAccessPolicy,
         environment: Environment,
     ): McpSyncServerCustomizer = McpSyncServerCustomizer { builder ->
+        val stdio = environment.acceptsProfiles(Profiles.of("stdio"))
+        // Even a pass-through filter runs asynchronously on STDIO and can drop a tool in filterWhen.
+        if (stdio && !permissions.enabled) return@McpSyncServerCustomizer
+
         // Spring AI's servlet customizer also does this. It accepts only one
         // customizer, so retain that behavior in our primary customization.
-        if (!environment.acceptsProfiles(Profiles.of("stdio"))) builder.immediateExecution(true)
+        if (!stdio) builder.immediateExecution(true)
         builder.addToolFilter { context, tool ->
             McpRequestIdentity.withIdentity(context) {
                 permissions.allowsListedTool(tool.name(), accounts.visibleAccounts().toSet())
