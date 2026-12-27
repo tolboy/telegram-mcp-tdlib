@@ -222,12 +222,33 @@ class TelegramAuthController(
 
     /**
      * Log out from the current TDLib session.
+     *
+     * Returns `200 OK` with `state: "loggedOut"` only when Telegram confirms
+     * remote logout and TDLib closes cleanly, or `200 OK` with `state: "idle"`
+     * and `logoutOutcome: "cancelledLocally"` when cancelling a non-authenticated
+     * or in-progress login locally. Returns `502 Bad Gateway` / `504 Gateway Timeout`
+     * with `state: "logoutFailed"` when remote logout fails or times out so the
+     * caller knows to revoke the session manually in Telegram > Settings > Devices.
      */
     @PostMapping("/logout")
     fun logout(): ResponseEntity<AuthStateDto> {
         multiAccountConflict()?.let { return it }
-        orchestrator.logout()
-        return ResponseEntity.ok(AuthStateDto.from(authStateHolder.getState()))
+        return when (val outcome = orchestrator.logout()) {
+            is TelegramAuthOrchestrator.LogoutOutcome.Confirmed ->
+                ResponseEntity.ok(AuthStateDto.from(outcome.state))
+            is TelegramAuthOrchestrator.LogoutOutcome.CancelledLocally ->
+                ResponseEntity.ok(AuthStateDto.from(outcome.state).copy(logoutOutcome = "cancelledLocally"))
+            is TelegramAuthOrchestrator.LogoutOutcome.Pending ->
+                ResponseEntity.accepted().body(AuthStateDto.from(outcome.state))
+            is TelegramAuthOrchestrator.LogoutOutcome.Failed -> {
+                val status = if (outcome.state.timedOut) {
+                    HttpStatus.GATEWAY_TIMEOUT
+                } else {
+                    HttpStatus.BAD_GATEWAY
+                }
+                ResponseEntity.status(status).body(AuthStateDto.from(outcome.state))
+            }
+        }
     }
 
     private fun multiAccountConflict(): ResponseEntity<AuthStateDto>? {

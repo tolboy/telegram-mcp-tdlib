@@ -101,6 +101,25 @@ client that reads them as secrets.
 
 ## Logout
 
-`POST /auth/logout` asks Telegram to terminate the current default-account
-session. For offline inspection or local-state clearing, use the session
-maintenance CLI documented in [SESSION_MAINTENANCE.md](SESSION_MAINTENANCE.md).
+`POST /auth/logout` stops local tool access immediately, sends `LogOut` for an
+authenticated default-account session, and waits up to a bounded timeout (7
+seconds) for both `LogOut` acceptance and TDLib's `AuthorizationStateClosed`
+before closing the TDLib client factory:
+
+- **Confirmed remote logout (`200 OK`, `state: "loggedOut"`, `logoutOutcome: "confirmed"`):**
+  Telegram confirmed session termination and TDLib finished closing the session.
+- **Unconfirmed remote logout (`502 Bad Gateway` with `logoutOutcome: "failed"`,
+  or `504 Gateway Timeout` with `logoutOutcome: "timedOut"`, `state: "logoutFailed"`):**
+  local tool access has been stopped and the factory is closed, but Telegram
+  did not confirm remote logout. The Telegram session may still be active on
+  Telegram's servers; revoke it manually in **Telegram > Settings > Devices**.
+- **In progress (`GET /auth/state` during logout, or `202 Accepted` if the
+  caller wait is interrupted):** `state: "loggingOut"`, `logoutOutcome: "pending"`.
+- **No authenticated session or login still in progress (`200 OK`, `state: "idle"`,
+  `logoutOutcome: "cancelledLocally"`):** cancels any local client, pending
+  code/password challenge, or in-flight build promptly without claiming a remote
+  session was revoked.
+
+`POST /auth/logout` does not delete local session files on disk. For offline
+inspection or local-state clearing, use the session maintenance CLI documented
+in [SESSION_MAINTENANCE.md](SESSION_MAINTENANCE.md).

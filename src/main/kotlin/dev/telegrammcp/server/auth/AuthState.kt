@@ -59,13 +59,37 @@ sealed class AuthState(val name: String) {
     ) : AuthState("ready")
 
     /**
-     * Session was closed by an explicit user-initiated logout (`POST /auth/logout`).
-     * Distinct from [Error] so the wizard can show a neutral "disconnected" screen
-     * instead of a red error banner. Transitions to [Idle] on the next [initAuth].
+     * Logout has been requested for an authenticated session and local tool
+     * access has already been stopped, while the server waits for Telegram and
+     * TDLib to confirm session termination.
+     */
+    data class LoggingOut(
+        override val timestamp: Instant = Instant.now(),
+    ) : AuthState("loggingOut")
+
+    /**
+     * Session was closed after Telegram confirmed an explicit user-initiated
+     * logout (`POST /auth/logout`) and TDLib reached `AuthorizationStateClosed`.
+     * Distinct from [Error] so the wizard can show a neutral "disconnected"
+     * screen instead of a red error banner. Transitions to [Idle] on the next
+     * [initAuth].
      */
     data class LoggedOut(
         override val timestamp: Instant = Instant.now(),
     ) : AuthState("loggedOut")
+
+    /**
+     * Explicit logout was attempted for an authenticated session, local access
+     * has been stopped, and the client factory is closed, but Telegram did not
+     * confirm remote session termination (error or bounded timeout). The
+     * Telegram session may still be active and should be revoked manually in
+     * Telegram > Settings > Devices.
+     */
+    data class LogoutFailed(
+        val errorMessage: String,
+        val timedOut: Boolean = false,
+        override val timestamp: Instant = Instant.now(),
+    ) : AuthState("logoutFailed")
 
     /** Terminal error state — credentials or session are invalid. */
     data class Error(

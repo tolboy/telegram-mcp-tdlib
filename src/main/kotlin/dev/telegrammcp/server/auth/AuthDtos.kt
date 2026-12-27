@@ -33,6 +33,8 @@ data class AuthStateDto(
     val passwordHint: String? = null,
     val errorMessage: String? = null,
     val timestamp: Instant,
+    /** Outcome for logout states and `/auth/logout` responses (`confirmed`, `pending`, `failed`, `timedOut`, `cancelledLocally`). */
+    val logoutOutcome: String? = null,
 ) {
     companion object {
         fun from(authState: AuthState): AuthStateDto = when (authState) {
@@ -66,9 +68,21 @@ data class AuthStateDto(
                 state = authState.name,
                 timestamp = authState.timestamp,
             )
+            is AuthState.LoggingOut -> AuthStateDto(
+                state = authState.name,
+                timestamp = authState.timestamp,
+                logoutOutcome = "pending",
+            )
             is AuthState.LoggedOut -> AuthStateDto(
                 state = authState.name,
                 timestamp = authState.timestamp,
+                logoutOutcome = "confirmed",
+            )
+            is AuthState.LogoutFailed -> AuthStateDto(
+                state = authState.name,
+                errorMessage = authState.errorMessage,
+                timestamp = authState.timestamp,
+                logoutOutcome = if (authState.timedOut) "timedOut" else "failed",
             )
             is AuthState.Error -> AuthStateDto(
                 state = authState.name,
