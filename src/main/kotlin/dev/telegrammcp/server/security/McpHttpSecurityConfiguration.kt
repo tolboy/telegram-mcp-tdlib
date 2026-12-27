@@ -58,7 +58,6 @@ import java.time.Duration
 import java.util.Locale
 import java.util.Optional
 import java.util.OptionalLong
-import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
@@ -69,14 +68,25 @@ import java.util.function.Consumer
 @ConfigurationProperties(prefix = "mcp.sessions")
 data class McpSessionProperties(
     val maxSessions: Int = McpSessionPrincipalBinder.MAX_SESSIONS,
-    val maxPerPrincipal: Int = McpSessionPrincipalBinder.MAX_SESSIONS_PER_PRINCIPAL,
+    /**
+     * `0` derives [resolvedMaxPerPrincipal] as `min(256, maxSessions)`.
+     * An explicit value must be in `1..maxSessions`.
+     */
+    val maxPerPrincipal: Int = 0,
     val idleTimeout: Duration = McpSessionPrincipalBinder.IDLE_TIMEOUT,
 ) {
+    val resolvedMaxPerPrincipal: Int =
+        if (maxPerPrincipal == 0) {
+            minOf(McpSessionPrincipalBinder.MAX_SESSIONS_PER_PRINCIPAL, maxSessions)
+        } else {
+            maxPerPrincipal
+        }
+
     init {
         require(maxSessions in 1..MAX_SESSIONS_CEILING) {
             "mcp.sessions.max-sessions must be in 1..$MAX_SESSIONS_CEILING"
         }
-        require(maxPerPrincipal in 1..maxSessions) {
+        require(resolvedMaxPerPrincipal in 1..maxSessions) {
             "mcp.sessions.max-per-principal must be in 1..mcp.sessions.max-sessions ($maxSessions)"
         }
         require(!idleTimeout.isNegative && !idleTimeout.isZero && idleTimeout <= MAX_IDLE_TIMEOUT) {
@@ -93,27 +103,11 @@ data class McpSessionProperties(
         }
     }
 
-    /**
-     * Write/probe timeout for stalled SSE streams: 5s at the default 30m idle timeout,
-     * scaled down proportionally for short test idle timeouts while remaining above
-     * [idleTimeout] so unrelated sessions visibly expire while a sibling stream stalls.
-     */
-    fun probeTimeout(): Duration {
-        val scaled = idleTimeout.multipliedBy(4)
-        return when {
-            scaled < MIN_PROBE_TIMEOUT -> MIN_PROBE_TIMEOUT
-            scaled > MAX_PROBE_TIMEOUT -> MAX_PROBE_TIMEOUT
-            else -> scaled
-        }
-    }
-
     companion object {
         const val MAX_SESSIONS_CEILING = 65_536
         val MAX_IDLE_TIMEOUT: Duration = Duration.ofHours(24)
         val MIN_SWEEP_INTERVAL: Duration = Duration.ofMillis(25)
         val MAX_SWEEP_INTERVAL: Duration = Duration.ofSeconds(30)
-        val MIN_PROBE_TIMEOUT: Duration = Duration.ofSeconds(1)
-        val MAX_PROBE_TIMEOUT: Duration = McpSessionPrincipalBinder.DEFAULT_PROBE_TIMEOUT
     }
 }
 
@@ -233,7 +227,15 @@ class McpHttpSecurityConfiguration {
                 initSessionTracker.remove()
             }
         }
-        next.handle(request)
+        val response = next.handle(request)
+        // The transport's own 404 means the SDK no longer has this session.
+        // A routing miss never enters this router, so it does not set the attribute.
+        if (response.statusCode().value() == HttpServletResponse.SC_NOT_FOUND &&
+            request.headers().header(McpSessionPrincipalBinder.HEADER).isNotEmpty()
+        ) {
+            request.servletRequest().setAttribute(McpSessionPrincipalFilter.SESSION_MISSING_ATTR, true)
+        }
+        response
     }
 
     @Bean
@@ -255,9 +257,8 @@ class McpHttpSecurityConfiguration {
         }
         return McpSessionPrincipalBinder(
             maxSessions = sessionProperties.maxSessions,
-            maxSessionsPerPrincipal = sessionProperties.maxPerPrincipal,
+            maxSessionsPerPrincipal = sessionProperties.resolvedMaxPerPrincipal,
             idleTimeout = sessionProperties.idleTimeout,
-            probeTimeout = sessionProperties.probeTimeout(),
             onSessionExpired = { sessionId ->
                 val released = try {
                     val handler = resolveDeleteHandler()
@@ -282,6 +283,9 @@ class McpHttpSecurityConfiguration {
             },
             onSessionActive = { sessionId ->
                 resourceSubscriptions.ifAvailable?.touch(sessionId)
+            },
+            onSessionClosed = { sessionId ->
+                resourceSubscriptions.ifAvailable?.forget(sessionId)
             },
         )
     }
@@ -311,16 +315,12 @@ class McpHttpSecurityConfiguration {
     }
 
     private fun installInitSessionTracker(transport: WebMvcStreamableServerTransportProvider) {
-        try {
-            val field = WebMvcStreamableServerTransportProvider::class.java
-                .getDeclaredField("sessionFactory")
-                .apply { isAccessible = true }
-            val current = field.get(transport) as? McpStreamableServerSession.Factory ?: return
-            if (current is TrackingSessionFactory) return
-            transport.setSessionFactory(TrackingSessionFactory(current, initSessionTracker))
-        } catch (failure: Exception) {
-            log.warn("Could not attach failed-initialize session tracker to MCP transport: {}", failure.message)
-        }
+        val field = WebMvcStreamableServerTransportProvider::class.java.getDeclaredField("sessionFactory")
+        field.isAccessible = true
+        val current = field.get(transport) as? McpStreamableServerSession.Factory
+            ?: error("MCP transport sessionFactory is missing; a failed initialize would leak an SDK session")
+        if (current is TrackingSessionFactory) return
+        transport.setSessionFactory(TrackingSessionFactory(current, initSessionTracker))
     }
 
     private class TrackingSessionFactory(
@@ -368,9 +368,10 @@ class McpHttpSecurityConfiguration {
 }
 
 /**
- * Periodically reclaims idle streamless sessions and dispatches bounded SSE
- * heartbeat probes on virtual threads so a stalled client never delays eviction
- * or probing for other sessions.
+ * Reclaims idle sessions that have no open GET stream. The sweep never writes
+ * to a socket, so a stalled SSE client cannot delay it. Open streams are kept
+ * alive by the SDK keep-alive ping; a failed write ends that stream, and the
+ * next sweep then applies [McpSessionPrincipalBinder]'s idle timeout.
  */
 class McpSessionSweepLifecycle(
     private val binder: McpSessionPrincipalBinder,
@@ -379,23 +380,15 @@ class McpSessionSweepLifecycle(
     @Volatile
     private var scheduler: ScheduledExecutorService? = null
 
-    @Volatile
-    private var probeExecutor: ExecutorService? = null
-
     @Synchronized
     override fun start() {
         if (scheduler != null) return
         val intervalMs = sweepInterval.toMillis().coerceAtLeast(1L)
-        val executor = Executors.newThreadPerTaskExecutor(
-            Thread.ofVirtual().name("mcp-sse-probe-", 0).factory(),
-        )
-        probeExecutor = executor
-        val dispatcher: (Runnable) -> Unit = { task -> executor.execute(task) }
         scheduler = Executors.newSingleThreadScheduledExecutor { task ->
             Thread(task, "mcp-session-reaper").apply { isDaemon = true }
         }.also {
             it.scheduleWithFixedDelay(
-                { runCatching { binder.reclaimIdleSessions(probeDispatcher = dispatcher) } },
+                { runCatching { binder.reclaimIdleSessions() } },
                 intervalMs,
                 intervalMs,
                 TimeUnit.MILLISECONDS,
@@ -407,8 +400,6 @@ class McpSessionSweepLifecycle(
     override fun stop() {
         scheduler?.shutdownNow()
         scheduler = null
-        probeExecutor?.shutdownNow()
-        probeExecutor = null
     }
 
     override fun isRunning(): Boolean = scheduler != null

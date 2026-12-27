@@ -96,6 +96,40 @@ class McpHttpIdentityIntegrationTest {
             HttpResponse.BodyHandlers.ofString(),
         )
         assertEquals(404, get("/mcp/", "reader-key").statusCode(), "a trailing slash is not a server fault")
+        val initialized = http.send(
+            HttpRequest.newBuilder(URI.create("$baseUrl/mcp"))
+                .header("Authorization", "Bearer reader-key")
+                .header("Accept", "application/json, text/event-stream")
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(
+                    """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"slash","version":"1"}}}""",
+                ))
+                .build(),
+            HttpResponse.BodyHandlers.ofString(),
+        )
+        assertEquals(200, initialized.statusCode())
+        val sessionId = initialized.headers().firstValue("Mcp-Session-Id").orElseThrow()
+        val slash = http.send(
+            HttpRequest.newBuilder(URI.create("$baseUrl/mcp/"))
+                .header("Authorization", "Bearer reader-key")
+                .header("Mcp-Session-Id", sessionId)
+                .header("Accept", "text/event-stream")
+                .GET()
+                .build(),
+            HttpResponse.BodyHandlers.ofString(),
+        )
+        assertEquals(404, slash.statusCode(), "a trailing slash is routing, not a missing session")
+        val stillThere = http.send(
+            HttpRequest.newBuilder(URI.create("$baseUrl/mcp"))
+                .header("Authorization", "Bearer reader-key")
+                .header("Mcp-Session-Id", sessionId)
+                .header("Accept", "application/json, text/event-stream")
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}"""))
+                .build(),
+            HttpResponse.BodyHandlers.ofString(),
+        )
+        assertEquals(200, stillThere.statusCode(), "a routing 404 must not drop the SDK session")
         assertEquals(400, get("/%6dcp", "reader-key").statusCode(), "an encoded path must not skip the /mcp filters")
         assertEquals(400, get("/%61uth/state", null).statusCode())
         assertEquals("none", environment.getProperty("server.forward-headers-strategy"))

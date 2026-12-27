@@ -99,7 +99,7 @@ class McpResourceSubscriptionFilterTest {
         assertEquals(-32600, mapper.readTree(response.contentAsString).path("error").path("code").asInt())
     }
 
-    @Test fun `other traffic passes through and a vanished session is forgotten`() {
+    @Test fun `other traffic passes through and only a successful DELETE forgets the session`() {
         post(subscribe("telegram://default/chat/42"))
         val body = """{"jsonrpc":"2.0","id":3,"method":"tools/list"}"""
         post(body)
@@ -107,6 +107,10 @@ class McpResourceSubscriptionFilterTest {
         assertTrue(registry.isSubscribed("telegram://default/chat/42"))
         downstreamStatus = 404
         post(body)
+        assertTrue(registry.isSubscribed("telegram://default/chat/42"), "a routing 404 must not drop subscriptions")
+        downstreamStatus = 200
+        val delete = MockHttpServletRequest("DELETE", "/mcp").apply { addHeader("Mcp-Session-Id", "s1") }
+        filter.doFilter(delete, MockHttpServletResponse(), chain)
         assertFalse(registry.isSubscribed("telegram://default/chat/42"))
     }
 

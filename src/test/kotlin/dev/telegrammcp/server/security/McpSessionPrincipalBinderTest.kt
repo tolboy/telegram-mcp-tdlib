@@ -1,7 +1,9 @@
 package dev.telegrammcp.server.security
 
-import jakarta.servlet.ServletOutputStream
-import jakarta.servlet.WriteListener
+import dev.telegrammcp.server.resource.ResourceSubscriptionRegistry
+import dev.telegrammcp.server.resource.TelegramResourceAccess
+import io.mockk.every
+import io.mockk.mockk
 import jakarta.servlet.http.HttpServletResponse
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
@@ -11,14 +13,11 @@ import org.springframework.mock.web.MockHttpServletRequest
 import org.springframework.mock.web.MockHttpServletResponse
 import org.springframework.security.core.context.SecurityContextHolder
 import tools.jackson.databind.json.JsonMapper
-import java.io.ByteArrayOutputStream
-import java.io.IOException
 import java.time.Duration
 import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
@@ -92,8 +91,11 @@ class McpSessionPrincipalBinderTest {
             start.countDown()
             val aliceGranted = aliceTasks.mapNotNull { it.get(5, TimeUnit.SECONDS) }
             val bobGranted = bobTasks.mapNotNull { it.get(5, TimeUnit.SECONDS) }
-            assertEquals(3, aliceGranted.size)
-            assertEquals(2, bobGranted.size)
+            // Either principal may win the race. The global cap is 5 and each cap is 3,
+            // so the only legal splits are (3, 2) and (2, 3).
+            assertEquals(5, aliceGranted.size + bobGranted.size)
+            assertTrue(aliceGranted.size in 2..3)
+            assertTrue(bobGranted.size in 2..3)
             assertEquals(5, binder.reservationCount())
             aliceGranted.forEach { it.close() }
             bobGranted.forEach { it.close() }
@@ -179,36 +181,6 @@ class McpSessionPrincipalBinderTest {
         assertEquals(listOf("abandoned", "streamed"), expired)
     }
 
-    @Test fun `dead probed stream detected on second write does not refresh idle clock while live stream survives`() {
-        var now = 0L
-        var deadWrites = 0
-        val binder = McpSessionPrincipalBinder(
-            maxSessions = 2,
-            maxSessionsPerPrincipal = 2,
-            idleTimeout = Duration.ofNanos(100),
-            nanoTime = { now },
-        )
-        assertNotNull(binder.reserve("a")).use { it.bind("dead") }
-        assertNotNull(binder.reserve("a")).use { it.bind("live") }
-        // First write after FIN succeeds locally; second write sees RST and returns false.
-        assertNotNull(binder.streamOpened("dead") { ++deadWrites == 1 })
-        assertNotNull(binder.streamOpened("live") { true })
-
-        now = 30
-        assertEquals(0, binder.reclaimIdleSessions()) // write #1 succeeds on both; touched stays 0
-        now = 60
-        assertEquals(0, binder.reclaimIdleSessions()) // write #2 fails on dead (removed without touching), succeeds on live
-        now = 100
-        assertEquals(1, binder.reclaimIdleSessions()) // dead expires right at t=100 (original touched=0)
-        assertEquals("Unknown MCP session", binder.decide("dead", "a"))
-        assertNull(binder.decide("live", "a"))
-
-        // Live stream continues surviving indefinitely across sweeps.
-        now = 500
-        assertEquals(0, binder.reclaimIdleSessions())
-        assertEquals(1, binder.sessionCount("a"))
-    }
-
     @Test fun `filter tracks servlet async SSE stream lifecycle and releases failed initialize reservations`() {
         var now = 0L
         val binder = McpSessionPrincipalBinder(
@@ -249,7 +221,6 @@ class McpSessionPrincipalBinderTest {
         now = 500
         assertEquals(0, binder.reclaimIdleSessions())
         assertEquals(1, binder.sessionCount("a"))
-        assertTrue(getRes.contentAsString.contains(": keep-alive\n\n"))
 
         // Completing the async SSE stream allows idle reclamation after idleTimeout.
         asyncContext.complete()
@@ -285,15 +256,17 @@ class McpSessionPrincipalBinderTest {
     @Test fun `session properties validate bounds and initialize validator rejects missing protocolVersion`() {
         val defaults = McpSessionProperties()
         assertEquals(4_096, defaults.maxSessions)
-        assertEquals(256, defaults.maxPerPrincipal)
+        assertEquals(0, defaults.maxPerPrincipal)
+        assertEquals(256, defaults.resolvedMaxPerPrincipal)
+        assertEquals(100, McpSessionProperties(maxSessions = 100).resolvedMaxPerPrincipal)
+        assertEquals(4, McpSessionProperties(maxSessions = 10, maxPerPrincipal = 4).resolvedMaxPerPrincipal)
         assertEquals(Duration.ofMinutes(30), defaults.idleTimeout)
         assertEquals(Duration.ofSeconds(30), defaults.sweepInterval())
-        assertEquals(Duration.ofSeconds(5), defaults.probeTimeout())
         assertEquals(Duration.ofMillis(50), McpSessionProperties(idleTimeout = Duration.ofMillis(200)).sweepInterval())
-        assertEquals(Duration.ofMillis(1_400), McpSessionProperties(idleTimeout = Duration.ofMillis(350)).probeTimeout())
 
         assertThrows<IllegalArgumentException> { McpSessionProperties(maxSessions = 0) }
         assertThrows<IllegalArgumentException> { McpSessionProperties(maxSessions = 4, maxPerPrincipal = 5) }
+        assertThrows<IllegalArgumentException> { McpSessionProperties(maxPerPrincipal = -1) }
         assertThrows<IllegalArgumentException> { McpSessionProperties(idleTimeout = Duration.ZERO) }
         assertThrows<IllegalArgumentException> { McpSessionProperties(idleTimeout = Duration.ofHours(25)) }
 
@@ -330,199 +303,115 @@ class McpSessionPrincipalBinderTest {
         )
     }
 
-    @Test fun `bounded async probes enforce global and per-principal caps and schedule fairly across principals`() {
-        var now = 0L
-        val dispatched = ArrayList<Runnable>()
-        val probedSessions = ArrayList<String>()
-        val binder = McpSessionPrincipalBinder(
-            maxSessions = 20,
-            maxSessionsPerPrincipal = 10,
-            idleTimeout = Duration.ofSeconds(30),
-            probeTimeout = Duration.ofSeconds(5),
-            maxInFlightProbes = 3,
-            maxInFlightProbesPerPrincipal = 2,
-            nanoTime = { now },
-        )
-        for (i in 1..4) {
-            val id = "alice-$i"
-            assertNotNull(binder.reserve("alice")).use { it.bind(id) }
-            assertNotNull(binder.streamOpenedWithResult(id, probe = {
-                probedSessions += id
-                McpSessionPrincipalBinder.ProbeResult.ALIVE
-            }))
+
+    @Test fun `a routing 404 keeps the owner and a transport 404 drops it`() {
+        val binder = McpSessionPrincipalBinder()
+        val filter = McpSessionPrincipalFilter(binder)
+        SecurityContextHolder.getContext().authentication = ApiKeyAuthToken("alice")
+        filter.doFilter(MockHttpServletRequest("POST", "/mcp"), MockHttpServletResponse()) { _, downstream ->
+            (downstream as HttpServletResponse).setHeader(McpSessionPrincipalBinder.HEADER, "s1")
         }
-        assertNotNull(binder.reserve("bob")).use { it.bind("bob-1") }
-        assertNotNull(binder.streamOpenedWithResult("bob-1", probe = {
-            probedSessions += "bob-1"
-            McpSessionPrincipalBinder.ProbeResult.ALIVE
-        }))
+        val routing = MockHttpServletRequest("GET", "/mcp/").apply {
+            addHeader(McpSessionPrincipalBinder.HEADER, "s1")
+        }
+        val routingResponse = MockHttpServletResponse()
+        filter.doFilter(routing, routingResponse) { _, downstream ->
+            (downstream as HttpServletResponse).status = 404
+        }
+        assertEquals(404, routingResponse.status)
+        assertTrue(binder.hasSession("s1"))
 
-        // Single sweep dispatches at most maxInFlightProbes (3), with at most 2 for alice
-        // and fair round-robin ensuring bob-1 gets probed alongside alice.
-        binder.reclaimIdleSessions(probeDispatcher = { dispatched += it })
-        assertEquals(3, dispatched.size)
-        assertEquals(3, binder.inFlightProbeCount())
-        assertEquals(2, binder.inFlightProbeCount("alice"))
-        assertEquals(1, binder.inFlightProbeCount("bob"))
-
-        // While those 3 probes are still in flight, another sweep dispatches nothing extra.
-        val secondSweep = ArrayList<Runnable>()
-        binder.reclaimIdleSessions(probeDispatcher = { secondSweep += it })
-        assertTrue(secondSweep.isEmpty())
-        assertEquals(3, binder.inFlightProbeCount())
-
-        // Complete the in-flight probes; bob-1 was included in the first batch.
-        dispatched.forEach { it.run() }
-        assertEquals(0, binder.inFlightProbeCount())
-        assertTrue("bob-1" in probedSessions)
-        assertEquals(2, probedSessions.count { it.startsWith("alice-") })
-
-        // Next sweep picks the unprobed alice sessions first (oldest lastProbeAttempt).
-        dispatched.clear()
-        probedSessions.clear()
-        now = TimeUnit.SECONDS.toNanos(1)
-        binder.reclaimIdleSessions(probeDispatcher = { dispatched += it })
-        dispatched.forEach { it.run() }
-        assertTrue("alice-3" in probedSessions && "alice-4" in probedSessions)
+        val missing = MockHttpServletRequest("GET", "/mcp").apply {
+            addHeader(McpSessionPrincipalBinder.HEADER, "s1")
+            setAttribute(McpSessionPrincipalFilter.SESSION_MISSING_ATTR, true)
+        }
+        val missingResponse = MockHttpServletResponse()
+        filter.doFilter(missing, missingResponse) { _, downstream ->
+            (downstream as HttpServletResponse).status = 404
+        }
+        assertEquals(404, missingResponse.status)
+        assertFalse(binder.hasSession("s1"))
     }
 
-    @Test fun `stuck async probe times out without refreshing touched and keeps task slot bounded until exit`() {
-        var now = 0L
-        val stalledCalls = AtomicInteger(0)
-        val deadCalls = AtomicInteger(0)
-        val expired = ArrayList<String>()
-        val probeEntered = CountDownLatch(1)
-        val releaseProbe = CountDownLatch(1)
-        val pool = Executors.newCachedThreadPool()
-        try {
-            val binder = McpSessionPrincipalBinder(
-                maxSessions = 4,
-                maxSessionsPerPrincipal = 2,
-                idleTimeout = Duration.ofMillis(100),
-                probeTimeout = Duration.ofMillis(200),
-                maxInFlightProbes = 4,
-                maxInFlightProbesPerPrincipal = 2,
-                nanoTime = { now },
-                onSessionExpired = { id -> expired += id; true },
-            )
-            assertNotNull(binder.reserve("alice")).use { it.bind("stalled") }
-            assertNotNull(binder.reserve("bob")).use { it.bind("idle-bob") }
-            assertNotNull(
-                binder.streamOpenedWithResult(
-                    sessionId = "stalled",
-                    probe = {
-                        probeEntered.countDown()
-                        releaseProbe.await(5, TimeUnit.SECONDS)
-                        McpSessionPrincipalBinder.ProbeResult.ALIVE
-                    },
-                    onStalled = { stalledCalls.incrementAndGet() },
-                    onDead = { deadCalls.incrementAndGet() },
-                ),
-            )
-
-            // Sweep 1 dispatches the probe for `stalled` without blocking the caller.
-            binder.reclaimIdleSessions(probeDispatcher = { pool.execute(it) })
-            assertTrue(probeEntered.await(2, TimeUnit.SECONDS))
-            assertEquals(1, binder.inFlightProbeCount("alice"))
-
-            // At t=120ms, idle-bob expires while `stalled`'s probe is still blocked.
-            now = TimeUnit.MILLISECONDS.toNanos(120)
-            assertEquals(1, binder.reclaimIdleSessions(probeDispatcher = { pool.execute(it) }))
-            assertEquals(listOf("idle-bob"), expired)
-            assertEquals(1, binder.sessionCount("alice"))
-
-            // At t=250ms (>= probeTimeout 200ms), watchdog removes `stalled`'s stream without
-            // refreshing `touched`, triggers onStalled, keeps the in-flight slot held until exit,
-            // and dispatches async eviction for `stalled`.
-            now = TimeUnit.MILLISECONDS.toNanos(250)
-            binder.reclaimIdleSessions(probeDispatcher = { pool.execute(it) })
-            assertEquals(1, stalledCalls.get())
-            assertEquals(1, binder.inFlightProbeCount("alice"))
-
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
-            while ("stalled" !in expired && System.nanoTime() < deadline) Thread.sleep(10)
-            assertTrue("stalled" in expired)
-            assertEquals(0, binder.sessionCount("alice"))
-
-            // Once the blocked probe finally returns, it calls onDead and releases its slot.
-            releaseProbe.countDown()
-            val slotDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
-            while (binder.inFlightProbeCount() > 0 && System.nanoTime() < slotDeadline) Thread.sleep(10)
-            assertEquals(0, binder.inFlightProbeCount())
-            assertEquals(1, deadCalls.get())
-        } finally {
-            releaseProbe.countDown()
-            pool.shutdownNow()
+    @Test fun `deleting a session completes a replay GET that never joined the listening stream`() {
+        val binder = McpSessionPrincipalBinder()
+        val filter = McpSessionPrincipalFilter(binder)
+        SecurityContextHolder.getContext().authentication = ApiKeyAuthToken("alice")
+        filter.doFilter(MockHttpServletRequest("POST", "/mcp"), MockHttpServletResponse()) { _, downstream ->
+            (downstream as HttpServletResponse).setHeader(McpSessionPrincipalBinder.HEADER, "s1")
         }
+        val get = MockHttpServletRequest("GET", "/mcp").apply {
+            isAsyncSupported = true
+            addHeader(McpSessionPrincipalBinder.HEADER, "s1")
+            addHeader("Last-Event-ID", "0")
+        }
+        filter.doFilter(get, MockHttpServletResponse()) { request, _ ->
+            request.startAsync(request, MockHttpServletResponse())
+        }
+        assertTrue(get.isAsyncStarted)
+        val delete = MockHttpServletRequest("DELETE", "/mcp").apply {
+            addHeader(McpSessionPrincipalBinder.HEADER, "s1")
+        }
+        filter.doFilter(delete, MockHttpServletResponse()) { _, downstream ->
+            (downstream as HttpServletResponse).status = 200
+        }
+        assertFalse(get.isAsyncStarted, "replay GET must end when the session is deleted")
+        assertFalse(binder.hasSession("s1"))
     }
 
-    @Test fun `LockingSseResponse bounds write and flush waits, never interleaves mid-frame, and markClosed never blocks`() {
-        val blockedInFlush = CountDownLatch(1)
-        val releaseFlush = CountDownLatch(1)
-        val sink = ByteArrayOutputStream()
-        val blockingDelegate = object : ServletOutputStream() {
-            @Volatile var blockNextFlush = false
-            override fun write(b: Int) = synchronized(sink) { sink.write(b) }
-            override fun write(b: ByteArray, off: Int, len: Int) = synchronized(sink) { sink.write(b, off, len) }
-            override fun flush() {
-                if (blockNextFlush) {
-                    blockedInFlush.countDown()
-                    releaseFlush.await(5, TimeUnit.SECONDS)
-                }
-            }
-            override fun isReady(): Boolean = true
-            override fun setWriteListener(writeListener: WriteListener?) {}
+    @Test fun `a subscribe that resumes after DELETE does not keep the subscription`() {
+        val registry = ResourceSubscriptionRegistry()
+        val binder = McpSessionPrincipalBinder(onSessionClosed = { registry.forget(it) })
+        val sessionFilter = McpSessionPrincipalFilter(binder)
+        val access = mockk<TelegramResourceAccess>()
+        every { access.permits(any()) } returns true
+        val subscriptionFilter = McpResourceSubscriptionFilter(registry, access)
+        SecurityContextHolder.getContext().authentication = ApiKeyAuthToken("alice")
+        val issued = MockHttpServletResponse()
+        sessionFilter.doFilter(MockHttpServletRequest("POST", "/mcp"), issued) { _, downstream ->
+            (downstream as HttpServletResponse).setHeader(McpSessionPrincipalBinder.HEADER, "s1")
         }
-        val mockRes = object : MockHttpServletResponse() {
-            override fun getOutputStream(): ServletOutputStream = blockingDelegate
-        }.apply { contentType = "text/event-stream" }
 
-        var now = 0L
-        val sse = McpSessionPrincipalFilter.LockingSseResponse(
-            response = mockRes,
-            probeTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(200),
-            nanoTime = { now },
-        )
-
-        // Mid-frame partial write: sendHeartbeat must return BUSY and never insert keep-alive mid-frame.
-        val out = sse.outputStream
-        out.write("event: message\ndata: {\"a\":1}".toByteArray(Charsets.UTF_8))
-        assertEquals(McpSessionPrincipalBinder.ProbeResult.BUSY, sse.sendHeartbeat())
-        out.write("\n\n".toByteArray(Charsets.UTF_8))
-        assertEquals(McpSessionPrincipalBinder.ProbeResult.ALIVE, sse.sendHeartbeat())
-        assertEquals("event: message\ndata: {\"a\":1}\n\n: keep-alive\n\n", sink.toString(Charsets.UTF_8))
-
-        // Block a heartbeat inside flush() and verify flush(), write(), and markClosed() do not hang.
-        blockingDelegate.blockNextFlush = true
+        val insideSubscribe = CountDownLatch(1)
+        val releaseSubscribe = CountDownLatch(1)
+        val subscribeDone = CountDownLatch(1)
         val pool = Executors.newSingleThreadExecutor()
-        try {
-            val probeFuture = pool.submit(Callable { sse.sendHeartbeat() })
-            assertTrue(blockedInFlush.await(2, TimeUnit.SECONDS))
-
-            // Concurrent flush() and flushBuffer() (used by DELETE / DefaultSseBuilder.complete())
-            // must return promptly instead of waiting on the stuck heartbeat lock.
-            val flushStart = System.nanoTime()
-            sse.flushBuffer()
-            out.flush()
-            val flushMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - flushStart)
-            assertTrue(flushMs < 500, "flushBuffer()/flush() waited ${flushMs}ms on stuck heartbeat lock")
-            assertTrue(sse.isBroken())
-
-            // Concurrent write() (Spring SSE event) must throw IOException immediately once broken.
-            val writeStart = System.nanoTime()
-            assertThrows<IOException> { out.write("data: next\n\n".toByteArray(Charsets.UTF_8)) }
-            val writeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - writeStart)
-            assertTrue(writeMs < 500, "write() waited ${writeMs}ms on stuck heartbeat lock")
-
-            // markClosed() is lock-free and never waits.
-            sse.markClosed()
-
-            releaseFlush.countDown()
-            probeFuture.get(2, TimeUnit.SECONDS)
-        } finally {
-            releaseFlush.countDown()
-            pool.shutdownNow()
+        val body = """{"jsonrpc":"2.0","id":2,"method":"resources/subscribe","params":{"uri":"telegram://personal/chats"}}"""
+        val worker = pool.submit {
+            SecurityContextHolder.getContext().authentication = ApiKeyAuthToken("alice")
+            try {
+                val request = MockHttpServletRequest("POST", "/mcp").apply {
+                    setContent(body.toByteArray())
+                    contentType = "application/json"
+                    addHeader(McpSessionPrincipalBinder.HEADER, "s1")
+                }
+                sessionFilter.doFilter(request, MockHttpServletResponse()) { req, res ->
+                    subscriptionFilter.doFilter(req, res) { _, downstream ->
+                        (downstream as HttpServletResponse).status = 200
+                        insideSubscribe.countDown()
+                        assertTrue(releaseSubscribe.await(5, TimeUnit.SECONDS))
+                    }
+                }
+            } finally {
+                subscribeDone.countDown()
+                SecurityContextHolder.clearContext()
+            }
         }
+        assertTrue(insideSubscribe.await(5, TimeUnit.SECONDS), "subscribe never entered the chain")
+        val delete = MockHttpServletRequest("DELETE", "/mcp").apply {
+            addHeader(McpSessionPrincipalBinder.HEADER, "s1")
+        }
+        sessionFilter.doFilter(delete, MockHttpServletResponse()) { req, res ->
+            subscriptionFilter.doFilter(req, res) { _, downstream ->
+                (downstream as HttpServletResponse).status = 200
+            }
+        }
+        releaseSubscribe.countDown()
+        assertTrue(subscribeDone.await(5, TimeUnit.SECONDS))
+        worker.get(5, TimeUnit.SECONDS)
+        pool.shutdownNow()
+        assertFalse(registry.isSubscribed("telegram://personal/chats"))
+        assertFalse(binder.hasSession("s1"))
     }
 
     @Test fun `evictOrphanSession cleans up unowned SDK sessions without touching owned sessions`() {

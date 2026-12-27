@@ -97,23 +97,35 @@ changes are dropped with one warning until the backlog drains.
   stream. Authenticated session owners can end a session immediately with
   `DELETE /mcp` (`spring.ai.mcp.server.streamable-http.disallow-delete` is
   `false` by default). Subscriptions are forgotten on a successful `DELETE`,
-  when the transport answers 404 for the session, and when an idle session
-  expires. A client without an open GET stream gets `404` after 30 idle
-  minutes (`mcp.sessions.idle-timeout`) and must initialize again; expiry
-  releases ownership, the SDK session, and any subscriptions together.
-  Sessions holding a live GET SSE stream stay alive and keep their
-  subscriptions refreshed while the stream remains connected; open GET streams
-  are probed asynchronously with SSE comment heartbeats (`: keep-alive`) under
-  bounded concurrency so disconnected or stalled clients (writes stalled past
-  5s) are closed and reclaimed without delaying other sessions. Session
-  capacity is capped both globally (`mcp.sessions.max-sessions`, default 4,096)
-  and per authenticated principal (`mcp.sessions.max-per-principal`, default
-  256, including in-flight initializations), and at most 4,096 sessions hold
-  subscriptions. Requests for an unknown session are answered 404 (and a
-  foreign session 403) by the session-principal filter before they reach
-  subscription tracking. Sessionless `/mcp` POST requests (such as
-  `initialize`) with bodies over 1 MiB are refused with HTTP 413 whether they
-  declare a `Content-Length` or use chunked transfer encoding.
+  when the transport itself answers 404 for that session, and when an idle
+  session expires. A 404 that comes from routing, such as `GET /mcp/`, does
+  not drop the owner or its subscriptions. A client without an open GET stream
+  gets `404` after 30 idle minutes (`mcp.sessions.idle-timeout`) and must
+  initialize again; expiry releases ownership, the SDK session, and any
+  subscriptions together. Sessions holding a live GET SSE stream stay alive.
+  The SDK sends a JSON-RPC `ping` on that stream every
+  `spring.ai.mcp.server.streamable-http.keep-alive-interval` (default 60s;
+  `MCP_KEEP_ALIVE_INTERVAL` overrides it). An unanswered ping does not close a
+  client that is still connected. A failed write ends that stream, and the
+  idle timeout then applies from the last real request. The first write after
+  a TCP FIN can succeed, so a dead client is usually detected on the second
+  ping. A client that stops reading blocks that one write until Tomcat's
+  connector write timeout (`server.tomcat.connection-timeout`, 20s unless
+  changed). Other pings in that same tick wait for it. Idle eviction runs on
+  its own thread and does not wait. While a stream is open, the idle sweep
+  refreshes resource subscriptions, because an SDK ping does not. A `GET` that
+  only replays events (`Last-Event-ID`) and never becomes the listening stream
+  is completed when the session is deleted. Session capacity is capped both
+  globally (`mcp.sessions.max-sessions`, default 4,096) and per authenticated
+  principal (`mcp.sessions.max-per-principal`; omit it or set `0` to use
+  `min(256, max-sessions)`, including in-flight initializations). At most
+  4,096 sessions hold subscriptions. Requests for an unknown session are
+  answered 404 (and a foreign session 403) by the session-principal filter
+  before they reach subscription tracking. A `/mcp` POST body over 1 MiB is
+  refused with HTTP 413 and JSON-RPC `-32600`, including a sessionless
+  `initialize` and a request that also sends `Mcp-Method` or `Mcp-Name`,
+  whether it declares a `Content-Length` or uses chunked transfer encoding.
+  A routing-header mismatch is still HTTP 400 with code `-32020`.
 - **stdio:** the SDK tracks subscriptions itself. The single local identity is
   re-checked before each notification. A coverage gap refreshes only the chats
   URI because the SDK's subscription list is not readable.

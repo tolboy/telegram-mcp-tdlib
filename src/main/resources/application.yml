@@ -25,6 +25,10 @@ spring:
           mcp-endpoint: /mcp
           # Allow authenticated session owners to end their sessions cleanly with DELETE.
           disallow-delete: false
+          # SDK ping interval for open GET streams. MCP_KEEP_ALIVE_INTERVAL or an
+          # explicit spring property replaces this. Idle eviction does not wait on
+          # these writes. A client that stops reading ends on Tomcat's write timeout.
+          keep-alive-interval: ${MCP_KEEP_ALIVE_INTERVAL:60s}
 
   # ── Jackson ────────────────────────────────────────────────────────────────
   jackson:
@@ -194,7 +198,8 @@ mcp:
   # idle-timeout and release ownership, SDK, and subscription state together.
   sessions:
     max-sessions: ${MCP_MAX_SESSIONS:4096}
-    max-per-principal: ${MCP_MAX_SESSIONS_PER_PRINCIPAL:256}
+    # 0 derives min(256, max-sessions). An explicit value must fit inside the global cap.
+    max-per-principal: ${MCP_MAX_SESSIONS_PER_PRINCIPAL:0}
     idle-timeout: ${MCP_SESSION_IDLE_TIMEOUT:30m}
   security:
     mode: ${MCP_AUTH_MODE:api-key}
@@ -396,6 +401,10 @@ logging:
     # can include tool payloads, which do not belong in default server logs.
     dev.telegrammcp.server: ${MCP_LOG_LEVEL:INFO}
     org.springframework.ai.mcp: ${MCP_LOG_LEVEL:INFO}
+    # A session with no open GET stream has nothing to ping. The SDK logs one
+    # warning per such session on every tick. That is not a failure. Scheduler
+    # errors are still logged.
+    io.modelcontextprotocol.util.KeepAliveScheduler: ERROR
     it.tdlight: INFO
   pattern:
     console: "%d{ISO8601} [%thread] [%X{traceId:-}] [%X{sessionId:-}] %-5level %logger{36} - %msg%n"
