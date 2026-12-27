@@ -200,10 +200,20 @@ class TelegramBusyException(
     val account: String,
     val maxConcurrentCalls: Int,
     val retryable: Boolean,
-) : McpException(
-    "Too many concurrent Telegram operations for account '$account' (limit $maxConcurrentCalls); " +
-        "request not sent",
-)
+    message: String,
+) : McpException(message) {
+    constructor(
+        account: String,
+        maxConcurrentCalls: Int,
+        retryable: Boolean,
+    ) : this(
+        account,
+        maxConcurrentCalls,
+        retryable,
+        "Too many concurrent Telegram operations for account '$account' (limit $maxConcurrentCalls); " +
+            "request not sent",
+    )
+}
 
 /** The caller supplied invalid or missing tool arguments. */
 class InvalidToolInputException(
