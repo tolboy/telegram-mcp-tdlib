@@ -14,6 +14,7 @@ import io.github.resilience4j.ratelimiter.RequestNotPermitted
 import io.micrometer.core.instrument.MeterRegistry
 import it.tdlight.client.SimpleTelegramClient
 import it.tdlight.jni.TdApi
+import java.time.InstantSource
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeoutException
@@ -35,6 +36,8 @@ internal class TdLibRequestExecutor(
     private val requestSettings: TdLibProperties.Requests,
     private val bulkhead: Bulkhead,
     private val timeoutHealth: TdLibTimeoutHealth,
+    /** Telegram's time of this account, for the lead time of schedules. */
+    private val telegramTime: InstantSource = InstantSource.system(),
 ) {
     private val log = StructuredLogger.forClass<TdLibRequestExecutor>()
 
@@ -138,7 +141,7 @@ internal class TdLibRequestExecutor(
             else -> null
         }
         if (state is TdApi.MessageSchedulingStateSendAtDate) {
-            ScheduleLeadTime.requireLeadTime(state.sendDate, "send_at", preWriteValidationFailed = true)
+            ScheduleLeadTime.requireLeadTime(state.sendDate, "send_at", telegramTime, preWriteValidationFailed = true)
         }
     }
 

@@ -67,7 +67,10 @@ formatting and use a new key for the changed request. Parser failures after an
 earlier write remain `UNKNOWN`; other parser errors keep their normal policies.
 A keyed `schedule_message` whose `send_at` falls below the 20-second minimum
 lead time before dispatch is saved as `REJECTED` the same way; use a new key
-with a later `send_at`.
+with a later `send_at`. The lead time is measured by Telegram's time for the
+sending account, as TDLib estimates it, so a wrong or changed local clock does not
+affect it. Until TDLib has reported that time, the local clock is used; until
+Telegram has answered TDLib, its estimate comes from the local clock or the last run.
 A send that was handed to
 TDLib and then timed out (`SEND_OUTCOME_UNKNOWN`, also when the tool-call
 deadline ended the wait) stays `UNKNOWN`; query `get_send_operation` instead of

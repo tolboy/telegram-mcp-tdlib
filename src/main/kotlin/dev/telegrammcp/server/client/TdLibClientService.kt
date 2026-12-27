@@ -19,6 +19,7 @@ import dev.telegrammcp.server.exception.TelegramApiException
 import it.tdlight.jni.TdApi
 import java.time.Duration
 import java.time.Instant
+import java.time.InstantSource
 import java.util.concurrent.TimeUnit
 
 /**
@@ -41,11 +42,12 @@ class TdLibClientService(
     /** Decides whether a full request timeout counts toward [circuitBreaker]. */
     internal val timeoutHealth: TdLibTimeoutHealth = TdLibTimeoutHealth.alwaysCounting(),
     textStyles: TextStyleState = TextStyleState(),
+    telegramTime: InstantSource = InstantSource.system(),
 ) : TelegramClientService {
 
     private val support = TdLibClientSupport(
         client, rateLimiter, circuitBreaker, meterRegistry, chatFolderState, messageSendTracker,
-        floodGate, requestSettings, bulkhead, timeoutHealth,
+        floodGate, requestSettings, bulkhead, timeoutHealth, telegramTime,
     )
     private val reads = TdLibReadAdapter(support)
     private val messages = TdLibMessageAdapter(support, reads)

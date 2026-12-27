@@ -2,7 +2,9 @@ package dev.telegrammcp.server.tool.message
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import dev.telegrammcp.server.client.ScheduleLeadTime
+import dev.telegrammcp.server.client.TelegramAccountContext
 import dev.telegrammcp.server.client.TelegramClientService
+import dev.telegrammcp.server.client.TelegramTime
 import dev.telegrammcp.server.exception.InvalidToolInputException
 import dev.telegrammcp.server.service.AuditService
 import dev.telegrammcp.server.service.EntityResolverService
@@ -19,6 +21,7 @@ import io.modelcontextprotocol.spec.McpSchema
 import org.springframework.stereotype.Component
 import java.time.Clock
 import java.time.Instant
+import java.time.InstantSource
 
 @Component
 class ListScheduledMessagesTool(
@@ -56,6 +59,8 @@ class ScheduleMessageTool(
     private val objectMapper: ObjectMapper,
     private val meterRegistry: MeterRegistry,
     private val sendOperations: dev.telegrammcp.server.service.SendOperationService? = null,
+    telegramTime: TelegramTime? = null,
+    accountContext: TelegramAccountContext? = null,
 ) : McpToolHandler {
     companion object {
         const val TOOL_NAME = "schedule_message"
@@ -77,7 +82,7 @@ class ScheduleMessageTool(
     private val log = StructuredLogger.forClass<ScheduleMessageTool>()
 
     @Volatile
-    internal var clock: Clock = Clock.systemUTC()
+    internal var clock: InstantSource = ScheduledMessageInputs.telegramClock(telegramTime, accountContext)
 
     override fun definition(): McpSchema.Tool = ToolSupport.definition(TOOL_NAME, "Schedule a Telegram text message for a future time", INPUT_SCHEMA, objectMapper)
 
@@ -125,6 +130,8 @@ class RescheduleMessageTool(
     private val auditService: AuditService,
     private val objectMapper: ObjectMapper,
     private val meterRegistry: MeterRegistry,
+    telegramTime: TelegramTime? = null,
+    accountContext: TelegramAccountContext? = null,
 ) : McpToolHandler {
     companion object {
         const val TOOL_NAME = "reschedule_message"
@@ -135,7 +142,7 @@ class RescheduleMessageTool(
     private val log = StructuredLogger.forClass<RescheduleMessageTool>()
 
     @Volatile
-    internal var clock: Clock = Clock.systemUTC()
+    internal var clock: InstantSource = ScheduledMessageInputs.telegramClock(telegramTime, accountContext)
 
     override fun definition(): McpSchema.Tool = ToolSupport.definition(TOOL_NAME, "Change the send time of a scheduled Telegram message", INPUT_SCHEMA, objectMapper)
 
@@ -193,6 +200,10 @@ class CancelScheduledMessageTool(
 }
 
 internal object ScheduledMessageInputs {
+    /** Telegram's time of the account selected for the current tool call. */
+    fun telegramClock(telegramTime: TelegramTime?, accountContext: TelegramAccountContext?): InstantSource =
+        if (telegramTime == null || accountContext == null) Clock.systemUTC() else telegramTime.source(accountContext::currentAccount)
+
     fun resolveChat(arguments: Map<String, Any>, resolver: EntityResolverService, guardrails: GuardrailService): Long {
         val chatId = resolver.resolve(arguments["chat_id"] ?: throw InvalidToolInputException("chat_id is required"))
         guardrails.validateChatAccess(chatId)
@@ -203,7 +214,7 @@ internal object ScheduledMessageInputs {
         arguments: Map<String, Any>,
         name: String,
         requireFuture: Boolean = true,
-        clock: Clock = Clock.systemUTC(),
+        clock: InstantSource = Clock.systemUTC(),
     ): Int {
         val raw = arguments[name] ?: throw InvalidToolInputException("$name is required")
         val seconds = when (raw) {
