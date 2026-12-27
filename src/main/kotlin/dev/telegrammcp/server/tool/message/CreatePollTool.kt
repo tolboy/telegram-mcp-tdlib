@@ -104,7 +104,8 @@ class CreatePollTool(
             guardrailService.validateInput(question)
             options.forEach(guardrailService::validateInput)
             guardrailService.validateChatAccess(chatId)
-            operationGuardService.checkPermission(TOOL_NAME, arguments)
+            // Charge the chat resolved above; the alias must not be looked up again.
+            operationGuardService.checkPermission(TOOL_NAME, arguments + ("chat_id" to chatId))
 
             log.withTool(TOOL_NAME).info("Creating poll in chat {} ({} options)", chatId, options.size)
 

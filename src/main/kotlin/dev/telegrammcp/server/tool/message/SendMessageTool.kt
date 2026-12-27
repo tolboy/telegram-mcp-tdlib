@@ -141,7 +141,10 @@ class SendMessageTool(
             val chatId = resolveChatId(arguments)
             val text = extractText(arguments)
             val parseMode = ToolInputParsers.parseMode(arguments)
-            val messageThreadId = ToolNumbers.specifiedLong(arguments, "message_thread_id")
+            val messageThreadId = ToolNumbers.specifiedInt(arguments, "message_thread_id")?.toLong()
+            if (messageThreadId != null && messageThreadId <= 0) {
+                throw InvalidToolInputException("message_thread_id must be positive")
+            }
             val replyMarkup = parseReplyMarkup(arguments["reply_markup"])
 
             log.withTool(TOOL_NAME).info(
@@ -152,13 +155,15 @@ class SendMessageTool(
             guardrailService.validateInput(text)
             guardrailService.validateChatAccess(chatId)
 
+            // Charge the chat resolved above; the alias must not be looked up again.
+            val admitted = arguments + ("chat_id" to chatId)
             if (key == null) {
-                operationGuardService.checkPermission(TOOL_NAME, arguments)
+                operationGuardService.checkPermission(TOOL_NAME, admitted)
                 telegramClient.sendMessage(chatId, text, parseMode, replyMarkup, messageThreadId)
             } else {
                 sendOperations.send(
                     key, chatId, listOf(TOOL_NAME, chatId, text, parseMode.name, messageThreadId, replyMarkup),
-                    beforeSend = { operationGuardService.checkPermission(TOOL_NAME, arguments) },
+                    beforeSend = { operationGuardService.checkPermission(TOOL_NAME, admitted) },
                 ) { telegramClient.sendMessage(chatId, text, parseMode, replyMarkup, messageThreadId) }
             }
     }

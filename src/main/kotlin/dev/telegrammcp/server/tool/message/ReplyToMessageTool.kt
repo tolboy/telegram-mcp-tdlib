@@ -126,12 +126,14 @@ class ReplyToMessageTool(
             }
             reply
         }
+        // Charge the chat resolved above; the alias must not be looked up again.
+        val admitted = arguments + ("chat_id" to chatId)
         if (key == null) {
-            operationGuardService.checkPermission(TOOL_NAME, arguments)
+            operationGuardService.checkPermission(TOOL_NAME, admitted)
             objectMapper.writeValueAsString(send())
         } else sendOperations.send(
             key, chatId, listOf(TOOL_NAME, chatId, messageId, text, parseMode.name),
-            beforeSend = { operationGuardService.checkPermission(TOOL_NAME, arguments) }, send = send,
+            beforeSend = { operationGuardService.checkPermission(TOOL_NAME, admitted) }, send = send,
         )
     }
 

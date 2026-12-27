@@ -129,15 +129,13 @@ class RescheduleMessageTool(
 
     override fun execute(exchange: McpSyncServerExchange, arguments: Map<String, Any>): McpSchema.CallToolResult =
         ToolSupport.execute(TOOL_NAME, arguments, objectMapper, meterRegistry, log, "Failed to reschedule message", auditService) {
-            operationGuardService.checkPermission(TOOL_NAME, arguments)
+            operationGuardService.checkPolicy(TOOL_NAME, arguments)
             val chatId = ScheduledMessageInputs.resolveChat(arguments, entityResolver, guardrailService)
             val messageId = ScheduledMessageInputs.requiredPositiveLong(arguments, "message_id")
-            val scheduled = telegramClient.rescheduleMessage(
-                chatId,
-                messageId,
-                ScheduledMessageInputs.futureEpochSeconds(arguments, "send_at"),
-                ScheduledMessageInputs.repeatPeriod(arguments),
-            )
+            val sendAt = ScheduledMessageInputs.futureEpochSeconds(arguments, "send_at")
+            val repeatPeriod = ScheduledMessageInputs.repeatPeriod(arguments)
+            operationGuardService.checkPermission(TOOL_NAME, arguments + ("chat_id" to chatId))
+            val scheduled = telegramClient.rescheduleMessage(chatId, messageId, sendAt, repeatPeriod)
             mapOf(
                 "chat_id" to chatId,
                 "message_id" to scheduled.message.messageId,

@@ -70,7 +70,9 @@ class RecoverableSendToolsTest {
             val receipt = (result.structuredContent() as Map<*, *>)["data"] as Map<*, *>
             assertEquals(true, receipt["replayed"])
             assertEquals(if (tool is ScheduleMessageTool) "SCHEDULED" else "SENT", receipt["status"])
-            verify(exactly = 1) { guard.checkPermission(tool.definition().name(), arguments) }
+            // Admission receives the resolved numeric destination.
+            val destination = if (tool is ForwardMessageTool) "to_chat_id" else "chat_id"
+            verify(exactly = 1) { guard.checkPermission(tool.definition().name(), arguments + (destination to 42L)) }
         }
         verify(exactly = 1) { client.sendFile(any(), any(), any()) }
         verify(exactly = 1) { client.sendVoice(any(), any(), any(), any()) }

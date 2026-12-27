@@ -113,7 +113,7 @@ class StagedUploadRecoveryTest {
                 assertFalse(replay.isError, "A fresh staging UUID must not conflict with ${tool.definition().name()} replay")
                 assertEquals("SENT", receipt(replay)["status"])
                 assertEquals(true, receipt(replay)["replayed"])
-                verify(exactly = 1) { guard.checkPermission(tool.definition().name(), arguments) }
+                verify(exactly = 1) { guard.checkPermission(tool.definition().name(), arguments + ("chat_id" to 42L)) }
             }
         }
         verify(exactly = 1) { client.sendFile(any(), any(), any()) }
@@ -144,7 +144,7 @@ class StagedUploadRecoveryTest {
             assertEquals(true, receipt(replay)["replayed"])
             assertTrue(Files.exists(dispatched), "An unresolved send still owns its original bytes")
             verify(exactly = 1) { client.sendFile(any(), any(), any()) }
-            verify(exactly = 1) { guard.checkPermission("send_file", arguments) }
+            verify(exactly = 1) { guard.checkPermission("send_file", arguments + ("chat_id" to 42L)) }
         }
     }
 

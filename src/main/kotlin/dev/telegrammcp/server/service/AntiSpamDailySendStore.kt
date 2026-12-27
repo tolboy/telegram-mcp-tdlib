@@ -1,14 +1,17 @@
 package dev.telegrammcp.server.service
 
+import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ObjectNode
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import dev.telegrammcp.server.client.McpCallCancelledException
 import dev.telegrammcp.server.exception.TelegramTimeoutException
 import java.io.IOException
+import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 import java.time.Clock
 import java.time.Instant
@@ -30,8 +33,13 @@ import java.util.concurrent.ConcurrentHashMap
  */
 internal class AntiSpamDailySendStore(
     private val paths: PlatformPaths,
+    private val syncDirectory: (Path) -> Unit = ::syncDirectoryEntries,
 ) {
+    // Reject ambiguous files: with a repeated key or a second document, a lenient
+    // parser would silently pick one of two counts.
     private val mapper: ObjectMapper = jacksonObjectMapper()
+        .enable(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+        .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
     private val preparedDirectories = ConcurrentHashMap.newKeySet<Path>()
 
     internal val rootDirectory: Path
@@ -41,13 +49,11 @@ internal class AntiSpamDailySendStore(
         accountDirectory(account).resolve(STATE_FILE_NAME)
 
     internal sealed interface ConsumeResult {
-        val timestamp: Instant
-
-        data class Admitted(val newCount: Long, override val timestamp: Instant) : ConsumeResult
+        data class Admitted(val newCount: Long) : ConsumeResult
         data class Rejected(
             val currentCount: Long,
             val remaining: Long,
-            override val timestamp: Instant,
+            val timestamp: Instant,
         ) : ConsumeResult
     }
 
@@ -90,7 +96,7 @@ internal class AntiSpamDailySendStore(
                 } else {
                     val updated = current + costLong
                     writeState(stateFile, DailySendRecord(date = today, count = updated))
-                    ConsumeResult.Admitted(newCount = updated, timestamp = nowInstant)
+                    ConsumeResult.Admitted(newCount = updated)
                 }
             }
         } catch (error: DailySendStoreException) {
@@ -115,6 +121,9 @@ internal class AntiSpamDailySendStore(
         }
         DurableFiles.privateDirectory(root)
         DurableFiles.privateDirectory(accountDir)
+        // The directories may be new: persist their own entries before the first counter relies on them.
+        syncDirectory(root.parent)
+        syncDirectory(root)
         if (preparedDirectories.size >= MAX_PREPARED_CACHE_SIZE) {
             preparedDirectories.clear()
         }
@@ -171,6 +180,9 @@ internal class AntiSpamDailySendStore(
                 "count" to record.count,
             )
             DurableFiles.write(file, mapper.writeValueAsBytes(payload))
+            // The rename is durable only once the directory is synced; without this a
+            // power loss after the send could bring the old count back.
+            syncDirectory(file.parent)
         } catch (error: Exception) {
             throw DailySendStoreException(
                 "account-wide daily send cap state could not be saved; refusing send rather than resetting count",
@@ -204,6 +216,16 @@ internal class AntiSpamDailySendStore(
         private const val MAX_STATE_FILE_BYTES = 256L
         private const val MAX_PREPARED_CACHE_SIZE = 1_024
         private val ALLOWED_KEYS = setOf("date", "count")
+
+        /**
+         * Forces a directory's entries to disk on POSIX systems. Windows offers no
+         * such call (a directory cannot be opened as a file), so there a power loss
+         * right after the rename can still restore the previous count.
+         */
+        private fun syncDirectoryEntries(directory: Path) {
+            if ("posix" !in directory.fileSystem.supportedFileAttributeViews()) return
+            FileChannel.open(directory, StandardOpenOption.READ).use { it.force(true) }
+        }
 
         internal fun accountDigest(account: String): String =
             MessageDigest.getInstance("SHA-256")

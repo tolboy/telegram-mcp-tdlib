@@ -1,5 +1,6 @@
 package dev.telegrammcp.server.tool
 
+import dev.telegrammcp.server.service.AntiSpamGuardService
 import dev.telegrammcp.server.service.OperationGuardService
 import dev.telegrammcp.server.service.SendOperationService
 import java.nio.file.Files
@@ -22,16 +23,19 @@ object RecoverableSend {
         arguments: Map<String, Any>, chatId: Long, parameters: List<Any?>,
         expectedCount: Int = 1, scheduled: Boolean = false,
         validateBeforeCharge: () -> Unit = {}, send: () -> Any): Any {
+        // Charge the chat this send goes to. Resolving the alias a second time could name
+        // another chat if it moved while the file was staged or the quota lock was awaited.
+        val admitted = AntiSpamGuardService.destinationField(tool)?.let { arguments + (it to chatId) } ?: arguments
         if (SendOperationService.key(arguments) == null) {
             validateBeforeCharge()
-            guard.checkPermission(tool, arguments)
+            guard.checkPermission(tool, admitted)
             return send()
         }
         return requireNotNull(service) { "Send operation storage unavailable" }.execute(
             arguments, chatId, listOf(tool, chatId) + parameters,
             {
                 validateBeforeCharge()
-                guard.checkPermission(tool, arguments)
+                guard.checkPermission(tool, admitted)
             }, expectedCount, scheduled, send,
         )
     }

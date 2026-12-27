@@ -6,6 +6,7 @@ import dev.telegrammcp.server.client.ToolCallDeadline
 import dev.telegrammcp.server.config.AntiSpamProperties
 import dev.telegrammcp.server.config.AntiSpamProperties.RuleProps
 import dev.telegrammcp.server.exception.AntiSpamException
+import dev.telegrammcp.server.exception.EntityNotFoundException
 import dev.telegrammcp.server.exception.InvalidToolInputException
 import dev.telegrammcp.server.exception.TelegramTimeoutException
 import dev.telegrammcp.server.model.EntityIdentifier
@@ -387,7 +388,7 @@ class AntiSpamGuardService @Autowired constructor(
         // Resolve target chat outside any lock so network lookups never block
         // concurrent quota checks.
         val account = currentAccountLabel()
-        val target = resolveTarget(arguments, rule)
+        val target = resolveTarget(toolName, arguments, rule)
         val external = !isInternalTarget(account, target.chatId)
 
         val maxOps = if (external) rule.maxOpsExternal ?: rule.maxOps else rule.maxOps
@@ -441,17 +442,11 @@ class AntiSpamGuardService @Autowired constructor(
 
                 // 4. Account-wide daily outgoing message cap (still atomic under
                 //    this account's lock, never holding a ConcurrentHashMap bin).
-                var commitInstant = checkInstant
                 if (rejection == null && globalSendCost > 0) {
                     val store = dailySendStore!!
                     try {
                         when (val result = store.tryConsume(account, clock, globalSendCost, props.globalDailySendCap)) {
-                            is AntiSpamDailySendStore.ConsumeResult.Admitted -> {
-                                // Use the post-lock UTC timestamp for the sliding
-                                // window, duplicate cache, and daily counter.
-                                commitInstant = result.timestamp
-                                decisionInstant = result.timestamp
-                            }
+                            is AntiSpamDailySendStore.ConsumeResult.Admitted -> Unit
                             is AntiSpamDailySendStore.ConsumeResult.Rejected -> {
                                 val cap = props.globalDailySendCap
                                 val detail = if (globalSendCost > 1) {
@@ -477,7 +472,8 @@ class AntiSpamGuardService @Autowired constructor(
                 }
 
                 // 5. Atomic commit: only reached when every check (including durable
-                //    global cap) passes; uses post-wait timestamp and UTC day.
+                //    global cap) passes. The clock is read again here: a slow lock or
+                //    disk write must not age the entry before the send even starts.
                 if (rejection == null && !rule.exempt) {
                     commitAdmitted(
                         accountState = accountState,
@@ -486,7 +482,7 @@ class AntiSpamGuardService @Autowired constructor(
                         windowSubKey = windowSubKey,
                         dedupKey = dedupKey,
                         windowMs = windowMs,
-                        commitInstant = commitInstant,
+                        commitInstant = clock.instant(),
                     )
                 }
             } finally {
@@ -581,7 +577,7 @@ class AntiSpamGuardService @Autowired constructor(
 
         // 1. Per-tool daily cap (isolated per account and tool; resets on UTC day boundary).
         if (rule.dailyMax > 0) {
-            val currentDaily = if (toolState != null && toolState.dailyDate == today) toolState.dailyCount else 0L
+            val currentDaily = toolState?.dailyCountOn(today) ?: 0L
             if (currentDaily >= rule.dailyMax) {
                 return Rejection("daily limit ${rule.dailyMax}/day reached", null)
             }
@@ -618,7 +614,7 @@ class AntiSpamGuardService @Autowired constructor(
                     earliestAccountRetryAfterMs(accountState, now, today),
                 )
             }
-        } else if (toolState != null && activeInBucket == 0 && toolState.windows.size >= maxActiveWindowsPerTool) {
+        } else if (toolState != null && bucket == null && toolState.windows.size >= maxActiveWindowsPerTool) {
             val maxRuleWindowMs = maxOf(rule.windowMs, rule.windowMsExternal ?: rule.windowMs)
             val activeWindows = toolState.windows.values.count { it.hasActiveForSweep(now, maxRuleWindowMs) }
             if (activeWindows >= maxActiveWindowsPerTool) {
@@ -691,11 +687,9 @@ class AntiSpamGuardService @Autowired constructor(
             state.dedup[dedupKey] = DedupEntry(lastSeenMs = now, dedupWindowMs = rule.dedupWindowMs)
         }
         if (rule.dailyMax > 0) {
-            if (state.dailyDate != today) {
-                state.dailyDate = today
-                state.dailyCount = 0L
-            }
-            state.dailyCount++
+            // A newer stored day keeps its date and count if the clock went backwards.
+            state.dailyCount = state.dailyCountOn(today) + 1L
+            if (state.dailyDate?.isBefore(today) != false) state.dailyDate = today
         }
     }
 
@@ -768,7 +762,7 @@ class AntiSpamGuardService @Autowired constructor(
     }
 
     private fun isToolIdleAt(toolName: String, toolState: ToolQuotaState, now: Long, today: LocalDate): Boolean {
-        if (toolState.dailyCount > 0L && toolState.dailyDate == today) return false
+        if (toolState.dailyCountOn(today) > 0L) return false
         val rule = effectiveRule(toolName)
         val maxRuleWindowMs = maxOf(rule.windowMs, rule.windowMsExternal ?: rule.windowMs)
         if (toolState.windows.values.any { it.hasActiveForSweep(now, maxRuleWindowMs) }) return false
@@ -809,7 +803,9 @@ class AntiSpamGuardService @Autowired constructor(
             }
         }
 
-        if (toolState.dailyDate != null && toolState.dailyDate != today) {
+        // Only an older day expires: this sweep may have read the clock before
+        // midnight, or the clock may have been set back.
+        if (toolState.dailyCountOn(today) == 0L) {
             toolState.dailyDate = null
             toolState.dailyCount = 0L
         }
@@ -849,7 +845,7 @@ class AntiSpamGuardService @Autowired constructor(
                 val activeUntil = entry.activeUntilMs(rule.dedupWindowMs)
                 if (activeUntil > now) toolIdleAt = maxOf(toolIdleAt, activeUntil)
             }
-            if (toolState.dailyDate == today && toolState.dailyCount > 0L) {
+            if (toolState.dailyCountOn(today) > 0L) {
                 toolIdleAt = maxOf(toolIdleAt, nextMidnightMs)
             }
             if (toolIdleAt > now) {
@@ -902,43 +898,55 @@ class AntiSpamGuardService @Autowired constructor(
         return policy.effectiveRule(toolName, base)
     }
 
-    private fun resolveTarget(arguments: Map<String, Any>, rule: RuleProps): ResolvedTarget {
-        val rawChat = if (rule.keyField in CHAT_TARGET_FIELDS) {
-            arguments[rule.keyField]
-        } else {
-            arguments["chat_id"] ?: arguments["to_chat_id"]
-        }
+    /**
+     * Resolves the chat the tool acts on. Only the tool's own destination field
+     * counts ([destinationField]): handlers ignore undeclared arguments, so an
+     * extra `chat_id` must not choose the scope or the window.
+     */
+    private fun resolveTarget(toolName: String, arguments: Map<String, Any>, rule: RuleProps): ResolvedTarget {
+        val keyedByChat = rule.keyField in CHAT_TARGET_FIELDS
+        val rawChat = destinationField(toolName)?.let { arguments[it] }
 
         var resolvedChatId: Long? = null
         var canonicalChatKey: String? = null
         if (rawChat != null) {
-            val identifier = EntityIdentifier.parse(rawChat)
-            when (identifier) {
-                is EntityIdentifier.NumericId -> {
-                    resolvedChatId = identifier.id
-                    canonicalChatKey = identifier.id.toString()
-                }
-                is EntityIdentifier.Username,
-                is EntityIdentifier.PhoneNumber,
-                is EntityIdentifier.SelfChat,
-                -> {
-                    if (entityResolver != null) {
-                        val id = entityResolver.resolve(rawChat)
-                        resolvedChatId = id
-                        canonicalChatKey = id.toString()
-                    } else {
-                        canonicalChatKey = canonicalUnresolvedKey(identifier)
-                    }
-                }
+            if (keyedByChat || rule.maxOpsExternal != null || rule.windowMsExternal != null) {
+                val (id, key) = resolveChat(rawChat, destinationField(toolName)!!)
+                resolvedChatId = id
+                canonicalChatKey = key
+            } else {
+                // The chat cannot change this rule's outcome: label numeric IDs for
+                // the digest, but start no lookup the handler has not asked for.
+                resolvedChatId = (runCatching { EntityIdentifier.parse(rawChat) }.getOrNull() as? EntityIdentifier.NumericId)?.id
             }
         }
 
         val key = when {
             rule.keyField == null -> null
-            rule.keyField in CHAT_TARGET_FIELDS -> canonicalChatKey
+            keyedByChat -> canonicalChatKey
             else -> arguments[rule.keyField]?.toString()
         }
         return ResolvedTarget(chatId = resolvedChatId, key = key)
+    }
+
+    /**
+     * Handlers log a failure's message and stack trace, so errors raised here name
+     * the argument and never repeat the username or phone number in it.
+     */
+    private fun resolveChat(rawChat: Any, field: String): Pair<Long?, String> {
+        val identifier = try {
+            EntityIdentifier.parse(rawChat)
+        } catch (_: InvalidToolInputException) {
+            throw InvalidToolInputException("$field must be a numeric ID, @username, +phone, or 'self'")
+        }
+        if (identifier is EntityIdentifier.NumericId) return identifier.id to identifier.id.toString()
+        val resolver = entityResolver ?: return null to canonicalUnresolvedKey(identifier)
+        val id = try {
+            resolver.resolve(rawChat)
+        } catch (_: EntityNotFoundException) {
+            throw EntityNotFoundException("the chat given in $field")
+        }
+        return id to id.toString()
     }
 
     private fun canonicalUnresolvedKey(identifier: EntityIdentifier): String = when (identifier) {
@@ -991,8 +999,12 @@ class AntiSpamGuardService @Autowired constructor(
         val windows = HashMap<String, WindowBucket>()
         val dedup = HashMap<String, DedupEntry>()
 
+        /** The count that applies on [today]; one stored for a newer day still counts. */
+        fun dailyCountOn(today: LocalDate): Long =
+            if (dailyDate?.isBefore(today) == false) dailyCount else 0L
+
         fun isIdle(today: LocalDate): Boolean =
-            windows.isEmpty() && dedup.isEmpty() && (dailyCount == 0L || dailyDate != today)
+            windows.isEmpty() && dedup.isEmpty() && dailyCountOn(today) == 0L
     }
 
     private class WindowBucket(
@@ -1165,6 +1177,38 @@ class AntiSpamGuardService @Autowired constructor(
             "set_admin_rights",
             "register_internal_chat",
         )
+
+        /**
+         * Write tools without a fixed target chat. Checked against the registered
+         * schemas by `AntiSpamDestinationFieldTest`.
+         */
+        internal val TOOLS_WITHOUT_DESTINATION: Set<String> = setOf(
+            "create_group",
+            "create_channel",
+            "create_supergroup",
+            "add_contact",
+            "delete_contact",
+            "block_user",
+            "unblock_user",
+            "update_profile",
+            "set_profile_photo",
+            "delete_profile_photo",
+            "join_chat_by_link",
+            "subscribe_public_channel",
+            "configure_chat_folder",
+            "delete_chat_folder",
+            "reorder_chat_folders",
+            "set_privacy_settings",
+            // Its chat_id is read only for chat scopes and ignored for the others.
+            "set_bot_commands",
+        )
+
+        /** Argument that names the chat [toolName] acts on, or null when it has none. */
+        internal fun destinationField(toolName: String): String? = when (toolName) {
+            "forward_message" -> "to_chat_id"
+            in TOOLS_WITHOUT_DESTINATION -> null
+            else -> "chat_id"
+        }
 
         /**
          * Number of outgoing messages a tool invocation represents for the

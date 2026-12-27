@@ -1,5 +1,6 @@
 package dev.telegrammcp.server.service
 
+import ch.qos.logback.classic.Level
 import ch.qos.logback.classic.Logger
 import ch.qos.logback.classic.spi.ILoggingEvent
 import ch.qos.logback.core.read.ListAppender
@@ -9,14 +10,19 @@ import dev.telegrammcp.server.client.TelegramAccountRegistry
 import dev.telegrammcp.server.client.TelegramClientService
 import dev.telegrammcp.server.config.AntiSpamProperties
 import dev.telegrammcp.server.config.AntiSpamProperties.RuleProps
+import dev.telegrammcp.server.config.McpSecurityProperties
 import dev.telegrammcp.server.config.ServerModeProperties
 import dev.telegrammcp.server.exception.AntiSpamException
 import dev.telegrammcp.server.exception.ConfirmationRequiredException
 import dev.telegrammcp.server.exception.ReadOnlyModeException
+import dev.telegrammcp.server.exception.TelegramApiException
 import dev.telegrammcp.server.model.ParseMode
 import dev.telegrammcp.server.model.ScheduledMessage
 import dev.telegrammcp.server.model.TelegramMessage
 import dev.telegrammcp.server.tool.executeChecked
+import dev.telegrammcp.server.tool.message.EditMessageTool
+import dev.telegrammcp.server.tool.message.InlineButtonTokens
+import dev.telegrammcp.server.tool.message.PressInlineButtonTool
 import dev.telegrammcp.server.tool.message.ScheduleMessageTool
 import dev.telegrammcp.server.tool.message.SendMessageTool
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
@@ -24,6 +30,7 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 import io.modelcontextprotocol.server.McpSyncServerExchange
+import io.modelcontextprotocol.spec.McpSchema
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertDoesNotThrow
 import org.junit.jupiter.api.assertThrows
@@ -716,6 +723,175 @@ class AntiSpamGuardServiceTest {
                     mapOf("chat_id" to 42, "text" to "later-2", "send_at" to future, "idempotency_key" to "s2"),
                 ).isError,
             )
+        }
+    }
+
+    private fun clockedGuard(
+        clock: Clock,
+        rules: Map<String, RuleProps> = emptyMap(),
+        internalChatIds: List<Long> = emptyList(),
+        entityResolver: EntityResolverService? = null,
+        maxActiveWindowsPerTool: Int = AntiSpamGuardService.DEFAULT_MAX_ACTIVE_WINDOWS_PER_TOOL,
+    ): AntiSpamGuardService {
+        val props = AntiSpamProperties(rules = rules, internalChatIds = internalChatIds, overridesFile = null)
+        return AntiSpamGuardService(
+            props = props,
+            meterRegistry = SimpleMeterRegistry(),
+            policy = AntiSpamPolicyService(props),
+            entityResolver = entityResolver,
+            clock = clock,
+            maxActiveWindowsPerTool = maxActiveWindowsPerTool,
+        )
+    }
+
+    @Test
+    fun `an undeclared chat argument cannot select a second window for a tool without a destination`() {
+        val client = mockk<TelegramClientService>()
+        every { client.resolveUsername("ops_admin") } returns 99L
+        val clock = MutableClock(Instant.parse("2026-12-26T12:00:00Z"))
+        for (extra in listOf("chat_id" to "@ops_admin", "chat_id" to 99L, "to_chat_id" to 99L)) {
+            val guard = clockedGuard(clock, internalChatIds = listOf(99L), entityResolver = EntityResolverService(client))
+            guard.check("create_channel", mapOf("title" to "first", "confirmed" to true))
+            assertThrows<AntiSpamException>("undeclared $extra opened another window") {
+                guard.check("create_channel", mapOf("title" to "second", "confirmed" to true, extra))
+            }
+        }
+
+        // The same holds when an operator scopes such a tool by a field it does not have.
+        val keyed = clockedGuard(
+            clock,
+            rules = mapOf("create_channel" to RuleProps(maxOps = 1, windowMs = 60_000L, keyField = "chat_id")),
+        )
+        keyed.check("create_channel", mapOf("title" to "first", "chat_id" to 1L))
+        assertThrows<AntiSpamException> {
+            keyed.check("create_channel", mapOf("title" to "second", "chat_id" to 2L))
+        }
+
+        // forward_message only has to_chat_id; an extra chat_id must not make an external target internal.
+        val forward = clockedGuard(
+            clock,
+            rules = mapOf("forward_message" to RuleProps(maxOps = 30, maxOpsExternal = 1, windowMs = 60_000L)),
+            internalChatIds = listOf(99L),
+        )
+        forward.check("forward_message", mapOf("from_chat_id" to 1L, "to_chat_id" to 5L, "message_ids" to listOf(1)))
+        assertThrows<AntiSpamException> {
+            forward.check(
+                "forward_message",
+                mapOf("from_chat_id" to 1L, "to_chat_id" to 5L, "message_ids" to listOf(2), "chat_id" to 99L),
+            )
+        }
+    }
+
+    @Test
+    fun `neither a stale sweep nor a clock rollback reopens a newer day's allowance`() {
+        val clock = MutableClock(Instant.parse("2026-12-27T00:00:01Z"))
+        val guard = clockedGuard(
+            clock,
+            rules = mapOf("create_topic" to RuleProps(maxOps = 5, windowMs = 1_000L, keyField = "chat_id", dailyMax = 1)),
+        )
+        guard.check("create_topic", mapOf("chat_id" to 1L))
+
+        // A sweep that read the clock before midnight, or a clock set back, sees yesterday's date.
+        clock.advance(Duration.ofSeconds(-2))
+        guard.evictIdle()
+        assertEquals(1, guard.trackedDailyCounterCount(), "A sweep for an older day dropped the newer day's count")
+        assertThrows<AntiSpamException> { guard.check("create_topic", mapOf("chat_id" to 2L)) }
+
+        clock.advance(Duration.ofMinutes(5))
+        val blocked = assertThrows<AntiSpamException> { guard.check("create_topic", mapOf("chat_id" to 3L)) }
+        assertTrue(blocked.message.contains("daily limit 1/day"), blocked.message)
+
+        // The next real day still starts from zero.
+        clock.advance(Duration.ofDays(1))
+        assertDoesNotThrow { guard.check("create_topic", mapOf("chat_id" to 4L)) }
+    }
+
+    @Test
+    fun `sends counted while the clock is behind still belong to the newer day`() {
+        val clock = MutableClock(Instant.parse("2026-12-27T00:00:01Z"))
+        val guard = clockedGuard(
+            clock,
+            rules = mapOf("create_topic" to RuleProps(maxOps = 5, windowMs = 1_000L, keyField = "chat_id", dailyMax = 2)),
+        )
+        guard.check("create_topic", mapOf("chat_id" to 1L))
+        clock.advance(Duration.ofSeconds(-2))
+        guard.check("create_topic", mapOf("chat_id" to 2L))
+        clock.advance(Duration.ofSeconds(4))
+        assertThrows<AntiSpamException> { guard.check("create_topic", mapOf("chat_id" to 3L)) }
+    }
+
+    @Test
+    fun `a chat that already has a window is admitted at capacity while a new chat is refused`() {
+        val clock = MutableClock(Instant.parse("2026-12-26T12:00:00Z"))
+        val guard = clockedGuard(
+            clock,
+            rules = mapOf(
+                "edit_message" to RuleProps(
+                    maxOps = 1, windowMs = 1_000L,
+                    maxOpsExternal = 1, windowMsExternal = 60_000L,
+                    keyField = "chat_id",
+                ),
+            ),
+            internalChatIds = listOf(99L),
+            maxActiveWindowsPerTool = 2,
+        )
+        guard.check("edit_message", mapOf("chat_id" to 99L))
+        guard.check("edit_message", mapOf("chat_id" to 500L))
+
+        clock.advance(Duration.ofSeconds(2))
+        assertDoesNotThrow { guard.check("edit_message", mapOf("chat_id" to 99L)) }
+        assertEquals(2, guard.trackedWindowCount())
+        val refused = assertThrows<AntiSpamException> { guard.check("edit_message", mapOf("chat_id" to 501L)) }
+        assertTrue(refused.message.contains("capacity"), refused.message)
+    }
+
+    @Test
+    fun `a failed lookup started by the guard never puts the identifier into any log`() {
+        val client = mockk<TelegramClientService>()
+        every { client.resolveUsername(any()) } throws TelegramApiException(400, "USERNAME_NOT_OCCUPIED")
+        every { client.resolvePhone(any()) } throws TelegramApiException(404, "Not Found")
+        val resolver = EntityResolverService(client)
+        val guard = clockedGuard(MutableClock(Instant.parse("2026-12-26T12:00:00Z")), entityResolver = resolver)
+        val opGuard = OperationGuardService(ServerModeProperties(readOnly = false), guard)
+        val guardrails = mockk<GuardrailService>(relaxed = true)
+        val audit = mockk<AuditService>(relaxed = true)
+        val exchange = mockk<McpSyncServerExchange>(relaxed = true)
+        val mapper = jacksonObjectMapper().findAndRegisterModules()
+        val press = PressInlineButtonTool(
+            client, resolver, guardrails, opGuard, audit, mapper, SimpleMeterRegistry(),
+            InlineButtonTokens(), McpSecurityProperties(),
+        )
+        val edit = EditMessageTool(client, resolver, guardrails, opGuard, audit, mapper, SimpleMeterRegistry())
+
+        val logger = LoggerFactory.getLogger("dev.telegrammcp") as Logger
+        val previousLevel = logger.level
+        logger.level = Level.DEBUG
+        val appender = ListAppender<ILoggingEvent>().apply { start() }
+        logger.addAppender(appender)
+        try {
+            // The handler rejects this token by itself; the guard must not look the chat up first.
+            val pressed = press.executeChecked(
+                exchange, mapOf("chat_id" to "@secret_handle", "message_id" to 1, "button_token" to "not a token"),
+            )
+            assertTrue(pressed.isError)
+            verify(exactly = 0) { client.resolveUsername(any()) }
+
+            for (chat in listOf("@secret_handle", "+15559876543", "+1555bad9876543")) {
+                val edited = edit.executeChecked(exchange, mapOf("chat_id" to chat, "message_id" to 1, "text" to "x"))
+                assertTrue(edited.isError)
+                assertTrue((edited.content.first() as McpSchema.TextContent).text().contains("chat_id"))
+            }
+        } finally {
+            logger.detachAppender(appender)
+            logger.level = previousLevel
+        }
+        val logs = appender.list.joinToString("\n") { event ->
+            event.formattedMessage + "\n" +
+                generateSequence(event.throwableProxy) { it.cause }.joinToString("\n") { "${it.className}: ${it.message}" }
+        }
+        assertTrue(appender.list.any { it.throwableProxy != null }, "The handler failure path was not exercised")
+        for (secret in listOf("secret_handle", "9876543")) {
+            assertFalse(logs.contains(secret), "identifier leaked into logs: $logs")
         }
     }
 

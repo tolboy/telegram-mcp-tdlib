@@ -20,6 +20,7 @@ import dev.telegrammcp.server.exception.InvalidToolInputException
 import dev.telegrammcp.server.exception.SendOutcomeUnknownException
 import dev.telegrammcp.server.exception.TelegramApiException
 import dev.telegrammcp.server.exception.TelegramTimeoutException
+import dev.telegrammcp.server.model.EntityIdentifier
 import dev.telegrammcp.server.model.ParseMode
 import dev.telegrammcp.server.model.ScheduledMessage
 import dev.telegrammcp.server.model.TelegramMessage
@@ -29,6 +30,7 @@ import dev.telegrammcp.server.tool.media.SendFileTool
 import dev.telegrammcp.server.tool.message.CreatePollTool
 import dev.telegrammcp.server.tool.message.ForwardMessageTool
 import dev.telegrammcp.server.tool.message.ReplyToMessageTool
+import dev.telegrammcp.server.tool.message.RescheduleMessageTool
 import dev.telegrammcp.server.tool.message.ScheduleMessageTool
 import dev.telegrammcp.server.tool.message.SendLocationTool
 import dev.telegrammcp.server.tool.message.SendMessageTool
@@ -39,6 +41,7 @@ import io.mockk.mockkObject
 import io.mockk.unmockkObject
 import io.mockk.verify
 import io.modelcontextprotocol.server.McpSyncServerExchange
+import io.modelcontextprotocol.spec.McpSchema
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertDoesNotThrow
 import org.junit.jupiter.api.assertThrows
@@ -372,6 +375,11 @@ class AntiSpamGlobalDailySendCapTest {
             """{"date":"2026-12-26","count":-1}""",
             """{"date":"2026-12-26","count":1,"extra":true}""",
             """{"date":"2099-01-01","count":1}""",
+            // Ambiguous: a lenient parser would read these as a lower count.
+            """{"date":"2026-12-26","count":5,"count":0}""",
+            """{"date":"2099-01-01","date":"2026-12-26","count":0}""",
+            """{"date":"2026-12-26","count":0}{"date":"2026-12-26","count":5}""",
+            """{"date":"2026-12-26","count":0} garbage""",
         )
         for (payload in corruptPayloads) {
             Files.writeString(stateFile, payload)
@@ -380,6 +388,7 @@ class AntiSpamGlobalDailySendCapTest {
             }
             assertTrue(ex.message.contains("account-wide daily send cap state"))
             assertEquals(null, ex.retryAfterMs)
+            assertEquals(payload, Files.readString(stateFile), "A rejected state file must stay as evidence")
         }
 
         // Restore valid state (count = 1), then simulate disk write failure -> must reject and NOT consume window quota.
@@ -825,6 +834,11 @@ class AntiSpamGlobalDailySendCapTest {
             assertTrue(sendTool.executeChecked(exchange, mapOf("chat_id" to 42, "text" to "   ")).isError)
             assertTrue(sendTool.executeChecked(exchange, mapOf("chat_id" to 42, "text" to "x".repeat(4097))).isError)
             assertTrue(sendTool.executeChecked(exchange, mapOf("chat_id" to 42, "text" to "hi", "parse_mode" to "xml")).isError)
+            for (thread in listOf(2_147_483_648L, 0, -1)) {
+                val badThread = mapOf<String, Any>("chat_id" to 42, "text" to "real", "message_thread_id" to thread)
+                assertTrue(sendTool.executeChecked(exchange, badThread).isError)
+                assertTrue(sendTool.executeChecked(exchange, badThread + ("idempotency_key" to "bad-thread")).isError)
+            }
             assertTrue(replyTool.executeChecked(exchange, mapOf("chat_id" to 42, "message_id" to 5, "text" to "  ")).isError)
             assertTrue(scheduleTool.executeChecked(exchange, mapOf("chat_id" to 42, "text" to "hi", "send_at" to 1)).isError)
             assertTrue(scheduleTool.executeChecked(exchange, mapOf("chat_id" to 42, "text" to "hi", "send_at" to 1, "idempotency_key" to "past-new-key")).isError)
@@ -850,8 +864,232 @@ class AntiSpamGlobalDailySendCapTest {
 
             // Both valid sends (1 forward + 1 message = cap of 2) now succeed cleanly!
             assertFalse(forwardTool.executeChecked(exchange, mapOf("from_chat_id" to 1, "to_chat_id" to 42, "message_ids" to listOf(10))).isError)
-            assertFalse(sendTool.executeChecked(exchange, mapOf("chat_id" to 42, "text" to "real")).isError)
+            // Reuses the key of the malformed thread calls: they must not have left a reservation behind.
+            val corrected = sendTool.executeChecked(
+                exchange, mapOf("chat_id" to 42, "text" to "real", "idempotency_key" to "bad-thread"),
+            )
+            assertFalse(corrected.isError)
+            verify(exactly = 1) { client.sendMessage(42L, "real", ParseMode.PLAIN, null, null) }
         }
+    }
+
+    @Test
+    fun `invalid reschedule input does not spend its rate limit`() {
+        val client = mockk<TelegramClientService>()
+        val guard = newGuard(
+            cap = 0,
+            rules = mapOf("reschedule_message" to RuleProps(maxOps = 1, windowMs = 60_000L, keyField = "chat_id")),
+        )
+        val tool = RescheduleMessageTool(
+            client, EntityResolverService(client), mockk(relaxed = true),
+            OperationGuardService(ServerModeProperties(readOnly = false), guard), mockk(relaxed = true), mapper, SimpleMeterRegistry(),
+        )
+        val exchange = mockk<McpSyncServerExchange>(relaxed = true)
+        val sendAt = Instant.now().plusSeconds(3600).epochSecond
+        val valid = mapOf<String, Any>("chat_id" to 42, "message_id" to 7, "send_at" to sendAt)
+        every { client.rescheduleMessage(42L, 7L, sendAt.toInt(), 0) } returns
+            ScheduledMessage(TelegramMessage(8, 42L, "chat", "me", text = "x", date = Instant.EPOCH))
+
+        for (bad in listOf("message_id" to 0, "send_at" to 1, "repeat_period_seconds" to -1)) {
+            assertTrue(tool.executeChecked(exchange, valid + bad).isError)
+        }
+        assertEquals(0, guard.trackedWindowCount())
+        assertFalse(tool.executeChecked(exchange, valid).isError)
+        assertTrue(tool.executeChecked(exchange, valid).isError)
+    }
+
+    @Test
+    fun `a slow counter write cannot age the send out of its rate and duplicate windows`() {
+        val start = Instant.parse("2026-12-26T12:00:00Z")
+        val clock = MutableClock(start)
+        val guard = newGuard(
+            cap = 9,
+            clock = clock,
+            rules = mapOf(
+                "send_message" to RuleProps(maxOps = 1, windowMs = 1_000L, keyField = "chat_id"),
+                "reply_to_message" to RuleProps(
+                    maxOps = 9, windowMs = 1_000L, keyField = "chat_id", dedupTextField = "text", dedupWindowMs = 1_000L,
+                ),
+            ),
+        )
+        mockkObject(DurableFiles)
+        try {
+            every { DurableFiles.write(any(), any()) } answers {
+                callOriginal()
+                clock.advance(Duration.ofSeconds(2))
+            }
+            guard.check("send_message", mapOf("chat_id" to 1L, "text" to "first"))
+            val rate = assertThrows<AntiSpamException> {
+                guard.check("send_message", mapOf("chat_id" to 1L, "text" to "second"))
+            }
+            assertTrue(rate.message.contains("rate limit"), rate.message)
+
+            guard.check("reply_to_message", mapOf("chat_id" to 1L, "message_id" to 1, "text" to "same"))
+            val duplicate = assertThrows<AntiSpamException> {
+                guard.check("reply_to_message", mapOf("chat_id" to 1L, "message_id" to 1, "text" to "same"))
+            }
+            assertTrue(duplicate.message.contains("duplicate"), duplicate.message)
+        } finally {
+            unmockkObject(DurableFiles)
+        }
+    }
+
+    /**
+     * An alias can move between the handler's lookup and admission (cache expiry
+     * during staging or a lock wait). The chat that gets the message is the one to charge.
+     */
+    @Test
+    fun `admission charges the chat that receives the send even when the alias moves`() {
+        val limitedChat = 100L
+        val movedChat = 200L
+        val source = Files.writeString(Files.createDirectories(tempDir.resolve("uploads")).resolve("a.txt"), "bytes")
+        val sent = TelegramMessage(1, limitedChat, "chat", "me", text = "ok", date = Instant.EPOCH)
+        val exchange = mockk<McpSyncServerExchange>(relaxed = true)
+        val sendAt = Instant.now().plusSeconds(3600).epochSecond
+        val alias = "@moving_chat"
+        val oncePerChat = RuleProps(maxOps = 1, windowMs = 60_000L, keyField = "chat_id")
+
+        val inputs: Map<String, Map<String, Any>> = mapOf(
+            "send_message" to mapOf("chat_id" to alias, "text" to "hi"),
+            "reply_to_message" to mapOf("chat_id" to alias, "message_id" to 5, "text" to "hi"),
+            "create_poll" to mapOf("chat_id" to alias, "question" to "Q?", "options" to listOf("a", "b")),
+            "schedule_message" to mapOf("chat_id" to alias, "text" to "hi", "send_at" to sendAt),
+            "send_location" to mapOf("chat_id" to alias, "latitude" to 1, "longitude" to 1),
+            "send_file" to mapOf("chat_id" to alias, "file_path" to source.toString()),
+            "forward_message" to mapOf("from_chat_id" to 7, "to_chat_id" to alias, "message_ids" to listOf(10)),
+        )
+        for ((name, input) in inputs) for (keyed in listOf(false, true)) {
+            if (keyed && name == "create_poll") continue // no idempotency_key support
+            val client = mockk<TelegramClientService>()
+            every { client.sendMessage(any(), any(), any(), any(), any()) } returns sent
+            every { client.replyToMessage(any(), any(), any(), any()) } returns sent.copy(replyToMessageId = 5)
+            every { client.sendPoll(any(), any(), any(), any(), any()) } returns sent
+            every { client.scheduleMessage(any(), any(), any(), any(), any(), any()) } returns ScheduledMessage(sent)
+            every { client.sendLocation(any(), any(), any(), any()) } returns sent
+            every { client.sendFile(any(), any(), any(), any(), any()) } returns sent
+            every { client.forwardMessages(any(), any(), any()) } returns listOf(sent)
+
+            var aliasLookups = 0
+            val resolver = mockk<EntityResolverService>()
+            fun answer(raw: Any?): Long = when (raw) {
+                is Number -> raw.toLong()
+                is EntityIdentifier.NumericId -> raw.id
+                else -> if (aliasLookups++ == 0) limitedChat else movedChat
+            }
+            every { resolver.resolve(any<Any>()) } answers { answer(firstArg()) }
+            every { resolver.resolve(any<EntityIdentifier>()) } answers { answer(firstArg()) }
+
+            val props = AntiSpamProperties(
+                rules = inputs.keys.associateWith { tool ->
+                    if (tool == "forward_message") oncePerChat.copy(keyField = "to_chat_id") else oncePerChat
+                },
+                overridesFile = null,
+            )
+            val guard = AntiSpamGuardService(
+                props = props,
+                meterRegistry = SimpleMeterRegistry(),
+                policy = AntiSpamPolicyService(props),
+                entityResolver = resolver,
+            )
+            val opGuard = OperationGuardService(ServerModeProperties(readOnly = false), guard)
+            val root = tempDir.resolve("$name-$keyed")
+            val sendOps = SendOperationService(mockk { every { currentAccount() } returns "default" }, fakePaths(root), mapper)
+            val files = FileSecurityService(
+                ServerModeProperties(
+                    fileSecurity = ServerModeProperties.FileSecurityProps(
+                        allowedRoots = listOf(source.parent.toString()), maxFileSizeBytes = 1024,
+                    ),
+                ),
+                mockk {
+                    every { applicationDataDirectory } returns root
+                    every { resolveApplicationPath(any(), any()) } answers { Path.of(firstArg<String>()).toAbsolutePath().normalize() }
+                },
+            )
+            val rails = mockk<GuardrailService>(relaxed = true)
+            val audit = mockk<AuditService>(relaxed = true)
+            val metrics = SimpleMeterRegistry()
+            val tool = when (name) {
+                "send_message" -> SendMessageTool(client, resolver, rails, opGuard, audit, mapper, metrics, sendOps)
+                "reply_to_message" -> ReplyToMessageTool(client, resolver, rails, opGuard, audit, mapper, metrics, sendOps)
+                "create_poll" -> CreatePollTool(client, resolver, rails, opGuard, audit, mapper, metrics)
+                "schedule_message" -> ScheduleMessageTool(client, resolver, rails, opGuard, audit, mapper, metrics, sendOps)
+                "send_location" -> SendLocationTool(client, resolver, rails, opGuard, audit, mapper, metrics, sendOps)
+                "send_file" -> SendFileTool(client, resolver, rails, files, opGuard, audit, mapper, metrics, sendOps)
+                else -> ForwardMessageTool(client, resolver, rails, opGuard, audit, mapper, metrics, sendOps)
+            }
+            val arguments = if (keyed) input + ("idempotency_key" to "key-1") else input
+
+            assertFalse(tool.executeChecked(exchange, arguments).isError, "$name keyed=$keyed first send")
+            assertEquals(1, aliasLookups, "$name keyed=$keyed looked the destination up more than once")
+
+            // The same chat is now at its limit; a second send that still targets it must be refused.
+            aliasLookups = 0
+            val secondArguments = if (keyed) input + ("idempotency_key" to "key-2") else input
+            val second = tool.executeChecked(exchange, secondArguments)
+            assertTrue(second.isError, "$name keyed=$keyed charged another chat than the one it sends to")
+        }
+    }
+
+    @Test
+    fun `an unconfirmed send handler call is refused before any lookup or charge`() {
+        val client = mockk<TelegramClientService>()
+        val guard = newGuard(cap = 5)
+        val opGuard = OperationGuardService(
+            ServerModeProperties(
+                readOnly = false,
+                confirmation = ServerModeProperties.ConfirmationProps(enabled = true, destructiveTools = listOf("send_message")),
+            ),
+            guard,
+        )
+        val tool = SendMessageTool(
+            client, EntityResolverService(client), mockk(relaxed = true), opGuard, mockk(relaxed = true), mapper, SimpleMeterRegistry(),
+            SendOperationService(mockk { every { currentAccount() } returns "default" }, fakePaths(), mapper),
+        )
+        val exchange = mockk<McpSyncServerExchange>(relaxed = true)
+        val input = mapOf<String, Any>("chat_id" to "@never_lookup", "text" to "hi")
+
+        for (arguments in listOf(input, input + ("confirmed" to false), input + ("idempotency_key" to "k1"))) {
+            val result = tool.executeChecked(exchange, arguments)
+            assertTrue(result.isError)
+            val text = (result.content.first() as McpSchema.TextContent).text()
+            assertTrue(text.contains("requires caller acknowledgement"), text)
+        }
+        verify(exactly = 0) { client.resolveUsername(any()) }
+        assertEquals(0, guard.trackedWindowCount())
+        assertFalse(Files.exists(AntiSpamDailySendStore(fakePaths()).stateFileFor("default")))
+
+        // The same call goes through once confirmed, so the refusal above came from confirmation alone.
+        every { client.resolveUsername("never_lookup") } returns 42L
+        every { client.sendMessage(42L, "hi", ParseMode.PLAIN, null, null) } returns
+            TelegramMessage(1, 42L, "chat", "me", text = "hi", date = Instant.EPOCH)
+        assertFalse(tool.executeChecked(exchange, input + ("confirmed" to true)).isError)
+        verify(exactly = 1) { client.resolveUsername("never_lookup") }
+    }
+
+    @Test
+    fun `a charge is reported only after the counter's directory entries are synced`() {
+        val clock = MutableClock(Instant.parse("2026-12-26T12:00:00Z"))
+        val synced = mutableListOf<Path>()
+        lateinit var stateFile: Path
+        val countsAtSync = mutableListOf<Boolean>()
+        val store = AntiSpamDailySendStore(fakePaths()) { directory ->
+            synced.add(directory)
+            countsAtSync.add(Files.exists(stateFile))
+        }
+        stateFile = store.stateFileFor("default")
+
+        store.tryConsume("default", clock, cost = 1, cap = 5)
+        assertEquals(listOf(tempDir, store.rootDirectory, stateFile.parent), synced)
+        assertEquals(listOf(false, false, true), countsAtSync.toList(), "the new count must exist before its directory is synced")
+
+        // Later charges only sync the directory that changed.
+        synced.clear()
+        store.tryConsume("default", clock, cost = 1, cap = 5)
+        assertEquals(listOf(stateFile.parent), synced)
+
+        // A failed sync leaves the count in doubt, so the send must not be admitted.
+        val failing = AntiSpamDailySendStore(fakePaths()) { throw IOException("sync failed") }
+        assertThrows<AntiSpamDailySendStore.DailySendStoreException> { failing.tryConsume("default", clock, cost = 1, cap = 5) }
     }
 
     @Configuration
