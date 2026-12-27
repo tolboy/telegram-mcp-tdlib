@@ -752,9 +752,24 @@ tool call still succeeds. Unlocked appends rely on OS `APPEND` single-write
 atomicity on local filesystems; a partial write can still leave a partial line.
 A fallback racing a rename may land in `<file>.1` on POSIX or cause that rename
 to fail and then append on Windows. The directory is created automatically.
-Symlink targets are rejected for the log, lock, and rotated files. Owner-only
-permissions are attempted; when they cannot be applied the failure is logged and
-counted in `mcp.audit.permission_failures` and the record is still written.
+Symlink targets are rejected for the log, lock, and rotated files. On Linux and
+macOS, owner-only permissions are attempted; when they cannot be applied the
+failure is logged and counted in `mcp.audit.permission_failures` and the record
+is still written. On Windows the server does not change ACLs: new log and lock
+files inherit access from their directory, and rotated files keep the ACL they
+had. To restrict access there, put the log in its own directory and set the ACL
+on that directory, because a new active file after rotation does not take over
+an ACL set on the old file. For example, from an elevated PowerShell prompt,
+with your own path and the account that runs the server:
+
+```powershell
+icacls "D:\telegram-audit" /inheritance:r /grant:r "DOMAIN\account:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+```
+
+The two SIDs are SYSTEM and Administrators. Add read access for backup or log
+tools that run under another account. Entries already set directly on the directory
+or on an existing file stay in place; review them with `icacls <path>`.
+
 `FileSecurityService` blocks the configured active log and its `.N` and `.lock`
 siblings (ignoring case on every platform) from upload and download, including
 when the active path is a symlink. Place the trail on a persistent encrypted

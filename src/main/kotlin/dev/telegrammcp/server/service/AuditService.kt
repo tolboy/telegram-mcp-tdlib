@@ -36,11 +36,7 @@ import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
-import java.nio.file.attribute.AclEntry
-import java.nio.file.attribute.AclEntryPermission
 import java.nio.file.attribute.BasicFileAttributes
-import java.nio.file.attribute.AclEntryType
-import java.nio.file.attribute.AclFileAttributeView
 import java.nio.file.attribute.PosixFileAttributeView
 import java.nio.file.attribute.PosixFilePermission
 import java.nio.file.attribute.PosixFilePermissions
@@ -95,8 +91,9 @@ class AuditService(
     internal var crossProcessLockTimeoutNanos: Long = CROSS_PROCESS_LOCK_TIMEOUT_NANOS
 
     /**
-     * Best-effort owner-only restriction. A failure is logged and counted; it does not
-     * drop the audit record. Tests replace this to simulate a chmod the process cannot do.
+     * Best-effort owner-only restriction on POSIX; Windows ACLs are left alone. A failure
+     * is logged and counted; it does not drop the audit record. Tests replace this
+     * to simulate a chmod the process cannot do.
      */
     internal var ownerOnlyRestriction: (Path) -> Unit = { path -> restrictToOwner(path) }
 
@@ -707,9 +704,10 @@ class AuditService(
      *   filesystem unless a partial write occurs.
      * - The in-process lock and the file lock share one wait budget, also capped
      *   by the remaining tool deadline. Queued calls do not each start a fresh wait.
-     * - Owner-only permissions are attempted. When they cannot be applied, the
-     *   failure is logged and counted in [PERMISSION_FAILURE_METRIC] and the record
-     *   is still written.
+     * - On POSIX, owner-only permissions are attempted. When they cannot be applied,
+     *   the failure is logged and counted in [PERMISSION_FAILURE_METRIC] and the
+     *   record is still written. Windows ACLs are never changed: new files inherit
+     *   from the directory and rotated files keep the ACL they had.
      * - Rotation operates on the exact configured `<file>.<N>` paths, and pruning
      *   beyond a lowered `maxFiles` deletes only exact case-sensitive names (so a
      *   differently cased archive beyond a lowered `maxFiles` after a rename such
@@ -953,28 +951,16 @@ class AuditService(
         )
     }
 
+    /**
+     * POSIX only. A Windows ACL is not rewritten: the file owner can be
+     * `BUILTIN\Administrators` rather than the server account, so an owner-only ACL
+     * can remove the server's own access along with that of SYSTEM and backup tools.
+     */
     private fun restrictToOwner(path: Path) {
         val posix = Files.getFileAttributeView(path, PosixFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
-        if (posix != null) {
-            if (posix.readAttributes().permissions() != OWNER_READ_WRITE) {
-                posix.setPermissions(OWNER_READ_WRITE)
-            }
-            return
-        }
-        val acl = Files.getFileAttributeView(path, AclFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS) ?: return
-        val owner = acl.owner
-        val current = acl.acl
-        val alreadyOwnerOnly = current.isNotEmpty() && current.all {
-            it.type() == AclEntryType.ALLOW && it.principal() == owner
-        }
-        if (!alreadyOwnerOnly) {
-            acl.acl = listOf(
-                AclEntry.newBuilder()
-                    .setType(AclEntryType.ALLOW)
-                    .setPrincipal(owner)
-                    .setPermissions(*AclEntryPermission.entries.toTypedArray())
-                    .build(),
-            )
+            ?: return
+        if (posix.readAttributes().permissions() != OWNER_READ_WRITE) {
+            posix.setPermissions(OWNER_READ_WRITE)
         }
     }
 
