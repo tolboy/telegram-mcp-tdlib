@@ -200,7 +200,7 @@ class CancelScheduledMessageTool(
 }
 
 internal object ScheduledMessageInputs {
-    /** Telegram's time of the account selected for the current tool call. */
+    /** The clock for the lead time, see [TelegramTime], of the account selected for the current tool call. */
     fun telegramClock(telegramTime: TelegramTime?, accountContext: TelegramAccountContext?): InstantSource =
         if (telegramTime == null || accountContext == null) Clock.systemUTC() else telegramTime.source(accountContext::currentAccount)
 

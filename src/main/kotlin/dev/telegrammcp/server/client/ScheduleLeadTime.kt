@@ -10,8 +10,8 @@ internal object ScheduleLeadTime {
     /**
      * Telegram sends a scheduled message immediately when send_at is less than
      * 10 seconds in the future (https://core.telegram.org/api/scheduled-messages).
-     * Keep a margin above 10 seconds for dispatch latency. The clock is Telegram's
-     * time of the sending account when it is known (see [TelegramTime]).
+     * Keep a margin above 10 seconds for dispatch latency. The clock is the later
+     * of the local clock and Telegram's time of the sending account (see [TelegramTime]).
      * TdLibRequestExecutor checks it once more directly before dispatch.
      */
     const val MIN_LEAD_TIME_SECONDS: Long = 20L

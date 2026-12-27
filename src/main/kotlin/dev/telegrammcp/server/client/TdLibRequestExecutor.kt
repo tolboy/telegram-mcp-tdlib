@@ -36,7 +36,7 @@ internal class TdLibRequestExecutor(
     private val requestSettings: TdLibProperties.Requests,
     private val bulkhead: Bulkhead,
     private val timeoutHealth: TdLibTimeoutHealth,
-    /** Telegram's time of this account, for the lead time of schedules. */
+    /** The clock for the lead time of this account's schedules, see [TelegramTime]. */
     private val telegramTime: InstantSource = InstantSource.system(),
 ) {
     private val log = StructuredLogger.forClass<TdLibRequestExecutor>()
