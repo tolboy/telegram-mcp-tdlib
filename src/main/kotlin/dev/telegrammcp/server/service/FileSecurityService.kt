@@ -334,15 +334,27 @@ class FileSecurityService(
         }
     }
 
-    private fun overlapsProtectedAuditArtifact(canonicalPath: Path): Boolean {
+    internal fun overlapsProtectedAuditArtifact(canonicalPath: Path): Boolean {
         val audit = protectedAuditFile ?: return false
         val auditParent = audit.parent ?: return false
         val auditName = audit.fileName?.toString() ?: return false
         if (audit.startsWith(canonicalPath)) return true
         if (!canonicalPath.startsWith(auditParent) || canonicalPath == auditParent) return false
         val firstSegment = auditParent.relativize(canonicalPath).getName(0).toString()
-        val ignoreCase = auditParent.resolve("a") == auditParent.resolve("A")
-        return AuditService.isAuditArtifactName(auditName, firstSegment, ignoreCase)
+        return isProtectedAuditArtifactName(auditName, firstSegment)
+    }
+
+    /**
+     * Treats the configured audit log, `<name>.<number>`, and `<name>.lock` as
+     * protected ignoring case on every system without filesystem probing.
+     */
+    private fun isProtectedAuditArtifactName(auditFileName: String, candidateFileName: String): Boolean {
+        if (candidateFileName.equals(auditFileName, ignoreCase = true)) return true
+        if (candidateFileName.equals("$auditFileName.lock", ignoreCase = true)) return true
+        val prefix = "$auditFileName."
+        if (!candidateFileName.startsWith(prefix, ignoreCase = true)) return false
+        val suffix = candidateFileName.substring(prefix.length)
+        return suffix.isNotEmpty() && suffix[0] in '1'..'9' && suffix.all { it in '0'..'9' }
     }
 
     private fun sessionDirectories(

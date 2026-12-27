@@ -1257,49 +1257,6 @@ class AuditServiceTest {
     }
 
     @Test
-    fun `unlocked append that misses the active and rotated files is counted`() {
-        val target = tempDir.resolve("unlinked-append.jsonl")
-        val lockFile = AuditService.auditLockFile(target)
-        val service = auditService(
-            logArguments = true,
-            auditFile = target.toString(),
-            maxFileSizeBytes = 10_000L,
-            maxFiles = 1,
-        ).apply { crossProcessLockTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(20) }
-        service.record("get_history", arguments = mapOf("seq" to "kept"), durationMs = 1)
-        service.openAppendChannel = { path ->
-            val delegate = FileChannel.open(
-                path,
-                StandardOpenOption.WRITE,
-                StandardOpenOption.APPEND,
-                LinkOption.NOFOLLOW_LINKS,
-            )
-            InterceptingFileChannel(
-                delegate = delegate,
-                onWrite = { src ->
-                    val count = src.remaining()
-                    src.position(src.limit())
-                    count
-                },
-            )
-        }
-        FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { holder ->
-            holder.lock().use {
-                service.record("get_history", arguments = mapOf("seq" to "vanished"), durationMs = 1)
-            }
-        }
-        val onDisk = Files.list(tempDir).use { stream ->
-            stream.filter { it.fileName.toString().startsWith("unlinked-append.jsonl") }
-                .map { Files.readString(it) }
-                .toList()
-                .joinToString("\n")
-        }
-        assertFalse("vanished" in onDisk, onDisk)
-        assertTrue(service.getRecentEntries().any { it.arguments["seq"] == "vanished" })
-        assertEquals(1.0, meterRegistry.counter("mcp.audit.durable_write_failures").count())
-    }
-
-    @Test
     fun `unlocked fallback recreates the active file when it disappears during preparation`() {
         val target = tempDir.resolve("prepare-race.jsonl")
         val lockFile = AuditService.auditLockFile(target)
@@ -1418,6 +1375,32 @@ class AuditServiceTest {
     }
 
     @Test
+    fun `rotation never deletes an unrelated file whose name only matches under Kotlin ignoreCase`() {
+        val target = tempDir.resolve("audit.jsonl")
+        val archive1 = AuditService.rotatedFile(target, 1)
+        val unrelatedDotlessI = tempDir.resolve("aud\u0131t.jsonl.2")
+        Files.writeString(target, "ACTIVE-OVERSIZED\n")
+        Files.writeString(archive1, "ARCHIVE-1\n")
+        Files.writeString(unrelatedDotlessI, "UNRELATED-DOTLESS-I\n")
+
+        val service = auditService(
+            logArguments = true,
+            auditFile = target.toString(),
+            maxFileSizeBytes = 10L,
+            maxFiles = 1,
+        )
+        service.record("get_history", arguments = mapOf("seq" to "after"), durationMs = 1)
+
+        assertTrue(
+            Files.exists(unrelatedDotlessI),
+            "Rotation must never delete an unrelated file matched only by Kotlin ignoreCase",
+        )
+        assertEquals("UNRELATED-DOTLESS-I\n", Files.readString(unrelatedDotlessI))
+        assertEquals("ACTIVE-OVERSIZED\n", Files.readString(archive1))
+        assertEquals(listOf("after"), readSeqs(target))
+    }
+
+    @Test
     fun `rotation preserves an archive whose name differs only by case`() {
         val probeLower = tempDir.resolve("ktm-case-probe-a")
         val probeUpper = tempDir.resolve("ktm-case-probe-A")
@@ -1447,12 +1430,12 @@ class AuditServiceTest {
     }
 
     @Test
-    fun `rotation index follows the caller case rule`() {
-        assertEquals(1, AuditService.parseRotationIndex("audit.jsonl", "audit.jsonl.1", ignoreCase = false))
-        assertEquals(null, AuditService.parseRotationIndex("audit.jsonl", "Audit.jsonl.1", ignoreCase = false))
-        assertEquals(1, AuditService.parseRotationIndex("audit.jsonl", "Audit.jsonl.1", ignoreCase = true))
-        assertEquals(null, AuditService.parseRotationIndex("audit.jsonl", "Audit.jsonl.notes", ignoreCase = true))
-        assertEquals(null, AuditService.parseRotationIndex("audit.jsonl", "audit.jsonl.0", ignoreCase = true))
+    fun `parseRotationIndex matches only exact case-sensitive positive integers`() {
+        assertEquals(1, AuditService.parseRotationIndex("audit.jsonl", "audit.jsonl.1"))
+        assertEquals(null, AuditService.parseRotationIndex("audit.jsonl", "Audit.jsonl.1"))
+        assertEquals(null, AuditService.parseRotationIndex("audit.jsonl", "aud\u0131t.jsonl.2"))
+        assertEquals(null, AuditService.parseRotationIndex("audit.jsonl", "audit.jsonl.notes"))
+        assertEquals(null, AuditService.parseRotationIndex("audit.jsonl", "audit.jsonl.0"))
     }
 
     @Test

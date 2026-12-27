@@ -45,7 +45,7 @@ data class ToolError(
             if (error is TelegramTimeoutException) return ToolError(
                 TELEGRAM_TIMEOUT, error.message ?: "Telegram request timed out", retryable = error.retryable,
                 retry_after_seconds = error.retryAfterHint,
-                next_action = when {
+                next_action = error.nextAction ?: when {
                     error.requestSent && error.request in PREVIEW_REQUESTS -> PREVIEW_TIMEOUT_ACTION
                     error.reason == TelegramTimeoutException.Reason.LOCAL_CANCEL && !error.requestSent && error.retryable ->
                         "The local wait was cancelled before dispatch; nothing was sent. Start a new call only if it is still needed."

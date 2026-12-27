@@ -726,31 +726,33 @@ through `<file>.N`), coordinated across threads and local server processes via
 `<file>.lock`. The in-process queue and that file lock share one wait, also
 capped by the remaining tool deadline, so queued calls do not each wait the full
 lock timeout. Once every retained slot is occupied, the next rotation deletes
-the oldest slot and any older exact `<file>.N` beyond it. A hole left by an
-interrupted rotation is filled without replacing an archive, and an older file
-beyond the limit is kept until every in-window slot is occupied. On a
-case-insensitive directory, names that differ only by case are the same archive.
+the oldest slot and any older exact case-sensitive `<file>.N` beyond it. A hole
+left by an interrupted rotation is filled without replacing an archive, and an
+older file beyond the limit is kept until every in-window slot is occupied.
+Rotation operates on the exact configured `<file>.N` paths, so a differently
+cased stale archive beyond a lowered `MCP_AUDIT_MAX_FILES` after a rename (for
+example `Audit.jsonl` to `audit.jsonl` on Windows) is left untouched.
 If rotation or lock acquisition fails (for example, a lock wait timeout or
 interruption, an unreadable or symlink lock/rotation target, or an external
 non-server reader holding a Windows handle without delete-sharing), the failure
 is logged and counted in `mcp.audit.rotation_failures` and the server attempts
 an unlocked fallback append so a busy or broken lock does not stall or fail the
 tool call. No append truncates the file. A partial line left by a failed write
-stays in place, and the next record starts on a new line when the file does not
-already end with one. If that fallback write is not visible afterwards in the
-active file or a current rotated sibling (it can land on an inode a concurrent
-rotation then deletes), the loss is counted in `mcp.audit.durable_write_failures`.
-The same counter covers a failed write of the active log itself (for example,
-disk full). Structured logs, metrics, and the in-memory ring still retain the
-entry, and the tool call still succeeds. Unlocked appends rely on OS `APPEND`
-single-write atomicity on local filesystems; a partial write can still leave a
-partial line. A fallback racing a rename may land in `<file>.1` on POSIX or
-cause that rename to fail and then append on Windows. The directory is created
-automatically. Symlink targets are rejected for the log, lock, and rotated
-files. Owner-only permissions are attempted; when they cannot be applied the
-failure is logged and counted in `mcp.audit.permission_failures` and the record
-is still written. `FileSecurityService` blocks the configured active log, its
-`.N` and `.lock` siblings, and the lock file from upload and download, including
+stays in place, and when the file tail is readable the next record starts on a
+new line if the file does not already end with one. With rotation enabled and
+the lock unavailable, a record written while another process rotates twice can
+land on an unlinked file and be lost. If the append itself fails (for example,
+disk full), the failure is counted in `mcp.audit.durable_write_failures`.
+Structured logs, metrics, and the in-memory ring still retain the entry, and the
+tool call still succeeds. Unlocked appends rely on OS `APPEND` single-write
+atomicity on local filesystems; a partial write can still leave a partial line.
+A fallback racing a rename may land in `<file>.1` on POSIX or cause that rename
+to fail and then append on Windows. The directory is created automatically.
+Symlink targets are rejected for the log, lock, and rotated files. Owner-only
+permissions are attempted; when they cannot be applied the failure is logged and
+counted in `mcp.audit.permission_failures` and the record is still written.
+`FileSecurityService` blocks the configured active log and its `.N` and `.lock`
+siblings (ignoring case on every platform) from upload and download, including
 when the active path is a symlink. Place the trail on a persistent encrypted
 volume on a local filesystem supporting file locks, and apply normal log
 retention and access controls.

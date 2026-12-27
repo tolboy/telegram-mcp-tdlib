@@ -148,24 +148,9 @@ class TelegramTimeoutException(
     val retryable: Boolean,
     val waitedMillis: Long,
     cause: Throwable? = null,
-) : McpException(
-    when (reason) {
-        Reason.REQUEST_TIMEOUT -> "Telegram did not answer $request within ${waitedMillis / 1000}s"
-        Reason.DOWNLOAD_TIMEOUT -> "Telegram file download ($request) did not finish within ${waitedMillis / 1000}s"
-        Reason.TOOL_DEADLINE -> if (requestSent) {
-            "The tool call's overall deadline ran out while waiting for $request"
-        } else {
-            "The tool call's overall deadline ran out before $request was sent (request not sent)"
-        }
-        Reason.LOCAL_CANCEL -> if (requestSent) {
-            "The local wait for $request ended before Telegram answered. " +
-                "This does not confirm that Telegram cancelled the request"
-        } else {
-            "The local wait for $request was cancelled before dispatch (request not sent)"
-        }
-    },
-    cause,
-) {
+    val nextAction: String? = null,
+    message: String = defaultMessage(request, reason, requestSent, waitedMillis),
+) : McpException(message, cause) {
     enum class Reason { REQUEST_TIMEOUT, DOWNLOAD_TIMEOUT, TOOL_DEADLINE, LOCAL_CANCEL }
 
     @Volatile
@@ -190,6 +175,29 @@ class TelegramTimeoutException(
             !requestSent -> 1L
             else -> retryAfterSeconds ?: 1L
         }
+
+    companion object {
+        private fun defaultMessage(
+            request: String,
+            reason: Reason,
+            requestSent: Boolean,
+            waitedMillis: Long,
+        ): String = when (reason) {
+            Reason.REQUEST_TIMEOUT -> "Telegram did not answer $request within ${waitedMillis / 1000}s"
+            Reason.DOWNLOAD_TIMEOUT -> "Telegram file download ($request) did not finish within ${waitedMillis / 1000}s"
+            Reason.TOOL_DEADLINE -> if (requestSent) {
+                "The tool call's overall deadline ran out while waiting for $request"
+            } else {
+                "The tool call's overall deadline ran out before $request was sent (request not sent)"
+            }
+            Reason.LOCAL_CANCEL -> if (requestSent) {
+                "The local wait for $request ended before Telegram answered. " +
+                    "This does not confirm that Telegram cancelled the request"
+            } else {
+                "The local wait for $request was cancelled before dispatch (request not sent)"
+            }
+        }
+    }
 }
 
 /**

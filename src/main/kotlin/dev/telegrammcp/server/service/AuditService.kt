@@ -100,10 +100,6 @@ class AuditService(
      */
     internal var ownerOnlyRestriction: (Path) -> Unit = { path -> restrictToOwner(path) }
 
-    /** Cached directory case rule for the audit parent. Rotation-off never probes it. */
-    @Volatile
-    private var caseInsensitiveDirectory: Boolean? = null
-
     /** Opens the active audit channel for append; overridable in tests to inject I/O races. */
     internal var openAppendChannel: (Path) -> FileChannel = { path ->
         FileChannel.open(
@@ -141,33 +137,12 @@ class AuditService(
             return target.resolveSibling("${target.fileName}.$index")
         }
 
-        internal fun parseRotationIndex(
-            baseName: String,
-            candidateName: String,
-            ignoreCase: Boolean = false,
-        ): Int? {
+        internal fun parseRotationIndex(baseName: String, candidateName: String): Int? {
             val prefix = "$baseName."
-            if (!candidateName.startsWith(prefix, ignoreCase = ignoreCase)) return null
+            if (!candidateName.startsWith(prefix)) return null
             val suffix = candidateName.substring(prefix.length)
             if (suffix.isEmpty() || suffix[0] !in '1'..'9' || !suffix.all { it in '0'..'9' }) return null
             return suffix.toIntOrNull()
-        }
-
-        /**
-         * Matches the active audit file, its sibling lock file, and any
-         * numbered rotated file (`<name>.1`, `<name>.2`, ...).
-         */
-        internal fun isAuditArtifactName(
-            auditFileName: String,
-            candidateFileName: String,
-            ignoreCase: Boolean,
-        ): Boolean {
-            if (candidateFileName.equals(auditFileName, ignoreCase = ignoreCase)) return true
-            if (candidateFileName.equals("$auditFileName.lock", ignoreCase = ignoreCase)) return true
-            val prefix = "$auditFileName."
-            if (!candidateFileName.startsWith(prefix, ignoreCase = ignoreCase)) return false
-            val suffix = candidateFileName.substring(prefix.length)
-            return suffix.isNotEmpty() && suffix[0] in '1'..'9' && suffix.all { it in '0'..'9' }
         }
 
         private fun <T> withLocalAuditLock(target: Path, action: () -> T): T {
@@ -658,7 +633,7 @@ class AuditService(
                 withLocalAuditLock(target) {
                     target.parent?.let { Files.createDirectories(it) }
                     prepareAuditFile(target)
-                    appendBytes(target, payload, verifyVisible = false)
+                    appendBytes(target, payload)
                 }
             } else {
                 val deadline = lockWaitDeadline()
@@ -718,16 +693,16 @@ class AuditService(
      *
      * Known limits of the unlocked fallback:
      * - No append truncates. A partial line left by a failed write stays in place.
-     *   The next record starts on a new line when the file does not already end
-     *   with a newline, without rewriting bytes that are already there.
+     *   When the file tail is readable and does not end with a newline, the next
+     *   record starts on a new line without rewriting bytes already stored.
      * - If the fallback append itself fails (for example, disk full or the
      *   active log is unwritable), the durable JSONL copy is dropped and
      *   counted in [DURABLE_WRITE_FAILURE_METRIC]. Structured logs, metrics, and
      *   the in-memory ring still retain the entry, and the tool call never fails.
-     * - A busy or broken lock does not fail the tool call. The fallback write can
-     *   still land on an inode that a concurrent rotation then unlinks. When the
-     *   bytes are not visible in the active file or a current rotated sibling
-     *   afterwards, that loss is counted in [DURABLE_WRITE_FAILURE_METRIC].
+     * - With rotation enabled and the lock unavailable, an unlocked append written
+     *   while another process rotates twice can land on an unlinked inode and be
+     *   lost. Structured logs, metrics, and the in-memory ring still retain the
+     *   entry, and the tool call never fails.
      * - Normal single-record `APPEND` writes do not split mid-line on a local
      *   filesystem unless a partial write occurs.
      * - The in-process lock and the file lock share one wait budget, also capped
@@ -735,8 +710,10 @@ class AuditService(
      * - Owner-only permissions are attempted. When they cannot be applied, the
      *   failure is logged and counted in [PERMISSION_FAILURE_METRIC] and the record
      *   is still written.
-     * - On a case-insensitive directory, rotated names that differ only by case
-     *   are the same archive. Case-sensitive directories keep those names distinct.
+     * - Rotation operates on the exact configured `<file>.<N>` paths, and pruning
+     *   beyond a lowered `maxFiles` deletes only exact case-sensitive names (so a
+     *   differently cased archive beyond a lowered `maxFiles` after a rename such
+     *   as `Audit.jsonl` to `audit.jsonl` on Windows is left untouched).
      */
     private fun appendWithRotation(target: Path, payload: ByteArray, deadlineNanos: Long) {
         require(!isSymbolicLinkCheck(target)) {
@@ -777,7 +754,7 @@ class AuditService(
                         .onFailure { error -> recordRotationFailure(target, error) }
                     prepareAuditFile(target)
                 }
-                appendBytes(target, payload, verifyVisible = false)
+                appendBytes(target, payload)
             }
         }
     }
@@ -785,13 +762,13 @@ class AuditService(
     private fun appendWithoutLock(target: Path, payload: ByteArray) {
         try {
             prepareAuditFile(target)
-            appendBytes(target, payload, verifyVisible = true)
+            appendBytes(target, payload)
         } catch (_: NoSuchFileException) {
             // The active path disappeared during preparation or open, including a
             // rename between the exists check and the regular-file check. Recreate
             // once. A symlink or non-regular file still fails closed.
             prepareAuditFile(target)
-            appendBytes(target, payload, verifyVisible = true)
+            appendBytes(target, payload)
         }
     }
 
@@ -809,18 +786,22 @@ class AuditService(
         require(!isSymbolicLinkCheck(target)) { "Audit file must not be a symbolic link" }
         require(Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) { "Audit file must be a regular file" }
 
-        val ignoreCase = directoryIgnoresCase(parent)
-        for ((_, path) in findExactRotatedFiles(parent, baseName, ignoreCase)) {
+        val exactRotated = findExactRotatedFiles(parent, baseName)
+        for ((_, path) in exactRotated) {
             validateRotationTarget(path)
         }
-        validateRotationTarget(rotatedFile(target, 1))
+        val firstFreeBeforePrune = (1..maxFiles).firstOrNull { !slotOccupied(target, it) }
+        for (index in 1..(firstFreeBeforePrune ?: maxFiles)) {
+            validateRotationTarget(rotatedFile(target, index))
+        }
 
-        // Drop the oldest in-window archive, and anything beyond it, only when every
-        // slot is occupied. A hole means a previous shift already moved keepers up,
-        // so archives above that hole stay where they are.
-        if ((1..maxFiles).all { slotOccupied(target, it) }) {
-            for ((index, path) in findExactRotatedFiles(parent, baseName, ignoreCase)) {
-                if (index >= maxFiles) Files.deleteIfExists(path)
+        // Drop the oldest in-window archive, and exact-named archives beyond it, only
+        // when every retained slot is occupied. A hole means a previous shift already
+        // moved keepers up, so archives above that hole stay where they are.
+        if (firstFreeBeforePrune == null) {
+            Files.deleteIfExists(rotatedFile(target, maxFiles))
+            for ((index, path) in exactRotated) {
+                if (index > maxFiles) Files.deleteIfExists(path)
             }
         }
 
@@ -828,9 +809,9 @@ class AuditService(
         if (firstFree != null) {
             for (index in firstFree downTo 1) {
                 if (slotOccupied(target, index)) continue
-                val source = rotationSource(target, parent, baseName, index, ignoreCase) ?: continue
+                val source = if (index == 1) target else rotatedFile(target, index - 1)
+                if (!Files.exists(source, LinkOption.NOFOLLOW_LINKS)) continue
                 val destination = rotatedFile(target, index)
-                if (sameFile(source, destination)) continue
                 moveWithoutReplace(source, destination)
                 applyOwnerOnlyPermissions(destination)
             }
@@ -843,47 +824,16 @@ class AuditService(
     private fun slotOccupied(target: Path, index: Int): Boolean =
         Files.exists(rotatedFile(target, index), LinkOption.NOFOLLOW_LINKS)
 
-    private fun rotationSource(
-        target: Path,
-        parent: Path,
-        baseName: String,
-        index: Int,
-        ignoreCase: Boolean,
-    ): Path? {
-        if (index == 1) return target.takeIf { Files.exists(it, LinkOption.NOFOLLOW_LINKS) }
-        val listed = findExactRotatedFiles(parent, baseName, ignoreCase).firstOrNull { it.first == index - 1 }?.second
-        if (listed != null) return listed
-        val configured = rotatedFile(target, index - 1)
-        return configured.takeIf { Files.exists(it, LinkOption.NOFOLLOW_LINKS) }
-    }
-
-    private fun findExactRotatedFiles(parent: Path, baseName: String, ignoreCase: Boolean): List<Pair<Int, Path>> {
+    private fun findExactRotatedFiles(parent: Path, baseName: String): List<Pair<Int, Path>> {
         val matches = mutableListOf<Pair<Int, Path>>()
         Files.list(parent).use { entries ->
             entries.forEach { path ->
                 val name = path.fileName?.toString() ?: return@forEach
-                val index = parseRotationIndex(baseName, name, ignoreCase) ?: return@forEach
+                val index = parseRotationIndex(baseName, name) ?: return@forEach
                 matches += index to path
             }
         }
         return matches.sortedByDescending { it.first }
-    }
-
-    private fun directoryIgnoresCase(parent: Path): Boolean {
-        caseInsensitiveDirectory?.let { return it }
-        val detected = runCatching {
-            val token = "ktm-case-" + java.util.UUID.randomUUID().toString().replace("-", "")
-            val created = parent.resolve("$token-a")
-            val alias = parent.resolve("$token-A")
-            Files.createFile(created)
-            try {
-                Files.exists(alias, LinkOption.NOFOLLOW_LINKS)
-            } finally {
-                Files.deleteIfExists(created)
-            }
-        }.getOrDefault(false)
-        caseInsensitiveDirectory = detected
-        return detected
     }
 
     private fun validateRotationTarget(candidate: Path) {
@@ -896,13 +846,6 @@ class AuditService(
             }
         }
     }
-
-    private fun sameFile(source: Path, destination: Path): Boolean =
-        try {
-            Files.exists(destination, LinkOption.NOFOLLOW_LINKS) && Files.isSameFile(source, destination)
-        } catch (_: IOException) {
-            false
-        }
 
     private fun moveWithoutReplace(source: Path, destination: Path) {
         if (Files.exists(destination, LinkOption.NOFOLLOW_LINKS)) {
@@ -940,33 +883,16 @@ class AuditService(
         )
     }
 
-    private fun appendBytes(target: Path, payload: ByteArray, verifyVisible: Boolean) {
+    private fun appendBytes(target: Path, payload: ByteArray) {
         val bytes = if (endsWithNewline(target)) payload else byteArrayOf('\n'.code.toByte()) + payload
         openAppendChannel(target).use { channel ->
-            if (verifyVisible && channelLooksStale(target, channel)) {
-                throw NoSuchFileException(target.toString())
-            }
             val buffer = ByteBuffer.wrap(bytes)
             while (buffer.hasRemaining()) {
                 val count = channel.write(buffer)
                 if (count <= 0) throw IOException("Audit file channel made no write progress")
             }
             channel.force(false)
-            if (verifyVisible && !runCatching { payloadVisible(target, bytes) }.getOrDefault(false)) {
-                meterRegistry.counter(DURABLE_WRITE_FAILURE_METRIC).increment()
-                log.error(
-                    "Unlocked audit append is not present in '{}' or its rotated files; the durable copy was lost during rotation",
-                    target,
-                )
-            }
         }
-    }
-
-    /** True when the open channel is not the file currently named by [target]. */
-    private fun channelLooksStale(target: Path, channel: FileChannel): Boolean {
-        val pathSize = runCatching { Files.size(target) }.getOrNull() ?: return false
-        val channelSize = runCatching { channel.size() }.getOrNull() ?: return false
-        return pathSize != channelSize
     }
 
     private fun endsWithNewline(target: Path): Boolean = try {
@@ -978,49 +904,6 @@ class AuditService(
         }
     } catch (_: IOException) {
         true
-    }
-
-    private fun payloadVisible(target: Path, payload: ByteArray): Boolean {
-        if (payload.isEmpty() || fileContains(target, payload)) return true
-        val parent = target.parent ?: return false
-        val baseName = target.fileName?.toString() ?: return false
-        val ignoreCase = directoryIgnoresCase(parent)
-        return Files.list(parent).use { stream ->
-            stream.anyMatch { path ->
-                val name = path.fileName?.toString() ?: return@anyMatch false
-                parseRotationIndex(baseName, name, ignoreCase) != null && fileContains(path, payload)
-            }
-        }
-    }
-
-    private fun fileContains(path: Path, needle: ByteArray): Boolean {
-        if (needle.isEmpty()) return true
-        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) return false
-        val lps = IntArray(needle.size)
-        var length = 0
-        var index = 1
-        while (index < needle.size) {
-            if (needle[index] == needle[length]) lps[index++] = ++length
-            else if (length > 0) length = lps[length - 1]
-            else lps[index++] = 0
-        }
-        FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS).use { channel ->
-            if (channel.size() < needle.size) return false
-            val buf = ByteBuffer.allocate(64 * 1024)
-            var matched = 0
-            while (true) {
-                buf.clear()
-                val read = channel.read(buf)
-                if (read <= 0) return false
-                buf.flip()
-                while (buf.hasRemaining()) {
-                    val byte = buf.get()
-                    while (matched > 0 && needle[matched] != byte) matched = lps[matched - 1]
-                    if (needle[matched] == byte) matched++
-                    if (matched == needle.size) return true
-                }
-            }
-        }
     }
 
     private fun prepareAuditFile(target: Path) {

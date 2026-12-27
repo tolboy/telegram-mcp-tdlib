@@ -717,6 +717,137 @@ class ExportJobServiceTest {
         }
     }
 
+    @Test fun `post-fetch commit lock timeout reports history was fetched and nothing was saved`() {
+        val inFetch = CountDownLatch(1)
+        val lockHeld = CountDownLatch(1)
+        val releaseLock = CountDownLatch(1)
+        val postFetchStart = java.util.concurrent.atomic.AtomicLong(-1L)
+        every { client.getHistory(42, 0, 0, 100) } answers {
+            inFetch.countDown()
+            assertTrue(lockHeld.await(5, TimeUnit.SECONDS), "external store.lock was not acquired during fetch")
+            postFetchStart.set(System.nanoTime())
+            listOf(message(300))
+        }
+        val jobs = service()
+        val resolver = mockk<EntityResolverService>()
+        every { resolver.resolve(42L) } returns 42L
+        val tool = ExportJobTool(jobs, resolver, mapper, SimpleMeterRegistry())
+        val id = accounts.withAccount("default") { jobs.create(42).job.jobId }
+        val scopeDir = Files.list(root.resolve("exports")).use { it.findFirst().orElseThrow() }
+        val lockFile = scopeDir.resolve("store.lock")
+        val previousClock = ToolCallDeadline.nanoTime
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val holder = executor.submit {
+                assertTrue(inFetch.await(5, TimeUnit.SECONDS))
+                FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { ch ->
+                    ch.lock().use {
+                        lockHeld.countDown()
+                        assertTrue(releaseLock.await(10, TimeUnit.SECONDS))
+                    }
+                }
+            }
+            ToolCallDeadline.nanoTime = {
+                val started = postFetchStart.get()
+                if (started < 0L) 0L else System.nanoTime() - started
+            }
+            val result = ToolCallDeadline.run(Duration.ofMillis(80)) {
+                accounts.withAccount("default") {
+                    tool.executeChecked(mockk(), mapOf("action" to "resume", "job_id" to id))
+                }
+            }
+            releaseLock.countDown()
+            holder.get(5, TimeUnit.SECONDS)
+
+            assertTrue(result.isError == true)
+            val envelope = result.structuredContent() as Map<*, *>
+            val error = (envelope["data"] as Map<*, *>)["error"] as Map<*, *>
+            val nextAction = error["next_action"].toString()
+            val errorMessage = error["message"].toString()
+            assertEquals(ToolError.TELEGRAM_TIMEOUT, error["code"])
+            assertEquals(true, error["retryable"])
+            assertEquals(1L, (error["retry_after_seconds"] as Number).toLong())
+            assertTrue("fetched" in nextAction.lowercase(), nextAction)
+            assertTrue("nothing was saved" in nextAction.lowercase(), nextAction)
+            assertTrue("status" in nextAction.lowercase(), nextAction)
+            assertFalse("not sent" in nextAction.lowercase(), nextAction)
+            assertFalse("not sent" in errorMessage.lowercase(), errorMessage)
+            assertEquals(0, accounts.withAccount("default") { jobs.operate(id, "status").job.pages })
+            assertFalse(Files.exists(scopeDir.resolve("$id-0.page")))
+            assertEquals(0, jobs.activeResumeCount())
+        } finally {
+            ToolCallDeadline.nanoTime = previousClock
+            releaseLock.countDown()
+            executor.shutdownNow()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test fun `post-fetch commit lock cancellation reports history was fetched and nothing was saved`() {
+        val cancelKey = "export-post-fetch-lock-cancel"
+        val inFetch = CountDownLatch(1)
+        val lockHeld = CountDownLatch(1)
+        val releaseLock = CountDownLatch(1)
+        every { client.getHistory(42, 0, 0, 100) } answers {
+            inFetch.countDown()
+            assertTrue(lockHeld.await(5, TimeUnit.SECONDS), "external store.lock was not acquired during fetch")
+            McpCallCancellation.cancel(cancelKey)
+            listOf(message(300))
+        }
+        val jobs = service()
+        val resolver = mockk<EntityResolverService>()
+        every { resolver.resolve(42L) } returns 42L
+        val tool = ExportJobTool(jobs, resolver, mapper, SimpleMeterRegistry())
+        val id = accounts.withAccount("default") { jobs.create(42).job.jobId }
+        val scopeDir = Files.list(root.resolve("exports")).use { it.findFirst().orElseThrow() }
+        val lockFile = scopeDir.resolve("store.lock")
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val holder = executor.submit {
+                assertTrue(inFetch.await(5, TimeUnit.SECONDS))
+                FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { ch ->
+                    ch.lock().use {
+                        lockHeld.countDown()
+                        assertTrue(releaseLock.await(10, TimeUnit.SECONDS))
+                    }
+                }
+            }
+            val flag = McpCallCancellation.bind(cancelKey)
+            val result = try {
+                accounts.withAccount("default") {
+                    tool.executeChecked(mockk(), mapOf("action" to "resume", "job_id" to id))
+                }
+            } finally {
+                McpCallCancellation.release(cancelKey, flag)
+            }
+            releaseLock.countDown()
+            holder.get(5, TimeUnit.SECONDS)
+
+            assertTrue(result.isError == true)
+            val envelope = result.structuredContent() as Map<*, *>
+            val error = (envelope["data"] as Map<*, *>)["error"] as Map<*, *>
+            val nextAction = error["next_action"].toString()
+            val errorMessage = error["message"].toString()
+            assertEquals(ToolError.TELEGRAM_TIMEOUT, error["code"])
+            assertEquals(true, error["retryable"])
+            assertEquals(null, error["retry_after_seconds"])
+            assertTrue("fetched" in nextAction.lowercase(), nextAction)
+            assertTrue("cancelled" in nextAction.lowercase(), nextAction)
+            assertTrue("nothing was saved" in nextAction.lowercase(), nextAction)
+            assertTrue("status" in nextAction.lowercase(), nextAction)
+            assertFalse("before dispatch" in nextAction.lowercase(), nextAction)
+            assertFalse("not sent" in nextAction.lowercase(), nextAction)
+            assertFalse("not sent" in errorMessage.lowercase(), errorMessage)
+            assertEquals(0, accounts.withAccount("default") { jobs.operate(id, "status").job.pages })
+            assertFalse(Files.exists(scopeDir.resolve("$id-0.page")))
+            assertEquals(0, jobs.activeResumeCount())
+        } finally {
+            releaseLock.countDown()
+            executor.shutdownNow()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
     private fun <T> withClient(identity: String, block: () -> T): T {
         val previous = SecurityContextHolder.getContext().authentication
         SecurityContextHolder.getContext().authentication = UsernamePasswordAuthenticationToken(identity, null)

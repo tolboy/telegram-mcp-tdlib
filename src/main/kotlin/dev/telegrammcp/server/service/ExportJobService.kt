@@ -5,6 +5,7 @@ import dev.telegrammcp.server.client.TelegramAccountContext
 import dev.telegrammcp.server.client.TelegramClientService
 import dev.telegrammcp.server.client.ToolCallDeadline
 import dev.telegrammcp.server.exception.TelegramBusyException
+import dev.telegrammcp.server.exception.TelegramTimeoutException
 import dev.telegrammcp.server.model.TelegramMessage
 import dev.telegrammcp.server.security.AccessPermissionService
 import org.springframework.stereotype.Service
@@ -115,35 +116,42 @@ class ExportJobService(private val paths: PlatformPaths, private val mapper: Obj
             }
             val messages = raw.filter { snapshot.cursor == 0L || it.messageId < snapshot.cursor }.distinctBy { it.messageId }
 
-            return DurableFiles.locked(root) {
-                val (_, current) = loadAuthorizedJob(root, id)
-                require(current.status != "CANCELLED") { "Cancelled jobs cannot resume" }
-                if (current != snapshot) {
-                    throw resumeBusy(
-                        id,
-                        "Export job '$id' changed after history was fetched; another resume committed first",
-                        STALE_RESUME_NEXT_ACTION,
+            var enteredCommitLock = false
+            return try {
+                DurableFiles.locked(root) {
+                    enteredCommitLock = true
+                    val (_, current) = loadAuthorizedJob(root, id)
+                    require(current.status != "CANCELLED") { "Cancelled jobs cannot resume" }
+                    if (current != snapshot) {
+                        throw resumeBusy(
+                            id,
+                            "Export job '$id' changed after history was fetched; another resume committed first",
+                            STALE_RESUME_NEXT_ACTION,
+                        )
+                    }
+                    if (raw.isEmpty()) {
+                        return@locked ExportJobResult(
+                            current.copy(status = "COMPLETE", reason = "empty_history_page").also { save(root, it) },
+                        )
+                    }
+                    if (messages.isEmpty()) {
+                        return@locked ExportJobResult(
+                            current.copy(reason = "cursor_did_not_advance").also { save(root, it) },
+                        )
+                    }
+                    DurableFiles.write(root.resolve("$id-${current.pages}.page"), mapper.writeValueAsBytes(messages))
+                    val updated = current.copy(
+                        cursor = messages.minOf { it.messageId },
+                        pages = current.pages + 1,
+                        messageCount = current.messageCount + messages.size,
+                        reason = null,
                     )
+                    save(root, updated)
+                    ExportJobResult(updated)
                 }
-                if (raw.isEmpty()) {
-                    return@locked ExportJobResult(
-                        current.copy(status = "COMPLETE", reason = "empty_history_page").also { save(root, it) },
-                    )
-                }
-                if (messages.isEmpty()) {
-                    return@locked ExportJobResult(
-                        current.copy(reason = "cursor_did_not_advance").also { save(root, it) },
-                    )
-                }
-                DurableFiles.write(root.resolve("$id-${current.pages}.page"), mapper.writeValueAsBytes(messages))
-                val updated = current.copy(
-                    cursor = messages.minOf { it.messageId },
-                    pages = current.pages + 1,
-                    messageCount = current.messageCount + messages.size,
-                    reason = null,
-                )
-                save(root, updated)
-                ExportJobResult(updated)
+            } catch (error: TelegramTimeoutException) {
+                if (enteredCommitLock) throw error
+                throw commitLockWaitFailed(id, error)
             }
         } finally {
             if (reserved) activeResumes.remove(key)
@@ -166,6 +174,24 @@ class ExportJobService(private val paths: PlatformPaths, private val mapper: Obj
         nextAction = nextAction,
     )
 
+    private fun commitLockWaitFailed(id: String, error: TelegramTimeoutException): TelegramTimeoutException {
+        val cancelled = error.reason == TelegramTimeoutException.Reason.LOCAL_CANCEL
+        return TelegramTimeoutException(
+            request = "export-job:$id",
+            reason = error.reason,
+            requestSent = true,
+            retryable = error.retryable,
+            waitedMillis = error.waitedMillis,
+            cause = error,
+            nextAction = if (cancelled) COMMIT_LOCK_CANCELLED_NEXT_ACTION else COMMIT_LOCK_TIMEOUT_NEXT_ACTION,
+            message = if (cancelled) {
+                "Export job '$id' fetched history, then the local wait for the job store lock was cancelled before saving"
+            } else {
+                "Export job '$id' fetched history, then timed out waiting for the job store lock before saving"
+            },
+        ).apply { healthFailure = false }
+    }
+
     private fun save(root: Path, job: ExportJob) =
         DurableFiles.write(root.resolve("${job.jobId}.json"), mapper.writeValueAsBytes(job))
 
@@ -174,5 +200,11 @@ class ExportJobService(private val paths: PlatformPaths, private val mapper: Obj
         private const val STALE_RESUME_NEXT_ACTION =
             "History was fetched, then another resume updated this job, so this result was not saved. " +
                 "Check status before retrying resume."
+        private const val COMMIT_LOCK_TIMEOUT_NEXT_ACTION =
+            "History was fetched, then waiting for the job store lock timed out, so nothing was saved by this call. " +
+                "Check status before resuming."
+        private const val COMMIT_LOCK_CANCELLED_NEXT_ACTION =
+            "History was fetched, then the local wait for the job store lock was cancelled, so nothing was saved by this call. " +
+                "Check status before resuming."
     }
 }
