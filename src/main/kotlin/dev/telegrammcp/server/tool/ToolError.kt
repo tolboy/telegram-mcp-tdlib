@@ -45,7 +45,7 @@ data class ToolError(
             if (error is TelegramTimeoutException) return ToolError(
                 TELEGRAM_TIMEOUT, error.message ?: "Telegram request timed out", retryable = error.retryable,
                 retry_after_seconds = error.retryAfterHint,
-                next_action = when {
+                next_action = error.nextAction ?: when {
                     error.requestSent && error.request in PREVIEW_REQUESTS -> PREVIEW_TIMEOUT_ACTION
                     error.reason == TelegramTimeoutException.Reason.LOCAL_CANCEL && !error.requestSent && error.retryable ->
                         "The local wait was cancelled before dispatch; nothing was sent. Start a new call only if it is still needed."
@@ -62,7 +62,7 @@ data class ToolError(
             if (error is TelegramBusyException) return ToolError(
                 TELEGRAM_BUSY, error.message ?: "Telegram account busy", retryable = error.retryable,
                 retry_after_seconds = if (error.retryable) 1 else null,
-                next_action = if (error.retryable) BUSY_ACTION else BUSY_AFTER_WRITE_ACTION,
+                next_action = error.nextAction ?: if (error.retryable) BUSY_ACTION else BUSY_AFTER_WRITE_ACTION,
             )
             val code = when (error) {
                 is dev.telegrammcp.server.security.PermissionDeniedException -> "PERMISSION_DENIED"

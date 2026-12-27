@@ -54,6 +54,24 @@ class FileSecurityService(
             .toSet()
 
     /**
+     * Sibling names are taken from the configured basename beside the canonical
+     * parent. Following a symlink at the configured path would protect the
+     * target's `.N` and `.lock` siblings and leave the configured ones exposed.
+     */
+    private val protectedAuditFile: Path? = props.audit.file.trim().takeIf { it.isNotEmpty() }?.let { raw ->
+        val configured = platformPaths.resolveApplicationPath(raw, "server-mode.audit.file")
+            .toAbsolutePath()
+            .normalize()
+        val parent = configured.parent
+        val name = configured.fileName
+        if (parent == null || name == null) {
+            canonicalizeForComparison(configured)
+        } else {
+            canonicalizeForComparison(parent).resolve(name)
+        }
+    }
+
+    /**
      * TDLib sessions and internal MCP stores remain private even when an
      * operator includes an ancestor of those directories in [allowedRoots].
      */
@@ -307,13 +325,36 @@ class FileSecurityService(
         }
         val overlapsProtected = protectedDirectories.any { protected ->
             canonicalPath.startsWith(protected) || protected.startsWith(canonicalPath)
-        }
+        } || overlapsProtectedAuditArtifact(canonicalPath)
         if (overlapsProtected) {
             log.warn("Refused a path that overlaps a protected server directory")
             throw FileSecurityException(
                 "Path overlaps protected server state (TDLib session data or internal MCP storage)",
             )
         }
+    }
+
+    internal fun overlapsProtectedAuditArtifact(canonicalPath: Path): Boolean {
+        val audit = protectedAuditFile ?: return false
+        val auditParent = audit.parent ?: return false
+        val auditName = audit.fileName?.toString() ?: return false
+        if (audit.startsWith(canonicalPath)) return true
+        if (!canonicalPath.startsWith(auditParent) || canonicalPath == auditParent) return false
+        val firstSegment = auditParent.relativize(canonicalPath).getName(0).toString()
+        return isProtectedAuditArtifactName(auditName, firstSegment)
+    }
+
+    /**
+     * Treats the configured audit log, `<name>.<number>`, and `<name>.lock` as
+     * protected ignoring case on every system without filesystem probing.
+     */
+    private fun isProtectedAuditArtifactName(auditFileName: String, candidateFileName: String): Boolean {
+        if (candidateFileName.equals(auditFileName, ignoreCase = true)) return true
+        if (candidateFileName.equals("$auditFileName.lock", ignoreCase = true)) return true
+        val prefix = "$auditFileName."
+        if (!candidateFileName.startsWith(prefix, ignoreCase = true)) return false
+        val suffix = candidateFileName.substring(prefix.length)
+        return suffix.isNotEmpty() && suffix[0] in '1'..'9' && suffix.all { it in '0'..'9' }
     }
 
     private fun sessionDirectories(

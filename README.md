@@ -533,6 +533,8 @@ Docker, mount the secret file into the container and set the container path.
 | `MCP_FILE_ROOTS`           | No       | (deny all)      | Allowed root dirs for file operations    |
 | `MCP_AUDIT_ENABLED`        | No       | `true`          | Enable audit logging                     |
 | `MCP_AUDIT_LOG_ARGS`       | No       | `false`         | Include tool arguments in audit logs     |
+| `MCP_AUDIT_MAX_FILE_SIZE_BYTES` | No  | `0` (off)       | Maximum active audit file size in bytes before rotating to `<file>.1`; `0` disables rotation (unbounded, no lock file). Recommended when enabling rotation: `52428800` (50 MiB) |
+| `MCP_AUDIT_MAX_FILES`      | No       | `10`            | Number of rotated audit files (`<file>.1` .. `<file>.N`) retained alongside `MCP_AUDIT_FILE` when rotation is enabled (the oldest slot is deleted only once every retained slot is full; must be `>= 1` when rotation is enabled) |
 | `MCP_AUDIT_FILE`           | No       | —               | Optional append-only JSONL audit trail; a relative path resolves below the application data directory. Use a persistent encrypted volume |
 | `MCP_BIND_HOST`            | No       | `127.0.0.1`     | Host interface used by docker-compose port publishing |
 | `MCP_AUTH_MODE`            | No       | `api-key`       | `api-key` or opt-in external `oauth` for HTTP deployments |
@@ -714,9 +716,46 @@ quotes already present in an allowed chat follow that chat's policy.
 Audit summaries and JSONL records contain no argument values unless
 `MCP_AUDIT_LOG_ARGS=true`; when enabled, recognized credential fields are
 redacted. Set `MCP_AUDIT_FILE` to append forced JSONL records for a durable
-local trail. The directory is created automatically; symlink targets are
-rejected and POSIX files are restricted to their owner. Place the trail on a
-persistent encrypted volume and apply normal log retention and access controls.
+local trail. Size-based rotation is off by default
+(`MCP_AUDIT_MAX_FILE_SIZE_BYTES=0`, preserving unbounded append-only behaviour
+with no lock file so upgrades never delete old audit records). To bound disk
+usage, set `MCP_AUDIT_MAX_FILE_SIZE_BYTES` (recommended: `52428800`, 50 MiB);
+the active file then rotates before an append would exceed the limit and retains
+up to `MCP_AUDIT_MAX_FILES` (default `10`) sibling files (`<file>.1` newest
+through `<file>.N`), coordinated across threads and local server processes via
+`<file>.lock`. The in-process queue and that file lock share one wait, also
+capped by the remaining tool deadline, so queued calls do not each wait the full
+lock timeout. Once every retained slot is occupied, the next rotation deletes
+the oldest slot and any older exact case-sensitive `<file>.N` beyond it. A hole
+left by an interrupted rotation is filled without replacing an archive, and an
+older file beyond the limit is kept until every in-window slot is occupied.
+Rotation operates on the exact configured `<file>.N` paths, so a differently
+cased stale archive beyond a lowered `MCP_AUDIT_MAX_FILES` after a rename (for
+example `Audit.jsonl` to `audit.jsonl` on Windows) is left untouched.
+If rotation or lock acquisition fails (for example, a lock wait timeout or
+interruption, an unreadable or symlink lock/rotation target, or an external
+non-server reader holding a Windows handle without delete-sharing), the failure
+is logged and counted in `mcp.audit.rotation_failures` and the server attempts
+an unlocked fallback append so a busy or broken lock does not stall or fail the
+tool call. No append truncates the file. A partial line left by a failed write
+stays in place, and when the file tail is readable the next record starts on a
+new line if the file does not already end with one. With rotation enabled and
+the lock unavailable, a record written while another process rotates twice can
+land on an unlinked file and be lost. If the append itself fails (for example,
+disk full), the failure is counted in `mcp.audit.durable_write_failures`.
+Structured logs, metrics, and the in-memory ring still retain the entry, and the
+tool call still succeeds. Unlocked appends rely on OS `APPEND` single-write
+atomicity on local filesystems; a partial write can still leave a partial line.
+A fallback racing a rename may land in `<file>.1` on POSIX or cause that rename
+to fail and then append on Windows. The directory is created automatically.
+Symlink targets are rejected for the log, lock, and rotated files. Owner-only
+permissions are attempted; when they cannot be applied the failure is logged and
+counted in `mcp.audit.permission_failures` and the record is still written.
+`FileSecurityService` blocks the configured active log and its `.N` and `.lock`
+siblings (ignoring case on every platform) from upload and download, including
+when the active path is a symlink. Place the trail on a persistent encrypted
+volume on a local filesystem supporting file locks, and apply normal log
+retention and access controls.
 
 The server never writes API hashes, bot tokens, 2FA passwords, auth codes, or MCP API keys to disk. Supply them through the environment or `*_FILE` mounted secrets. Secret files must be regular files (not symlinks), are size-limited, and may not be writable by group or others. Encrypt TDLib session storage at the OS/volume layer: BitLocker on Windows, FileVault on macOS, and LUKS/fscrypt or an encrypted volume on Linux.
 
