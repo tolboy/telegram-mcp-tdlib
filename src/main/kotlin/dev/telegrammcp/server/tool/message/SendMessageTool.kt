@@ -2,6 +2,7 @@ package dev.telegrammcp.server.tool.message
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import dev.telegrammcp.server.client.TelegramClientService
+import dev.telegrammcp.server.exception.EntityNotFoundException
 import dev.telegrammcp.server.exception.InvalidToolInputException
 import dev.telegrammcp.server.model.ReplyMarkupSpec
 import dev.telegrammcp.server.service.AuditService
@@ -210,7 +211,13 @@ class SendMessageTool(
 
     private fun resolveChatId(args: Map<String, Any>): Long {
         val raw = args["chat_id"] ?: throw InvalidToolInputException("chat_id is required")
-        return entityResolver.resolve(raw)
+        return try {
+            entityResolver.resolve(raw)
+        } catch (_: InvalidToolInputException) {
+            throw InvalidToolInputException("chat_id must be a numeric ID, @username, +phone, or 'self'")
+        } catch (_: EntityNotFoundException) {
+            throw EntityNotFoundException("the chat given in chat_id")
+        }
     }
 
     private fun extractText(args: Map<String, Any>): String {

@@ -899,6 +899,164 @@ class AntiSpamGlobalDailySendCapTest {
     }
 
     @Test
+    fun `the per-tool daily counter uses the same UTC day as the account cap`() {
+        val clock = MutableClock(Instant.parse("2026-12-26T23:59:59Z"))
+        val guard = newGuard(
+            cap = 1,
+            clock = clock,
+            rules = mapOf(
+                "send_message" to RuleProps(maxOps = 30, windowMs = 60_000L, keyField = "chat_id", dailyMax = 1),
+                "create_poll" to RuleProps(maxOps = 30, windowMs = 60_000L, keyField = "chat_id", dailyMax = 30),
+            ),
+        )
+        mockkObject(DurableFiles)
+        try {
+            every { DurableFiles.write(any(), any()) } answers {
+                callOriginal()
+                clock.advance(Duration.ofSeconds(2))
+            }
+            guard.check("send_message", mapOf("chat_id" to 1L, "text" to "first"))
+            assertDoesNotThrow { guard.check("send_message", mapOf("chat_id" to 2L, "text" to "second")) }
+            val poll = assertThrows<AntiSpamException> {
+                guard.check("create_poll", mapOf("chat_id" to 3L, "question" to "Q?", "options" to listOf("a", "b")))
+            }
+            assertTrue(poll.message.contains("account-wide daily send cap"), poll.message)
+        } finally {
+            unmockkObject(DurableFiles)
+        }
+    }
+
+    @Test
+    fun `a schedule that expires while waiting for quota is not sent and stays counted`() {
+        val guard = newGuard(
+            cap = 5,
+            rules = mapOf(
+                "schedule_message" to RuleProps(maxOps = 1, windowMs = 60_000L, keyField = "chat_id"),
+                "reschedule_message" to RuleProps(maxOps = 1, windowMs = 60_000L, keyField = "chat_id"),
+                "send_message" to RuleProps(maxOps = 30, windowMs = 60_000L, keyField = "chat_id"),
+            ),
+        )
+        val client = mockk<TelegramClientService>(relaxed = true)
+        val resolver = EntityResolverService(client)
+        val opGuard = OperationGuardService(ServerModeProperties(readOnly = false), guard)
+        val mapper = jacksonObjectMapper().findAndRegisterModules()
+        val metrics = SimpleMeterRegistry()
+        val rails = mockk<GuardrailService>(relaxed = true)
+        val audit = mockk<AuditService>(relaxed = true)
+        val exchange = mockk<McpSyncServerExchange>(relaxed = true)
+        val sendOps = SendOperationService(
+            mockk { every { currentAccount() } returns "default" }, fakePaths(), mapper,
+        )
+        val schedule = ScheduleMessageTool(client, resolver, rails, opGuard, audit, mapper, metrics, sendOps)
+        val reschedule = RescheduleMessageTool(client, resolver, rails, opGuard, audit, mapper, metrics)
+        mockkObject(DurableFiles)
+        try {
+            every { DurableFiles.write(any(), any()) } answers {
+                callOriginal()
+                Thread.sleep(1_500)
+            }
+            for (keyed in listOf(false, true)) {
+                val chat = if (keyed) 43 else 42
+                val sendAt = Instant.now().plusSeconds(1).epochSecond
+                val arguments = buildMap {
+                    put("chat_id", chat)
+                    put("text", "later-$keyed")
+                    put("send_at", sendAt)
+                    if (keyed) put("idempotency_key", "sched-$keyed")
+                }
+                val expired = schedule.executeChecked(exchange, arguments)
+                assertTrue(expired.isError, "keyed=$keyed")
+                assertTrue(
+                    (expired.content.first() as McpSchema.TextContent).text().contains("send_at"),
+                    (expired.content.first() as McpSchema.TextContent).text(),
+                )
+                val later = schedule.executeChecked(
+                    exchange,
+                    mapOf("chat_id" to chat, "text" to "later-$keyed-2", "send_at" to Instant.now().plusSeconds(3600).epochSecond),
+                )
+                assertTrue(later.isError, "keyed=$keyed should stay counted")
+                assertTrue(
+                    (later.content.first() as McpSchema.TextContent).text().contains("rate limit"),
+                    (later.content.first() as McpSchema.TextContent).text(),
+                )
+            }
+            verify(exactly = 0) { client.scheduleMessage(any(), any(), any(), any(), any(), any()) }
+
+            val entered = CountDownLatch(1)
+            every { DurableFiles.write(any(), any()) } answers {
+                callOriginal()
+                entered.countDown()
+                Thread.sleep(1_800)
+            }
+            val holder = Thread { guard.check("send_message", mapOf("chat_id" to 7L, "text" to "hold")) }
+            holder.start()
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            val sendAt = Instant.now().plusSeconds(1).epochSecond
+            val moved = reschedule.executeChecked(
+                exchange, mapOf("chat_id" to 42, "message_id" to 7, "send_at" to sendAt),
+            )
+            holder.join(5_000)
+            assertTrue(moved.isError)
+            assertTrue((moved.content.first() as McpSchema.TextContent).text().contains("send_at"))
+            verify(exactly = 0) { client.rescheduleMessage(any(), any(), any(), any()) }
+            val again = reschedule.executeChecked(
+                exchange,
+                mapOf("chat_id" to 42, "message_id" to 7, "send_at" to Instant.now().plusSeconds(3600).epochSecond),
+            )
+            assertTrue((again.content.first() as McpSchema.TextContent).text().contains("rate limit"), (again.content.first() as McpSchema.TextContent).text())
+        } finally {
+            unmockkObject(DurableFiles)
+        }
+    }
+
+    @Test
+    fun `an unkeyed send_message lookup does not log the username or phone`(
+        @TempDir directory: Path,
+    ) {
+        val client = mockk<TelegramClientService>()
+        every { client.resolveUsername(any()) } throws TelegramApiException(400, "USERNAME_NOT_OCCUPIED")
+        every { client.resolvePhone(any()) } throws TelegramApiException(404, "Not Found")
+        every { client.sendMessage(any(), any(), any(), any(), any()) } returns
+            TelegramMessage(1, 42L, "chat", "me", text = "ok", date = Instant.EPOCH)
+        val resolver = EntityResolverService(client)
+        val guard = newGuard(
+            cap = 0,
+            rules = mapOf("send_message" to RuleProps(maxOps = 30, windowMs = 60_000L, keyField = "chat_id", dailyMax = 1)),
+            root = directory,
+        )
+        val tool = SendMessageTool(
+            client, resolver, mockk(relaxed = true),
+            OperationGuardService(ServerModeProperties(readOnly = false), guard),
+            mockk(relaxed = true), mapper, SimpleMeterRegistry(),
+            SendOperationService(mockk { every { currentAccount() } returns "default" }, fakePaths(directory), mapper),
+        )
+        val exchange = mockk<McpSyncServerExchange>(relaxed = true)
+        val logger = LoggerFactory.getLogger("dev.telegrammcp") as Logger
+        val previousLevel = logger.level
+        logger.level = Level.DEBUG
+        val appender = ListAppender<ILoggingEvent>().apply { start() }
+        logger.addAppender(appender)
+        try {
+            assertFalse(tool.executeChecked(exchange, mapOf("chat_id" to 42, "text" to "ok")).isError)
+            for (chat in listOf("@secret_handle", "+15559876543")) {
+                val failed = tool.executeChecked(exchange, mapOf("chat_id" to chat, "text" to "next"))
+                assertTrue(failed.isError)
+            }
+        } finally {
+            logger.detachAppender(appender)
+            logger.level = previousLevel
+        }
+        val logs = appender.list.joinToString("\n") { event ->
+            event.formattedMessage + "\n" +
+                generateSequence(event.throwableProxy) { it.cause }.joinToString("\n") { "${it.className}: ${it.message}" }
+        }
+        assertTrue(appender.list.any { it.throwableProxy != null }, "The handler failure path was not exercised")
+        for (secret in listOf("secret_handle", "15559876543")) {
+            assertFalse(logs.contains(secret), "identifier leaked into logs: $logs")
+        }
+    }
+
+    @Test
     fun `a slow counter write cannot age the send out of its rate and duplicate windows`() {
         val start = Instant.parse("2026-12-26T12:00:00Z")
         val clock = MutableClock(start)

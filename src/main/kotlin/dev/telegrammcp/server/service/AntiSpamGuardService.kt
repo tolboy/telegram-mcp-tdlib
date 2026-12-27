@@ -394,8 +394,14 @@ class AntiSpamGuardService @Autowired constructor(
         val maxOps = if (external) rule.maxOpsExternal ?: rule.maxOps else rule.maxOps
         val windowMs = if (external) rule.windowMsExternal ?: rule.windowMs else rule.windowMs
         val scope = if (external) "ext" else "int"
+        val destination = destinationField(toolName)
+        val key = target.key
+        // A destination id already implies internal or external. Any other key
+        // (a configured from_chat_id, for example) needs the scope in the key,
+        // or the shorter window prune erases the longer one's timestamps.
         val windowSubKey = when {
-            rule.keyField != null -> target.key ?: "*"
+            rule.keyField != null && rule.keyField == destination && key != null -> key
+            rule.keyField != null && key != null && rule.keyField !in CHAT_TARGET_FIELDS -> "$scope|$key"
             rule.maxOpsExternal != null || rule.windowMsExternal != null -> "$scope|*"
             else -> "*"
         }
@@ -411,6 +417,7 @@ class AntiSpamGuardService @Autowired constructor(
 
         var rejection: Rejection? = null
         var decisionInstant: Instant = sweepInstant
+        var accountDay: LocalDate? = null
 
         val accountState = pinAccount(account)
         try {
@@ -446,7 +453,8 @@ class AntiSpamGuardService @Autowired constructor(
                     val store = dailySendStore!!
                     try {
                         when (val result = store.tryConsume(account, clock, globalSendCost, props.globalDailySendCap)) {
-                            is AntiSpamDailySendStore.ConsumeResult.Admitted -> Unit
+                            is AntiSpamDailySendStore.ConsumeResult.Admitted ->
+                                accountDay = result.timestamp.atOffset(ZoneOffset.UTC).toLocalDate()
                             is AntiSpamDailySendStore.ConsumeResult.Rejected -> {
                                 val cap = props.globalDailySendCap
                                 val detail = if (globalSendCost > 1) {
@@ -472,9 +480,12 @@ class AntiSpamGuardService @Autowired constructor(
                 }
 
                 // 5. Atomic commit: only reached when every check (including durable
-                //    global cap) passes. The clock is read again here: a slow lock or
-                //    disk write must not age the entry before the send even starts.
+                //    global cap) passes. Window and duplicate timestamps are read
+                //    after the disk write so a slow write does not age them out.
+                //    The per-tool daily counter uses the account cap's UTC day when
+                //    that cap was charged, so the two counters share one date.
                 if (rejection == null && !rule.exempt) {
+                    val committedAt = clock.instant()
                     commitAdmitted(
                         accountState = accountState,
                         toolName = toolName,
@@ -482,7 +493,8 @@ class AntiSpamGuardService @Autowired constructor(
                         windowSubKey = windowSubKey,
                         dedupKey = dedupKey,
                         windowMs = windowMs,
-                        commitInstant = clock.instant(),
+                        commitInstant = committedAt,
+                        accountingDay = accountDay ?: committedAt.atOffset(ZoneOffset.UTC).toLocalDate(),
                     )
                 }
             } finally {
@@ -615,12 +627,11 @@ class AntiSpamGuardService @Autowired constructor(
                 )
             }
         } else if (toolState != null && bucket == null && toolState.windows.size >= maxActiveWindowsPerTool) {
-            val maxRuleWindowMs = maxOf(rule.windowMs, rule.windowMsExternal ?: rule.windowMs)
-            val activeWindows = toolState.windows.values.count { it.hasActiveForSweep(now, maxRuleWindowMs) }
+            val activeWindows = toolState.windows.values.count { it.hasActiveForSweep(now) }
             if (activeWindows >= maxActiveWindowsPerTool) {
                 return Rejection(
                     "rate limit active-target capacity reached",
-                    earliestWindowRetryAfterMs(toolState, rule, now),
+                    earliestWindowRetryAfterMs(toolState, now),
                 )
             }
         }
@@ -659,6 +670,7 @@ class AntiSpamGuardService @Autowired constructor(
         dedupKey: String?,
         windowMs: Long,
         commitInstant: Instant,
+        accountingDay: LocalDate,
     ) {
         val now = commitInstant.toEpochMilli()
         val today = commitInstant.atOffset(ZoneOffset.UTC).toLocalDate()
@@ -688,8 +700,9 @@ class AntiSpamGuardService @Autowired constructor(
         }
         if (rule.dailyMax > 0) {
             // A newer stored day keeps its date and count if the clock went backwards.
-            state.dailyCount = state.dailyCountOn(today) + 1L
-            if (state.dailyDate?.isBefore(today) != false) state.dailyDate = today
+            // [accountingDay] matches the account-wide cap when that cap was charged.
+            state.dailyCount = state.dailyCountOn(accountingDay) + 1L
+            if (state.dailyDate?.isBefore(accountingDay) != false) state.dailyDate = accountingDay
         }
     }
 
@@ -764,8 +777,7 @@ class AntiSpamGuardService @Autowired constructor(
     private fun isToolIdleAt(toolName: String, toolState: ToolQuotaState, now: Long, today: LocalDate): Boolean {
         if (toolState.dailyCountOn(today) > 0L) return false
         val rule = effectiveRule(toolName)
-        val maxRuleWindowMs = maxOf(rule.windowMs, rule.windowMsExternal ?: rule.windowMs)
-        if (toolState.windows.values.any { it.hasActiveForSweep(now, maxRuleWindowMs) }) return false
+        if (toolState.windows.values.any { it.hasActiveForSweep(now) }) return false
         if (toolState.dedup.values.any { now - it.lastSeenMs < maxOf(it.dedupWindowMs, rule.dedupWindowMs) }) return false
         return true
     }
@@ -784,11 +796,10 @@ class AntiSpamGuardService @Autowired constructor(
 
     private fun sweepTool(toolName: String, toolState: ToolQuotaState, now: Long, today: LocalDate) {
         val rule = effectiveRule(toolName)
-        val maxRuleWindowMs = maxOf(rule.windowMs, rule.windowMsExternal ?: rule.windowMs)
         val windowIterator = toolState.windows.entries.iterator()
         while (windowIterator.hasNext()) {
             val bucket = windowIterator.next().value
-            bucket.pruneForSweep(now, maxRuleWindowMs)
+            bucket.pruneForSweep(now)
             if (bucket.timestamps.isEmpty()) {
                 windowIterator.remove()
             }
@@ -811,13 +822,12 @@ class AntiSpamGuardService @Autowired constructor(
         }
     }
 
-    private fun earliestWindowRetryAfterMs(toolState: ToolQuotaState, rule: RuleProps, now: Long): Long {
-        val maxRuleWindowMs = maxOf(rule.windowMs, rule.windowMsExternal ?: rule.windowMs)
+    private fun earliestWindowRetryAfterMs(toolState: ToolQuotaState, now: Long): Long {
         val earliest = toolState.windows.values
-            .map { it.activeUntilMs(maxRuleWindowMs) }
+            .map { it.activeUntilMs() }
             .filter { it > now }
             .minOrNull()
-            ?: return maxRuleWindowMs.coerceAtLeast(1L)
+            ?: return 1L
         return (earliest - now).coerceAtLeast(1L)
     }
 
@@ -836,9 +846,8 @@ class AntiSpamGuardService @Autowired constructor(
         for ((toolName, toolState) in accountState.tools) {
             val rule = effectiveRule(toolName)
             var toolIdleAt = Long.MIN_VALUE
-            val maxRuleWindowMs = maxOf(rule.windowMs, rule.windowMsExternal ?: rule.windowMs)
             for (bucket in toolState.windows.values) {
-                val activeUntil = bucket.activeUntilMs(maxRuleWindowMs)
+                val activeUntil = bucket.activeUntilMs()
                 if (activeUntil > now) toolIdleAt = maxOf(toolIdleAt, activeUntil)
             }
             for (entry in toolState.dedup.values) {
@@ -1026,10 +1035,10 @@ class AntiSpamGuardService @Autowired constructor(
             return null
         }
 
-        fun hasActiveForSweep(now: Long, maxRuleWindowMs: Long): Boolean {
-            val span = maxOf(windowMs, maxRuleWindowMs)
+        /** Expiry uses this bucket's own window, not the longer scope's. */
+        fun hasActiveForSweep(now: Long): Boolean {
             for (ts in timestamps) {
-                if (now - ts < span) return true
+                if (now - ts < windowMs) return true
             }
             return false
         }
@@ -1041,17 +1050,16 @@ class AntiSpamGuardService @Autowired constructor(
             }
         }
 
-        fun pruneForSweep(now: Long, maxRuleWindowMs: Long) {
-            val span = maxOf(windowMs, maxRuleWindowMs)
+        fun pruneForSweep(now: Long) {
             while (true) {
                 val first = timestamps.peekFirst() ?: break
-                if (now - first >= span) timestamps.pollFirst() else break
+                if (now - first >= windowMs) timestamps.pollFirst() else break
             }
         }
 
-        fun activeUntilMs(maxRuleWindowMs: Long): Long {
+        fun activeUntilMs(): Long {
             val newest = timestamps.peekLast() ?: return Long.MIN_VALUE
-            return newest + maxOf(windowMs, maxRuleWindowMs)
+            return newest + windowMs
         }
     }
 

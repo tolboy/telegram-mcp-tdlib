@@ -91,14 +91,16 @@ class ScheduleMessageTool(
                 sendOperations, operationGuardService, TOOL_NAME,
                 arguments, chatId, listOf(text, sendAt, repeatPeriod, silent, parseMode.name),
                 scheduled = true,
-                // Replay remains possible after the originally requested time has passed;
-                // new sends (keyed and unkeyed) validate future send_at before charging quota.
+                // Replay remains possible after the originally requested time has passed.
+                // New sends validate a future send_at before charging, then again inside
+                // the send so a quota wait cannot turn the schedule into an immediate send.
                 validateBeforeCharge = { ScheduledMessageInputs.futureEpochSeconds(arguments, "send_at") },
             ) {
+                val dispatchAt = ScheduledMessageInputs.futureEpochSeconds(arguments, "send_at")
                 telegramClient.scheduleMessage(
                     chatId = chatId,
                     text = text,
-                    sendAtEpochSeconds = sendAt,
+                    sendAtEpochSeconds = dispatchAt,
                     repeatPeriodSeconds = repeatPeriod,
                     disableNotification = silent,
                     parseMode = parseMode,
@@ -132,10 +134,13 @@ class RescheduleMessageTool(
             operationGuardService.checkPolicy(TOOL_NAME, arguments)
             val chatId = ScheduledMessageInputs.resolveChat(arguments, entityResolver, guardrailService)
             val messageId = ScheduledMessageInputs.requiredPositiveLong(arguments, "message_id")
-            val sendAt = ScheduledMessageInputs.futureEpochSeconds(arguments, "send_at")
+            ScheduledMessageInputs.futureEpochSeconds(arguments, "send_at")
             val repeatPeriod = ScheduledMessageInputs.repeatPeriod(arguments)
             operationGuardService.checkPermission(TOOL_NAME, arguments + ("chat_id" to chatId))
-            val scheduled = telegramClient.rescheduleMessage(chatId, messageId, sendAt, repeatPeriod)
+            // The check above can wait out the requested lead time. Refuse before TDLib,
+            // which would otherwise send the message immediately. Quota stays consumed.
+            val dispatchAt = ScheduledMessageInputs.futureEpochSeconds(arguments, "send_at")
+            val scheduled = telegramClient.rescheduleMessage(chatId, messageId, dispatchAt, repeatPeriod)
             mapOf(
                 "chat_id" to chatId,
                 "message_id" to scheduled.message.messageId,

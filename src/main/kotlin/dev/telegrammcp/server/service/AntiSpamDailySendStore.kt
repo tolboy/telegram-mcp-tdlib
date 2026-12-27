@@ -49,7 +49,7 @@ internal class AntiSpamDailySendStore(
         accountDirectory(account).resolve(STATE_FILE_NAME)
 
     internal sealed interface ConsumeResult {
-        data class Admitted(val newCount: Long) : ConsumeResult
+        data class Admitted(val newCount: Long, val timestamp: Instant) : ConsumeResult
         data class Rejected(
             val currentCount: Long,
             val remaining: Long,
@@ -96,7 +96,7 @@ internal class AntiSpamDailySendStore(
                 } else {
                     val updated = current + costLong
                     writeState(stateFile, DailySendRecord(date = today, count = updated))
-                    ConsumeResult.Admitted(newCount = updated)
+                    ConsumeResult.Admitted(newCount = updated, timestamp = nowInstant)
                 }
             }
         } catch (error: DailySendStoreException) {

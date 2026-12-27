@@ -4,6 +4,7 @@ import com.github.benmanes.caffeine.cache.Caffeine
 import dev.telegrammcp.server.client.TelegramAccountContext
 import dev.telegrammcp.server.client.TelegramClientService
 import dev.telegrammcp.server.exception.EntityNotFoundException
+import dev.telegrammcp.server.exception.InvalidToolInputException
 import dev.telegrammcp.server.exception.TelegramApiException
 import dev.telegrammcp.server.exception.TelegramErrorKind
 import dev.telegrammcp.server.model.EntityIdentifier
@@ -53,7 +54,7 @@ class EntityResolverService(
             is EntityIdentifier.NumericId -> identifier.id
             is EntityIdentifier.Username -> resolveUsername(identifier.username)
             is EntityIdentifier.PhoneNumber -> resolvePhone(identifier.phone)
-            is EntityIdentifier.SelfChat -> resolveSelfChat(identifier.identifier)
+            is EntityIdentifier.SelfChat -> resolveSelfChat()
         }
     }
 
@@ -61,28 +62,34 @@ class EntityResolverService(
      * Convenience: parses [raw] into an [EntityIdentifier] and resolves it.
      */
     fun resolve(raw: Any): Long {
-        val identifier = EntityIdentifier.parse(raw)
+        // Handlers log this message and its stack. A value that fails local parsing
+        // must not be repeated in either; the caller names the argument.
+        val identifier = try {
+            EntityIdentifier.parse(raw)
+        } catch (_: InvalidToolInputException) {
+            throw InvalidToolInputException("identifier must be a numeric ID, @username, +phone, or 'self'")
+        }
         return resolve(identifier)
     }
 
     private fun resolveUsername(username: String): Long {
         // Telegram usernames are case-insensitive; alternate casing shares a TTL.
-        return resolveCached("username:${username.lowercase(Locale.ROOT)}", "@$username") {
+        return resolveCached("username:${username.lowercase(Locale.ROOT)}") {
             telegramClient.resolveUsername(username)
         }
     }
 
     private fun resolvePhone(phone: String): Long =
-        resolveCached("phone:$phone", phone) {
+        resolveCached("phone:$phone") {
             telegramClient.resolvePhone(phone)
         }
 
-    private fun resolveSelfChat(identifier: String): Long =
-        resolveCached("self", identifier) {
+    private fun resolveSelfChat(): Long =
+        resolveCached("self") {
             telegramClient.resolveSelfChat()
         }
 
-    private fun resolveCached(identifierKey: String, displayIdentifier: String, resolve: () -> Long): Long {
+    private fun resolveCached(identifierKey: String, resolve: () -> Long): Long {
         // A configured context must select an account even for cache hits.
         val cacheKey = "${accountScope()}|$identifierKey"
         cache.getIfPresent(cacheKey)?.let {
@@ -93,7 +100,8 @@ class EntityResolverService(
             resolve().also { cache.put(cacheKey, it) }
         } catch (error: TelegramApiException) {
             // Preserve auth, permission, flood-wait and timeout semantics for callers.
-            if (error.kind == TelegramErrorKind.NOT_FOUND) throw EntityNotFoundException(displayIdentifier)
+            // Handlers log this message and its stack trace. Keep the username or phone out of both.
+            if (error.kind == TelegramErrorKind.NOT_FOUND) throw EntityNotFoundException("the requested chat")
             throw error
         }
     }

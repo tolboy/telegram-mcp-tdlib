@@ -846,6 +846,84 @@ class AntiSpamGuardServiceTest {
     }
 
     @Test
+    fun `a custom key that is not the destination keeps separate internal and external windows`() {
+        val clock = MutableClock(Instant.parse("2026-12-26T12:00:00Z"))
+        val guard = clockedGuard(
+            clock,
+            rules = mapOf(
+                "forward_message" to RuleProps(
+                    maxOps = 10, windowMs = 1_000L,
+                    maxOpsExternal = 2, windowMsExternal = 60_000L,
+                    keyField = "from_chat_id",
+                ),
+            ),
+            internalChatIds = listOf(99L),
+        )
+        fun forward(to: Long, id: Int) = guard.check(
+            "forward_message",
+            mapOf("from_chat_id" to 1L, "to_chat_id" to to, "message_ids" to listOf(id)),
+        )
+        forward(500L, 1)
+        forward(501L, 2)
+        clock.advance(Duration.ofSeconds(2))
+        forward(99L, 3)
+        val blocked = assertThrows<AntiSpamException> { forward(502L, 4) }
+        assertTrue(blocked.message.contains("rate limit"), blocked.message)
+    }
+
+    @Test
+    fun `an expired internal window frees its capacity slot without evicting a live external window`() {
+        val clock = MutableClock(Instant.parse("2026-12-26T12:00:00Z"))
+        val guard = clockedGuard(
+            clock,
+            rules = mapOf(
+                "edit_message" to RuleProps(
+                    maxOps = 1, windowMs = 1_000L,
+                    maxOpsExternal = 1, windowMsExternal = 60_000L,
+                    keyField = "chat_id",
+                ),
+            ),
+            internalChatIds = listOf(99L),
+            maxActiveWindowsPerTool = 2,
+        )
+        guard.check("edit_message", mapOf("chat_id" to 99L))
+        guard.check("edit_message", mapOf("chat_id" to 500L))
+        clock.advance(Duration.ofSeconds(2))
+        assertDoesNotThrow { guard.check("edit_message", mapOf("chat_id" to 501L)) }
+        val stillLive = assertThrows<AntiSpamException> { guard.check("edit_message", mapOf("chat_id" to 502L)) }
+        assertTrue(stillLive.message.contains("rate limit") || stillLive.message.contains("capacity"), stillLive.message)
+    }
+
+    @Test
+    fun `edit_message admits and edits the single chat it resolved`() {
+        var lookups = 0
+        val resolver = mockk<EntityResolverService>()
+        every { resolver.resolve(any<Any>()) } answers {
+            lookups += 1
+            if (lookups == 1) 111L else 222L
+        }
+        val guard = clockedGuard(
+            MutableClock(Instant.parse("2026-12-26T12:00:00Z")),
+            rules = mapOf("edit_message" to RuleProps(maxOps = 1, windowMs = 60_000L, keyField = "chat_id")),
+            entityResolver = resolver,
+        )
+        val client = mockk<TelegramClientService>()
+        every { client.editMessage(any(), any(), any(), any()) } returns
+            TelegramMessage(1, 111L, "chat", "me", text = "x", date = Instant.EPOCH)
+        val tool = EditMessageTool(
+            client, resolver, mockk(relaxed = true),
+            OperationGuardService(ServerModeProperties(readOnly = false), guard),
+            mockk(relaxed = true), jacksonObjectMapper().findAndRegisterModules(), SimpleMeterRegistry(),
+        )
+        val exchange = mockk<McpSyncServerExchange>(relaxed = true)
+        assertFalse(tool.executeChecked(exchange, mapOf("chat_id" to "@moving_chat", "message_id" to 1, "text" to "x")).isError)
+        assertEquals(1, lookups)
+        verify { client.editMessage(111L, 1L, "x", ParseMode.PLAIN) }
+        assertThrows<AntiSpamException> { guard.check("edit_message", mapOf("chat_id" to 111L, "message_id" to 2, "text" to "y")) }
+        assertDoesNotThrow { guard.check("edit_message", mapOf("chat_id" to 222L, "message_id" to 2, "text" to "y")) }
+    }
+
+    @Test
     fun `a failed lookup started by the guard never puts the identifier into any log`() {
         val client = mockk<TelegramClientService>()
         every { client.resolveUsername(any()) } throws TelegramApiException(400, "USERNAME_NOT_OCCUPIED")
