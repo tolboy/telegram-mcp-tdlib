@@ -23,8 +23,8 @@ spring:
           prompt: true
         streamable-http:
           mcp-endpoint: /mcp
-          # This server does not need clients to delete sessions explicitly.
-          disallow-delete: true
+          # Allow authenticated session owners to end their sessions cleanly with DELETE.
+          disallow-delete: false
 
   # ── Jackson ────────────────────────────────────────────────────────────────
   jackson:
@@ -189,6 +189,13 @@ mcp:
   permissions-file: ${MCP_PERMISSIONS_FILE:}
   # One client's in-flight tool calls. The TDLib bulkhead stays per account.
   max-concurrent-calls-per-client: ${MCP_MAX_CONCURRENT_CALLS_PER_CLIENT:8}
+  # HTTP MCP session caps and idle reclamation. Sessions with an open GET SSE
+  # stream stay alive while connected; streamless sessions expire after
+  # idle-timeout and release ownership, SDK, and subscription state together.
+  sessions:
+    max-sessions: ${MCP_MAX_SESSIONS:4096}
+    max-per-principal: ${MCP_MAX_SESSIONS_PER_PRINCIPAL:32}
+    idle-timeout: ${MCP_SESSION_IDLE_TIMEOUT:30m}
   security:
     mode: ${MCP_AUTH_MODE:api-key}
     api-key: ${MCP_API_KEY:}

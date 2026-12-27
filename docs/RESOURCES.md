@@ -94,13 +94,20 @@ changes are dropped with one warning until the backlog drains.
 ## Transports and limits
 
 - **HTTP (Streamable HTTP):** notifications go over the session's GET SSE
-  stream. Subscriptions are forgotten on a successful `DELETE`, when the
-  transport answers 404 for the session, and after 24 hours without requests.
-  At most 4,096 sessions hold subscriptions. Requests for an unknown session
-  are normally answered 404 (and a foreign session 403) by the session-principal
-  filter before they reach subscription tracking, so in practice a session that
-  disappears without a `DELETE` keeps its entries until the idle timeout; the
-  SDK drops notifications to unknown sessions silently.
+  stream. Authenticated session owners can end a session immediately with
+  `DELETE /mcp` (`spring.ai.mcp.server.streamable-http.disallow-delete` is
+  `false` by default). Subscriptions are forgotten on a successful `DELETE`,
+  when the transport answers 404 for the session, and when an idle session
+  expires. Streamless sessions expire after `mcp.sessions.idle-timeout`
+  (default 30 minutes), releasing ownership, the SDK session, and any
+  subscriptions together; sessions holding an open GET SSE stream stay alive
+  and keep their subscriptions refreshed while the stream remains connected.
+  Session capacity is capped both globally (`mcp.sessions.max-sessions`,
+  default 4,096) and per authenticated principal
+  (`mcp.sessions.max-per-principal`, default 32, including in-flight
+  initializations), and at most 4,096 sessions hold subscriptions. Requests
+  for an unknown session are answered 404 (and a foreign session 403) by the
+  session-principal filter before they reach subscription tracking.
 - **stdio:** the SDK tracks subscriptions itself. The single local identity is
   re-checked before each notification. A coverage gap refreshes only the chats
   URI because the SDK's subscription list is not readable.

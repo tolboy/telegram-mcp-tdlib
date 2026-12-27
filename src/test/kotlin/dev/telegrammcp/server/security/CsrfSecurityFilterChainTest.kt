@@ -27,7 +27,10 @@ class CsrfSecurityFilterChainTest {
             assertEquals(403, request(chain, path)) // Origin/Referer can be absent.
         }
         assertEquals(204, request(chain, "/auth/logout", csrfToken = true))
-        assertEquals(204, request(chain, "/mcp", csrfToken = true))
+        assertEquals(204, request(chain, "/mcp", csrfToken = true, issuedSessionId = "local-sess"))
+        assertEquals(403, request(chain, "/mcp", method = "DELETE", sessionId = "local-sess"))
+        assertEquals(204, request(chain, "/mcp", method = "DELETE", sessionId = "local-sess", csrfToken = true))
+        assertEquals(404, request(chain, "/mcp", sessionId = "local-sess", csrfToken = true))
         assertEquals(204, request(chain, "/actuator/health", method = "GET"))
     }
 

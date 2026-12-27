@@ -38,6 +38,7 @@ class SecurityConfig(
     private val resourceProperties: McpResourceProperties?,
     private val resourceSubscriptions: ResourceSubscriptionRegistry?,
     private val resourceAccess: TelegramResourceAccess?,
+    private val sessionBinder: McpSessionPrincipalBinder?,
 ) {
 
     @Bean
@@ -62,7 +63,10 @@ class SecurityConfig(
                 ),
                 CsrfFilter::class.java,
             )
-            .addFilterAfter(McpSessionPrincipalFilter(), AuthorizationFilter::class.java)
+            .addFilterAfter(
+                McpSessionPrincipalFilter(sessionBinder ?: McpSessionPrincipalBinder()),
+                AuthorizationFilter::class.java,
+            )
             .authorizeHttpRequests { auth ->
                 auth
                     .requestMatchers(

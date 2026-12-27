@@ -1,0 +1,421 @@
+package dev.telegrammcp.server.security
+
+import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
+import dev.telegrammcp.server.client.TelegramAccountRegistry
+import dev.telegrammcp.server.client.TelegramClientService
+import dev.telegrammcp.server.model.ChatInfo
+import dev.telegrammcp.server.model.ChatType
+import dev.telegrammcp.server.model.TelegramMessage
+import dev.telegrammcp.server.resource.ResourceSubscriptionRegistry
+import dev.telegrammcp.server.service.ChangeJournal
+import io.mockk.every
+import io.mockk.mockk
+import io.modelcontextprotocol.client.McpClient
+import io.modelcontextprotocol.client.McpSyncClient
+import io.modelcontextprotocol.client.transport.HttpClientStreamableHttpTransport
+import io.modelcontextprotocol.spec.McpSchema
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Test
+import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.boot.test.context.SpringBootTest
+import org.springframework.core.env.Environment
+import org.springframework.test.context.ActiveProfiles
+import org.springframework.test.context.DynamicPropertyRegistry
+import org.springframework.test.context.DynamicPropertySource
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.nio.file.Files
+import java.time.Duration
+import java.time.Instant
+import java.util.concurrent.Callable
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+
+/**
+ * End-to-end HTTP MCP session lifecycle tests exercising real Tomcat servlet async SSE,
+ * Spring Security filters, Spring AI WebMvcStreamableServerTransportProvider, and resource
+ * subscriptions with tight session caps and short idle timeouts. Never touches TDLib.
+ */
+@SpringBootTest(
+    webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+    properties = [
+        "mcp.sessions.max-sessions=3",
+        "mcp.sessions.max-per-principal=2",
+        "mcp.sessions.idle-timeout=350ms",
+        "mcp.resources.enabled=true",
+        "mcp.resources.debounce=50ms",
+        "mcp.security.clients[0].id=alpha", "mcp.security.clients[0].api-key=alpha-key",
+        "mcp.security.clients[0].allowed-accounts[0]=personal",
+        "mcp.security.clients[1].id=beta", "mcp.security.clients[1].api-key=beta-key",
+        "mcp.security.clients[1].allowed-accounts[0]=personal",
+        "mcp.security.clients[2].id=gamma", "mcp.security.clients[2].api-key=gamma-key",
+        "mcp.security.clients[2].allowed-accounts[0]=personal",
+    ],
+)
+@ActiveProfiles("test")
+class McpSessionLifecycleIntegrationTest {
+    @Autowired lateinit var environment: Environment
+    @Autowired lateinit var accounts: TelegramAccountRegistry
+    @Autowired lateinit var journal: ChangeJournal
+    @Autowired lateinit var subscriptionRegistry: ResourceSubscriptionRegistry
+
+    private val baseUrl get() = "http://127.0.0.1:${environment.getProperty("local.server.port")}"
+
+    @BeforeEach
+    fun setUp() {
+        if (!accounts.has("personal")) {
+            accounts.register(TelegramAccountRegistry.AccountHandle("personal", telegram))
+        }
+        every { telegram.getHistory(any(), any(), any(), any()) } answers {
+            val chatId = firstArg<Long>()
+            listOf(TelegramMessage(1L, chatId, "Chat $chatId", "Alice", text = "hi", date = Instant.EPOCH))
+        }
+        every { telegram.getChats(any()) } returns listOf(ChatInfo(42L, "Chat 42", ChatType.GROUP))
+    }
+
+    private fun post(http: HttpClient, key: String, body: String, sessionId: String? = null): HttpResponse<String> =
+        http.send(
+            HttpRequest.newBuilder(URI("$baseUrl/mcp"))
+                .timeout(Duration.ofSeconds(10))
+                .header("Authorization", "Bearer $key")
+                .header("Accept", "application/json, text/event-stream")
+                .header("Content-Type", "application/json")
+                .apply { if (sessionId != null) header("Mcp-Session-Id", sessionId) }
+                .POST(HttpRequest.BodyPublishers.ofString(body))
+                .build(),
+            HttpResponse.BodyHandlers.ofString(),
+        )
+
+    private fun delete(http: HttpClient, key: String, sessionId: String): HttpResponse<String> =
+        http.send(
+            HttpRequest.newBuilder(URI("$baseUrl/mcp"))
+                .timeout(Duration.ofSeconds(10))
+                .header("Authorization", "Bearer $key")
+                .header("Mcp-Session-Id", sessionId)
+                .DELETE()
+                .build(),
+            HttpResponse.BodyHandlers.ofString(),
+        )
+
+    private fun init(http: HttpClient, key: String): HttpResponse<String> = post(http, key, INIT_BODY)
+
+    private fun sdkClient(key: String, updates: LinkedBlockingQueue<String>? = null): McpSyncClient =
+        McpClient.sync(
+            HttpClientStreamableHttpTransport.builder(baseUrl)
+                .requestBuilder(HttpRequest.newBuilder().header("Authorization", "Bearer $key"))
+                .build(),
+        )
+            .requestTimeout(Duration.ofSeconds(10))
+            .resourcesUpdateConsumer { contents -> contents.forEach { updates?.add(it.uri()) } }
+            .build()
+
+    private fun awaitStatus(expected: Int, timeoutMs: Long = 4_000, request: () -> Int) {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        var last = -1
+        while (System.nanoTime() < deadline) {
+            last = request()
+            if (last == expected) return
+            Thread.sleep(40)
+        }
+        assertEquals(expected, last, "Timed out waiting for HTTP $expected")
+    }
+
+    private fun deleteAll(http: HttpClient, sessions: List<Pair<String, String>>) {
+        for ((key, id) in sessions) {
+            runCatching { delete(http, key, id) }
+        }
+    }
+
+    @Test
+    fun `per-principal limit isolates client A from client B and DELETE frees slots immediately`() {
+        HttpClient.newHttpClient().use { http ->
+            val created = mutableListOf<Pair<String, String>>()
+            try {
+                val a1 = init(http, "alpha-key")
+                assertEquals(200, a1.statusCode())
+                val a1Id = a1.headers().firstValue("Mcp-Session-Id").orElseThrow()
+                created += "alpha-key" to a1Id
+
+                val a2 = init(http, "alpha-key")
+                assertEquals(200, a2.statusCode())
+                val a2Id = a2.headers().firstValue("Mcp-Session-Id").orElseThrow()
+                created += "alpha-key" to a2Id
+
+                // Client A is at its per-principal cap (2), while global cap is 3.
+                assertEquals(503, init(http, "alpha-key").statusCode())
+
+                // Client B can still initialize even while client A is saturated.
+                val b1 = init(http, "beta-key")
+                assertEquals(200, b1.statusCode())
+                val b1Id = b1.headers().firstValue("Mcp-Session-Id").orElseThrow()
+                created += "beta-key" to b1Id
+
+                // Foreign DELETE is rejected with 403 and leaves the session protected.
+                assertEquals(403, delete(http, "beta-key", a1Id).statusCode())
+                assertEquals(503, init(http, "alpha-key").statusCode())
+
+                // Owner DELETE succeeds under shipped disallow-delete=false and immediately frees the slot.
+                assertEquals(200, delete(http, "alpha-key", a1Id).statusCode())
+                assertEquals(404, delete(http, "alpha-key", a1Id).statusCode())
+
+                val a3 = init(http, "alpha-key")
+                assertEquals(200, a3.statusCode())
+                created += "alpha-key" to a3.headers().firstValue("Mcp-Session-Id").orElseThrow()
+            } finally {
+                deleteAll(http, created)
+            }
+        }
+    }
+
+    @Test
+    fun `concurrent initializes never exceed per-principal limit`() {
+        HttpClient.newHttpClient().use { http ->
+            val created = mutableListOf<Pair<String, String>>()
+            val pool = Executors.newFixedThreadPool(8)
+            try {
+                val start = CountDownLatch(1)
+                val tasks = (1..8).map {
+                    pool.submit(Callable {
+                        start.await(5, TimeUnit.SECONDS)
+                        init(http, "alpha-key")
+                    })
+                }
+                start.countDown()
+                val responses = tasks.map { it.get(10, TimeUnit.SECONDS) }
+                val succeeded = responses.filter { it.statusCode() == 200 }
+                val rejected = responses.filter { it.statusCode() == 503 }
+                succeeded.forEach { created += "alpha-key" to it.headers().firstValue("Mcp-Session-Id").orElseThrow() }
+                assertEquals(2, succeeded.size, "At most max-per-principal (2) concurrent initializes may succeed")
+                assertEquals(6, rejected.size, "Excess concurrent initializes must receive 503")
+            } finally {
+                pool.shutdownNow()
+                deleteAll(http, created)
+            }
+        }
+    }
+
+    @Test
+    fun `failed initializes release reservations and do not leak SDK sessions`() {
+        HttpClient.newHttpClient().use { http ->
+            val created = mutableListOf<Pair<String, String>>()
+            try {
+                // Repeat malformed and missing-protocolVersion initializes more times than global max-sessions (3).
+                repeat(5) {
+                    assertEquals(400, post(http, "alpha-key", "not-json").statusCode())
+                    val missingVersion = post(
+                        http,
+                        "alpha-key",
+                        """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{},"clientInfo":{"name":"bad","version":"1"}}}""",
+                    )
+                    assertEquals(400, missingVersion.statusCode())
+                }
+
+                // All 3 global slots (2 for alpha, 1 for beta) must still be available in both binder and SDK.
+                for (key in listOf("alpha-key", "alpha-key", "beta-key")) {
+                    val res = init(http, key)
+                    assertEquals(200, res.statusCode())
+                    created += key to res.headers().firstValue("Mcp-Session-Id").orElseThrow()
+                }
+            } finally {
+                deleteAll(http, created)
+            }
+        }
+    }
+
+    @Test
+    fun `abandoned sessions expire cleanly from ownership, SDK, and subscriptions while active SSE stream survives`() {
+        HttpClient.newHttpClient().use { http ->
+            val updates = LinkedBlockingQueue<String>()
+            val streaming = sdkClient("alpha-key", updates)
+            val created = mutableListOf<Pair<String, String>>()
+            try {
+                // 1. Active streaming client subscribes and opens its GET SSE stream, then sends no further requests.
+                streaming.initialize()
+                streaming.subscribeResource(McpSchema.SubscribeRequest.builder("telegram://personal/chat/42").build())
+                Thread.sleep(150) // allow GET stream to attach
+
+                // 2. Second session for alpha and one for beta have NO GET stream (abandoned); global cap 3/3 is full.
+                val abandonedAlpha = init(http, "alpha-key")
+                assertEquals(200, abandonedAlpha.statusCode())
+                val abandonedAlphaId = abandonedAlpha.headers().firstValue("Mcp-Session-Id").orElseThrow()
+                created += "alpha-key" to abandonedAlphaId
+
+                // Subscribe on the abandoned session too so we verify expiry clears its subscription entry.
+                val subResp = post(
+                    http,
+                    "alpha-key",
+                    """{"jsonrpc":"2.0","id":2,"method":"resources/subscribe","params":{"uri":"telegram://personal/chats"}}""",
+                    abandonedAlphaId,
+                )
+                assertEquals(200, subResp.statusCode())
+                assertTrue(subscriptionRegistry.isSubscribed("telegram://personal/chats"))
+
+                val abandonedBeta = init(http, "beta-key")
+                assertEquals(200, abandonedBeta.statusCode())
+                val abandonedBetaId = abandonedBeta.headers().firstValue("Mcp-Session-Id").orElseThrow()
+                created += "beta-key" to abandonedBetaId
+
+                // Both alpha's cap (2/2) and global cap (3/3) are full.
+                assertEquals(503, init(http, "alpha-key").statusCode())
+                assertEquals(503, init(http, "gamma-key").statusCode())
+
+                // 3. Wait past idle-timeout (350ms) without touching the abandoned sessions:
+                //    the background sweeper must evict them from binder, SDK, and subscriptions.
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4)
+                while (subscriptionRegistry.isSubscribed("telegram://personal/chats") && System.nanoTime() < deadline) {
+                    Thread.sleep(40)
+                }
+                assertTrue(
+                    !subscriptionRegistry.isSubscribed("telegram://personal/chats"),
+                    "Expired session subscriptions must be forgotten by the idle sweeper",
+                )
+                assertEquals(
+                    404,
+                    post(http, "beta-key", """{"jsonrpc":"2.0","id":3,"method":"tools/list"}""", abandonedBetaId).statusCode(),
+                )
+                assertEquals(
+                    404,
+                    post(http, "alpha-key", """{"jsonrpc":"2.0","id":4,"method":"tools/list"}""", abandonedAlphaId).statusCode(),
+                )
+
+                // 4. Both freed slots are reusable in both binder AND SDK (global cap is 3, active stream holds 1).
+                val gamma1 = init(http, "gamma-key")
+                assertEquals(200, gamma1.statusCode())
+                created += "gamma-key" to gamma1.headers().firstValue("Mcp-Session-Id").orElseThrow()
+
+                val gamma2 = init(http, "gamma-key")
+                assertEquals(200, gamma2.statusCode())
+                created += "gamma-key" to gamma2.headers().firstValue("Mcp-Session-Id").orElseThrow()
+
+                // 5. The active streaming session sent NO requests for > idle-timeout and MUST still be alive
+                //    and delivering resource update notifications over its GET SSE stream.
+                journal.append("personal", "new", 42, 777)
+                assertEquals("telegram://personal/chat/42", updates.poll(5, TimeUnit.SECONDS))
+                val tools = streaming.listTools()
+                assertNotNull(tools)
+
+                // 6. Graceful close sends DELETE under shipped configuration and clears its subscription.
+                streaming.closeGracefully()
+                assertTrue(
+                    !subscriptionRegistry.isSubscribed("telegram://personal/chat/42"),
+                    "Graceful close (DELETE) must remove the session's subscriptions",
+                )
+            } finally {
+                runCatching { streaming.closeGracefully() }
+                deleteAll(http, created)
+            }
+        }
+    }
+
+    companion object {
+        private const val INIT_BODY =
+            """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"lifecycle-test","version":"1"}}}"""
+
+        private val telegram = mockk<TelegramClientService>(relaxed = true)
+        private val permissions = Files.createTempFile("mcp-session-lifecycle-permissions-", ".json").also {
+            Files.writeString(
+                it,
+                jacksonObjectMapper().writeValueAsString(
+                    PermissionDocument(
+                        1,
+                        listOf(
+                            PermissionGrant("alpha", "personal", setOf("read"), null),
+                            PermissionGrant("beta", "personal", setOf("read"), null),
+                            PermissionGrant("gamma", "personal", setOf("read"), null),
+                        ),
+                    ),
+                ),
+            )
+            it.toFile().deleteOnExit()
+        }
+
+        @JvmStatic
+        @DynamicPropertySource
+        fun properties(registry: DynamicPropertyRegistry) {
+            registry.add("mcp.permissions-file") { permissions.toString() }
+        }
+    }
+}
+
+/**
+ * Verifies that when an operator explicitly re-enables disallow-delete=true,
+ * external owner DELETE answers 405 and preserves session ownership, while
+ * internal idle expiry still reclaims the SDK session cleanly.
+ */
+@SpringBootTest(
+    webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+    properties = [
+        "spring.ai.mcp.server.streamable-http.disallow-delete=true",
+        "mcp.sessions.max-sessions=1",
+        "mcp.sessions.max-per-principal=1",
+        "mcp.sessions.idle-timeout=300ms",
+        "mcp.security.clients[0].id=owner", "mcp.security.clients[0].api-key=owner-key",
+        "mcp.security.clients[1].id=other", "mcp.security.clients[1].api-key=other-key",
+    ],
+)
+@ActiveProfiles("test")
+class McpSessionDisallowDeleteOverrideIntegrationTest {
+    @Autowired lateinit var environment: Environment
+
+    private val baseUrl get() = "http://127.0.0.1:${environment.getProperty("local.server.port")}"
+
+    @Test
+    fun `explicit disallow-delete returns 405, preserves ownership, and still allows idle reclamation`() {
+        HttpClient.newHttpClient().use { http ->
+            val initBody =
+                """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"disallow-delete-test","version":"1"}}}"""
+            val initialized = http.send(
+                HttpRequest.newBuilder(URI("$baseUrl/mcp"))
+                    .header("Authorization", "Bearer owner-key")
+                    .header("Accept", "application/json, text/event-stream")
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(initBody))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString(),
+            )
+            assertEquals(200, initialized.statusCode())
+            val sessionId = initialized.headers().firstValue("Mcp-Session-Id").orElseThrow()
+
+            // Owner DELETE gets 405 when explicitly disallowed, and session stays alive and protected.
+            val deleteResp = http.send(
+                HttpRequest.newBuilder(URI("$baseUrl/mcp"))
+                    .header("Authorization", "Bearer owner-key")
+                    .header("Mcp-Session-Id", sessionId)
+                    .DELETE()
+                    .build(),
+                HttpResponse.BodyHandlers.ofString(),
+            )
+            assertEquals(405, deleteResp.statusCode())
+
+            val foreignResp = http.send(
+                HttpRequest.newBuilder(URI("$baseUrl/mcp"))
+                    .header("Authorization", "Bearer other-key")
+                    .header("Mcp-Session-Id", sessionId)
+                    .DELETE()
+                    .build(),
+                HttpResponse.BodyHandlers.ofString(),
+            )
+            assertEquals(403, foreignResp.statusCode())
+
+            // Wait past idle-timeout (300ms) so internal eviction reclaims the slot in both binder and SDK.
+            Thread.sleep(500)
+            val reinit = http.send(
+                HttpRequest.newBuilder(URI("$baseUrl/mcp"))
+                    .header("Authorization", "Bearer other-key")
+                    .header("Accept", "application/json, text/event-stream")
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(initBody))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString(),
+            )
+            assertEquals(200, reinit.statusCode(), "Idle eviction must still reclaim SDK sessions when disallow-delete=true")
+        }
+    }
+}

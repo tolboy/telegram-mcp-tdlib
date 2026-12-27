@@ -1,36 +1,238 @@
 package dev.telegrammcp.server.security
 
+import com.fasterxml.jackson.databind.ObjectMapper
+import dev.telegrammcp.server.resource.ResourceSubscriptionRegistry
+import io.modelcontextprotocol.common.McpTransportContext
 import io.modelcontextprotocol.json.jackson3.JacksonMcpJsonMapper
+import io.modelcontextprotocol.spec.McpError
+import io.modelcontextprotocol.spec.McpSchema
+import jakarta.servlet.ServletRequest
+import jakarta.servlet.ServletRequestWrapper
+import jakarta.servlet.http.Cookie
+import jakarta.servlet.http.HttpServletRequest
+import jakarta.servlet.http.HttpServletResponse
+import jakarta.servlet.http.HttpSession
+import jakarta.servlet.http.Part
+import org.slf4j.LoggerFactory
 import org.springframework.ai.mcp.customizer.McpSyncServerCustomizer
 import org.springframework.ai.mcp.server.common.autoconfigure.properties.McpServerStreamableHttpProperties
 import org.springframework.ai.mcp.server.webmvc.transport.WebMvcStreamableServerTransportProvider
+import org.springframework.beans.factory.ObjectProvider
 import org.springframework.beans.factory.annotation.Qualifier
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
+import org.springframework.boot.context.properties.ConfigurationProperties
+import org.springframework.context.SmartLifecycle
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
-import org.springframework.context.annotation.Profile
 import org.springframework.context.annotation.Primary
+import org.springframework.context.annotation.Profile
+import org.springframework.core.ParameterizedTypeReference
 import org.springframework.core.env.Environment
 import org.springframework.core.env.Profiles
+import org.springframework.http.HttpHeaders
+import org.springframework.http.HttpMethod
+import org.springframework.http.HttpRange
+import org.springframework.http.HttpStatus
+import org.springframework.http.MediaType
+import org.springframework.http.converter.HttpMessageConverter
+import org.springframework.http.server.RequestPath
+import org.springframework.util.LinkedMultiValueMap
+import org.springframework.util.MultiValueMap
+import org.springframework.validation.BindException
+import org.springframework.web.accept.ApiVersionStrategy
+import org.springframework.web.bind.WebDataBinder
+import org.springframework.web.servlet.function.HandlerFunction
+import org.springframework.web.servlet.function.RouterFunction
+import org.springframework.web.servlet.function.ServerRequest
+import org.springframework.web.servlet.function.ServerResponse
+import org.springframework.web.util.UriBuilder
+import org.springframework.web.util.UriComponentsBuilder
 import tools.jackson.databind.json.JsonMapper
+import java.lang.reflect.Proxy
+import java.net.InetSocketAddress
+import java.net.URI
+import java.nio.charset.Charset
+import java.security.Principal
+import java.time.Duration
+import java.util.Locale
+import java.util.Optional
+import java.util.OptionalLong
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import java.util.function.Consumer
+
+/** HTTP MCP session limits and idle reclamation settings (`mcp.sessions.*`). */
+@ConfigurationProperties(prefix = "mcp.sessions")
+data class McpSessionProperties(
+    val maxSessions: Int = McpSessionPrincipalBinder.MAX_SESSIONS,
+    val maxPerPrincipal: Int = McpSessionPrincipalBinder.MAX_SESSIONS_PER_PRINCIPAL,
+    val idleTimeout: Duration = McpSessionPrincipalBinder.IDLE_TIMEOUT,
+) {
+    init {
+        require(maxSessions in 1..MAX_SESSIONS_CEILING) {
+            "mcp.sessions.max-sessions must be in 1..$MAX_SESSIONS_CEILING"
+        }
+        require(maxPerPrincipal in 1..maxSessions) {
+            "mcp.sessions.max-per-principal must be in 1..mcp.sessions.max-sessions ($maxSessions)"
+        }
+        require(!idleTimeout.isNegative && !idleTimeout.isZero && idleTimeout <= MAX_IDLE_TIMEOUT) {
+            "mcp.sessions.idle-timeout must be positive and at most 24h"
+        }
+    }
+
+    fun sweepInterval(): Duration {
+        val quarter = idleTimeout.dividedBy(4)
+        return when {
+            quarter < MIN_SWEEP_INTERVAL -> MIN_SWEEP_INTERVAL
+            quarter > MAX_SWEEP_INTERVAL -> MAX_SWEEP_INTERVAL
+            else -> quarter
+        }
+    }
+
+    companion object {
+        const val MAX_SESSIONS_CEILING = 65_536
+        val MAX_IDLE_TIMEOUT: Duration = Duration.ofHours(24)
+        val MIN_SWEEP_INTERVAL: Duration = Duration.ofMillis(25)
+        val MAX_SWEEP_INTERVAL: Duration = Duration.ofMinutes(1)
+    }
+}
 
 @Configuration
 class McpHttpSecurityConfiguration {
+    private val log = LoggerFactory.getLogger(McpHttpSecurityConfiguration::class.java)
+
     @Bean
     @Profile("!stdio")
     @ConditionalOnProperty(prefix = "spring.ai.mcp.server", name = ["enabled"], havingValue = "true", matchIfMissing = true)
     fun webMvcStreamableServerTransportProvider(
         @Qualifier("mcpServerJsonMapper") mapper: JsonMapper,
         properties: McpServerStreamableHttpProperties,
+        sessionProperties: McpSessionProperties,
     ): WebMvcStreamableServerTransportProvider = WebMvcStreamableServerTransportProvider.builder()
         .jsonMapper(JacksonMcpJsonMapper(mapper))
         .mcpEndpoint(properties.mcpEndpoint)
         .keepAliveInterval(properties.keepAliveInterval)
-        .disallowDelete(properties.isDisallowDelete)
-        .sessionIdleTimeout(McpSessionPrincipalBinder.IDLE_TIMEOUT)
-        .maxSessions(McpSessionPrincipalBinder.MAX_SESSIONS.toLong())
-        .contextExtractor { McpRequestIdentity.capture() }
+        // Keep internal DELETE available so expired sessions are closed and removed
+        // from the SDK transport; external DELETE honors properties.isDisallowDelete
+        // in webMvcStreamableServerRouterFunction.
+        .disallowDelete(false)
+        // Disable Spring AI's internal Flux.interval(T, T) idle sweep: it runs at
+        // period T (so slots can linger up to ~2T) and evicts active GET SSE streams
+        // that send no further requests. McpSessionPrincipalBinder + sweeper own expiry.
+        .sessionIdleTimeout(null)
+        .maxSessions(sessionProperties.maxSessions.toLong())
+        .contextExtractor { request ->
+            if (request is InternalDeleteServerRequest) McpTransportContext.EMPTY
+            else McpRequestIdentity.capture()
+        }
         .build()
+
+    @Bean
+    @Profile("!stdio")
+    @ConditionalOnProperty(prefix = "spring.ai.mcp.server", name = ["enabled"], havingValue = "true", matchIfMissing = true)
+    fun webMvcStreamableServerRouterFunction(
+        transport: WebMvcStreamableServerTransportProvider,
+        properties: McpServerStreamableHttpProperties,
+    ): RouterFunction<ServerResponse> {
+        val bodyMapper = ObjectMapper()
+        return transport.routerFunction.filter { request, next ->
+            if (properties.isDisallowDelete && request.method() == HttpMethod.DELETE) {
+                return@filter ServerResponse.status(HttpStatus.METHOD_NOT_ALLOWED).build()
+            }
+            if (request.method() == HttpMethod.POST &&
+                request.headers().header(McpSessionPrincipalBinder.HEADER).isEmpty()
+            ) {
+                val cached = findCachedBody(request.servletRequest())
+                val (bytes, forwarded) = if (cached != null) {
+                    cached to request
+                } else if (request.servletRequest().contentLengthLong > McpRoutingHeaderPolicy.MAX_BODY_BYTES) {
+                    return@filter next.handle(request)
+                } else {
+                    val read = request.servletRequest().inputStream.readNBytes(McpRoutingHeaderPolicy.MAX_BODY_BYTES + 1)
+                    if (read.size > McpRoutingHeaderPolicy.MAX_BODY_BYTES) {
+                        return@filter ServerResponse.status(HttpServletResponse.SC_REQUEST_ENTITY_TOO_LARGE)
+                            .body(
+                                McpError.builder(McpSchema.ErrorCodes.INVALID_REQUEST)
+                                    .message("Request body exceeds 1 MiB")
+                                    .build(),
+                            )
+                    }
+                    read to ServerRequest.from(request).body(read).build()
+                }
+                // Spring AI 2.1.0 + MCP SDK 2.2.1 insert the session into transport.sessions
+                // before initResult.block(), where List.of(...).contains(null) throws NPE on
+                // missing protocolVersion and leaks an unowned session. Reject early with 400.
+                if (isInvalidInitializeRequest(bytes, bodyMapper)) {
+                    return@filter ServerResponse.badRequest()
+                        .body(
+                            McpError.builder(McpSchema.ErrorCodes.INVALID_PARAMS)
+                                .message("Invalid initialize request: protocolVersion is required")
+                                .build(),
+                        )
+                }
+                return@filter next.handle(forwarded)
+            }
+            next.handle(request)
+        }
+    }
+
+    @Bean
+    @Profile("!stdio")
+    fun mcpSessionPrincipalBinder(
+        sessionProperties: McpSessionProperties,
+        streamableProperties: ObjectProvider<McpServerStreamableHttpProperties>,
+        transportProvider: ObjectProvider<WebMvcStreamableServerTransportProvider>,
+        resourceSubscriptions: ObjectProvider<ResourceSubscriptionRegistry>,
+    ): McpSessionPrincipalBinder {
+        val endpoint = streamableProperties.ifAvailable?.mcpEndpoint ?: "/mcp"
+        val cachedDeleteHandler = AtomicReference<HandlerFunction<ServerResponse>?>()
+        fun resolveDeleteHandler(): HandlerFunction<ServerResponse>? {
+            cachedDeleteHandler.get()?.let { return it }
+            val transport = transportProvider.ifAvailable ?: return null
+            val handler = transport.routerFunction.route(InternalDeleteServerRequest(endpoint, "")).orElse(null)
+            if (handler != null) cachedDeleteHandler.compareAndSet(null, handler)
+            return cachedDeleteHandler.get()
+        }
+        return McpSessionPrincipalBinder(
+            maxSessions = sessionProperties.maxSessions,
+            maxSessionsPerPrincipal = sessionProperties.maxPerPrincipal,
+            idleTimeout = sessionProperties.idleTimeout,
+            onSessionExpired = { sessionId ->
+                val released = try {
+                    val handler = resolveDeleteHandler()
+                    if (handler == null) {
+                        true
+                    } else {
+                        val response = handler.handle(InternalDeleteServerRequest(endpoint, sessionId))
+                        val status = response.statusCode().value()
+                        if (status !in 200..299 && status != HttpServletResponse.SC_NOT_FOUND) {
+                            log.warn("Unexpected HTTP {} while evicting expired MCP session {}", status, sessionId)
+                        }
+                        status in 200..299 || status == HttpServletResponse.SC_NOT_FOUND
+                    }
+                } catch (failure: Exception) {
+                    log.warn("Failed to evict expired MCP session {}: {}", sessionId, failure.message, failure)
+                    false
+                }
+                if (released) {
+                    resourceSubscriptions.ifAvailable?.forget(sessionId)
+                }
+                released
+            },
+            onSessionActive = { sessionId ->
+                resourceSubscriptions.ifAvailable?.touch(sessionId)
+            },
+        )
+    }
+
+    @Bean
+    @Profile("!stdio")
+    fun mcpSessionSweepLifecycle(
+        binder: McpSessionPrincipalBinder,
+        sessionProperties: McpSessionProperties,
+    ): McpSessionSweepLifecycle = McpSessionSweepLifecycle(binder, sessionProperties.sweepInterval())
 
     @Bean
     @Primary
@@ -48,4 +250,137 @@ class McpHttpSecurityConfiguration {
             }
         }
     }
+
+    companion object {
+        private fun findCachedBody(request: ServletRequest): ByteArray? {
+            var current: ServletRequest? = request
+            while (current != null) {
+                if (current is CachedBodyRequest) return current.cachedBody
+                current = (current as? ServletRequestWrapper)?.request
+            }
+            return null
+        }
+
+        internal fun isInvalidInitializeRequest(bytes: ByteArray, mapper: ObjectMapper): Boolean {
+            val root = runCatching { mapper.readTree(bytes) }.getOrNull() ?: return false
+            if (!root.isObject) return false
+            if (root.path("method").takeIf { it.isTextual }?.asText() != McpSchema.METHOD_INITIALIZE) return false
+            val params = root.get("params")
+            if (params == null || !params.isObject) return true
+            val protocolVersion = params.get("protocolVersion")
+            return protocolVersion == null || !protocolVersion.isTextual || protocolVersion.asText().isBlank()
+        }
+    }
+}
+
+/** Periodically reclaims idle streamless sessions and keeps active stream subscriptions fresh. */
+class McpSessionSweepLifecycle(
+    private val binder: McpSessionPrincipalBinder,
+    private val sweepInterval: Duration,
+) : SmartLifecycle {
+    @Volatile
+    private var scheduler: ScheduledExecutorService? = null
+
+    @Synchronized
+    override fun start() {
+        if (scheduler != null) return
+        val intervalMs = sweepInterval.toMillis().coerceAtLeast(1L)
+        scheduler = Executors.newSingleThreadScheduledExecutor { task ->
+            Thread(task, "mcp-session-reaper").apply { isDaemon = true }
+        }.also {
+            it.scheduleWithFixedDelay(
+                { runCatching { binder.reclaimIdleSessions() } },
+                intervalMs,
+                intervalMs,
+                TimeUnit.MILLISECONDS,
+            )
+        }
+    }
+
+    @Synchronized
+    override fun stop() {
+        scheduler?.shutdownNow()
+        scheduler = null
+    }
+
+    override fun isRunning(): Boolean = scheduler != null
+}
+
+/**
+ * Minimal synthetic DELETE [ServerRequest] used only for internal idle-session
+ * eviction through [WebMvcStreamableServerTransportProvider.getRouterFunction].
+ */
+private class InternalDeleteServerRequest(
+    private val endpoint: String,
+    sessionId: String,
+) : ServerRequest {
+    private val requestUri: URI = URI.create("http://localhost$endpoint")
+    private val parsedPath: RequestPath = RequestPath.parse(endpoint, "")
+    private val httpHeaders: HttpHeaders = HttpHeaders().apply {
+        if (sessionId.isNotEmpty()) set(McpSessionPrincipalBinder.HEADER, sessionId)
+    }
+    private val requestHeaders = object : ServerRequest.Headers {
+        override fun accept(): List<MediaType> = httpHeaders.accept
+        override fun acceptCharset(): List<Charset> = httpHeaders.acceptCharset
+        override fun acceptLanguage(): List<Locale.LanguageRange> = httpHeaders.acceptLanguage
+        override fun contentLength(): OptionalLong = OptionalLong.empty()
+        override fun contentType(): Optional<MediaType> = Optional.empty()
+        override fun host(): InetSocketAddress? = null
+        override fun range(): List<HttpRange> = emptyList()
+        override fun header(headerName: String): List<String> = httpHeaders[headerName].orEmpty()
+        override fun asHttpHeaders(): HttpHeaders = httpHeaders
+    }
+    private val attrs: MutableMap<String, Any> = HashMap()
+    private val emptyParams: MultiValueMap<String, String> = LinkedMultiValueMap()
+    private val emptyCookies: MultiValueMap<String, Cookie> = LinkedMultiValueMap()
+
+    private val proxyServletRequest: HttpServletRequest = Proxy.newProxyInstance(
+        HttpServletRequest::class.java.classLoader,
+        arrayOf(HttpServletRequest::class.java),
+    ) { proxy, method, args ->
+        when (method.name) {
+            "getMethod" -> HttpMethod.DELETE.name()
+            "getRequestURI", "getServletPath" -> endpoint
+            "getContextPath" -> ""
+            "getAttribute" -> attrs[args?.get(0) as? String]
+            "setAttribute" -> {
+                val key = args?.get(0) as? String
+                val value = args?.get(1)
+                if (key != null) {
+                    if (value == null) attrs.remove(key) else attrs[key] = value
+                }
+                null
+            }
+            "removeAttribute" -> {
+                (args?.get(0) as? String)?.let(attrs::remove)
+                null
+            }
+            "toString" -> "InternalDeleteServletRequest($endpoint)"
+            "hashCode" -> System.identityHashCode(proxy)
+            "equals" -> proxy === args?.get(0)
+            else -> throw UnsupportedOperationException("Unsupported internal servlet request method: ${method.name}")
+        }
+    } as HttpServletRequest
+
+    override fun method(): HttpMethod = HttpMethod.DELETE
+    override fun uri(): URI = requestUri
+    override fun uriBuilder(): UriBuilder = UriComponentsBuilder.fromUri(requestUri)
+    override fun path(): String = endpoint
+    override fun requestPath(): RequestPath = parsedPath
+    override fun headers(): ServerRequest.Headers = requestHeaders
+    override fun cookies(): MultiValueMap<String, Cookie> = emptyCookies
+    override fun remoteAddress(): Optional<InetSocketAddress> = Optional.empty()
+    override fun messageConverters(): List<HttpMessageConverter<*>> = emptyList()
+    override fun apiVersionStrategy(): ApiVersionStrategy? = null
+    override fun <T : Any> body(bodyType: Class<T>): T = throw UnsupportedOperationException()
+    override fun <T : Any> body(bodyType: ParameterizedTypeReference<T>): T = throw UnsupportedOperationException()
+    override fun <T : Any> bind(bindType: Class<T>, dataBinderCustomizer: Consumer<WebDataBinder>): T =
+        throw UnsupportedOperationException()
+    override fun attributes(): MutableMap<String, Any> = attrs
+    override fun params(): MultiValueMap<String, String> = emptyParams
+    override fun multipartData(): MultiValueMap<String, Part> = throw UnsupportedOperationException()
+    override fun pathVariables(): Map<String, String> = emptyMap()
+    override fun session(): HttpSession = throw UnsupportedOperationException()
+    override fun principal(): Optional<Principal> = Optional.empty()
+    override fun servletRequest(): HttpServletRequest = proxyServletRequest
 }

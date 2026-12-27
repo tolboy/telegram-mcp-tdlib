@@ -36,7 +36,6 @@ import kotlin.test.assertTrue
 /** Real servlet/SSE + SDK execution boundary; never calls Telegram. */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = [
     "mcp.max-concurrent-calls-per-client=1",
-    "spring.ai.mcp.server.streamable-http.disallow-delete=false",
     "mcp.security.clients[0].id=reader", "mcp.security.clients[0].api-key=reader-key",
     "mcp.security.clients[0].allowed-accounts[0]=default",
     "mcp.security.clients[1].id=writer", "mcp.security.clients[1].api-key=writer-key",
