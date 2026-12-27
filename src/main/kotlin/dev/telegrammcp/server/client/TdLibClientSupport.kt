@@ -19,6 +19,7 @@ import dev.telegrammcp.server.exception.TelegramApiException
 import it.tdlight.jni.TdApi
 import java.time.Duration
 import java.time.Instant
+import java.time.InstantSource
 import java.util.concurrent.TimeUnit
 
 /**
@@ -36,11 +37,12 @@ internal class TdLibClientSupport(
     requestSettings: TdLibProperties.Requests = TdLibProperties.Requests(),
     bulkhead: Bulkhead = TdLibClientService.accountBulkhead("telegram", requestSettings),
     timeoutHealth: TdLibTimeoutHealth = TdLibTimeoutHealth.alwaysCounting(),
+    telegramTime: InstantSource = InstantSource.system(),
 ) {
     internal val log = StructuredLogger.forClass<TdLibClientService>()
     private val requests = TdLibRequestExecutor(
         client, rateLimiter, circuitBreaker, meterRegistry, messageSendTracker,
-        floodGate, requestSettings, bulkhead, timeoutHealth,
+        floodGate, requestSettings, bulkhead, timeoutHealth, telegramTime,
     )
 
     internal val DEFAULT_FORUM_TOPIC_ICON_COLOR = 0x6FB9F0

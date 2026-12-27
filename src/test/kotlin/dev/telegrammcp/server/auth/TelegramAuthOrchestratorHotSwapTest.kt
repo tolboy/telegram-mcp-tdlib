@@ -259,13 +259,13 @@ class TelegramAuthOrchestratorHotSwapTest {
         return handler.captured
     }
 
-    /** Builds the wizard's client handlers and returns its connection-state handler. */
+    /** Builds the wizard's client handlers and returns one that calls all its connection-state handlers. */
     private fun connectionHandler(): GenericUpdateHandler<TdApi.UpdateConnectionState> {
         val builder = mockk<SimpleTelegramClientBuilder>(relaxed = true)
-        val handler = slot<GenericUpdateHandler<TdApi.UpdateConnectionState>>()
-        every { builder.addUpdateHandler(TdApi.UpdateConnectionState::class.java, capture(handler)) } returns Unit
+        val handlers = mutableListOf<GenericUpdateHandler<TdApi.UpdateConnectionState>>()
+        every { builder.addUpdateHandler(TdApi.UpdateConnectionState::class.java, capture(handlers)) } returns Unit
         orchestrator.configureBuilder(builder, MessageSendTracker(), "")
-        return handler.captured
+        return GenericUpdateHandler { update -> handlers.forEach { it.onUpdate(update) } }
     }
 
     @Test

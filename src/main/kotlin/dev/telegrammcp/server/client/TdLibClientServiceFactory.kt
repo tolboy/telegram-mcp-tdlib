@@ -23,10 +23,12 @@ import org.springframework.stereotype.Component
 class TdLibClientServiceFactory(
     private val connectionStates: TelegramConnectionStates,
     private val meterRegistry: MeterRegistry,
+    private val telegramTime: TelegramTime = TelegramTime(),
 ) {
-    /** Feeds the connection state of the client built from [builder] into [account]'s health. */
+    /** Feeds the connection state and Telegram time of the client built from [builder] into [account]'s state. */
     fun attach(builder: SimpleTelegramClientBuilder, account: String): TextStyleState {
         connectionStates.attach(builder, account)
+        telegramTime.attach(builder, account)
         // Keep the snapshot with the builder. A late update from a previous login
         // can then only touch the retired service, even if its label is reused.
         val styles = TextStyleState()
@@ -34,9 +36,10 @@ class TdLibClientServiceFactory(
         return styles
     }
 
-    /** Forgets [account]'s connection state; call it when the account's client closes. */
+    /** Forgets [account]'s connection state and Telegram time; call it when the account's client closes. */
     fun release(account: String) {
         connectionStates.clear(account)
+        telegramTime.clear(account)
     }
 
     /** Builds the live service of [account] on top of [client]. */
@@ -64,6 +67,7 @@ class TdLibClientServiceFactory(
         // a disconnected or hung TDLib must.
         timeoutHealth = timeoutHealth(account, requests),
         textStyles = textStyles,
+        telegramTime = telegramTime.source { account },
     )
 
     /** The breaker health of [account], read from its last reported connection state. */

@@ -1,13 +1,23 @@
 package dev.telegrammcp.server
 
 import dev.telegrammcp.server.tool.McpToolHandler
+import dev.telegrammcp.server.tool.message.RescheduleMessageTool
+import dev.telegrammcp.server.tool.message.ScheduleMessageTool
+import io.mockk.every
+import io.mockk.mockk
+import io.mockk.slot
 import io.modelcontextprotocol.spec.McpStreamableServerTransportProvider
+import it.tdlight.client.GenericUpdateHandler
+import it.tdlight.client.SimpleTelegramClientBuilder
+import it.tdlight.jni.TdApi
 import org.junit.jupiter.api.Test
+import org.springframework.aop.framework.AopProxyUtils
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.context.ApplicationContext
 import org.springframework.core.env.Environment
 import org.springframework.test.context.ActiveProfiles
+import java.time.Instant
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -46,6 +56,33 @@ class TelegramMcpApplicationTests {
         val press = applicationContext.getBean(dev.telegrammcp.server.tool.message.PressInlineButtonTool::class.java)
         assertTrue(field(org.springframework.aop.framework.AopProxyUtils.getSingletonTarget(list) ?: list) === signer)
         assertTrue(field(org.springframework.aop.framework.AopProxyUtils.getSingletonTarget(press) ?: press) === signer)
+    }
+
+    @Test
+    fun `schedule tools read the Telegram time that the client factory follows`() {
+        val factory = applicationContext.getBean(dev.telegrammcp.server.client.TdLibClientServiceFactory::class.java)
+        val context = applicationContext.getBean(dev.telegrammcp.server.client.TelegramAccountContext::class.java)
+        val builder = mockk<SimpleTelegramClientBuilder>(relaxed = true)
+        val handler = slot<GenericUpdateHandler<TdApi.UpdateOption>>()
+        every { builder.addUpdateHandler(TdApi.UpdateOption::class.java, capture(handler)) } returns Unit
+        factory.attach(builder, "default")
+        try {
+            val telegram = Instant.now().plusSeconds(1_000)
+            handler.captured.onUpdate(TdApi.UpdateOption("unix_time", TdApi.OptionValueInteger(telegram.epochSecond)))
+            context.withAccount("default") {
+                for (type in listOf(ScheduleMessageTool::class.java, RescheduleMessageTool::class.java)) {
+                    val bean = applicationContext.getBean(type)
+                    val clock = when (val tool = AopProxyUtils.getSingletonTarget(bean) ?: bean) {
+                        is ScheduleMessageTool -> tool.clock
+                        is RescheduleMessageTool -> tool.clock
+                        else -> error("unexpected ${tool.javaClass}")
+                    }
+                    assertTrue(clock.instant() >= telegram.minusSeconds(1), type.simpleName)
+                }
+            }
+        } finally {
+            factory.release("default")
+        }
     }
 
     @Test
