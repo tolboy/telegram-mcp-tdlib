@@ -83,7 +83,7 @@ class TdLibRequestExecutorTest {
     }
 
     @Test
-    fun `an expired schedule is not dispatched and counts as not executed only without an earlier write`() {
+    fun `an expired schedule is not dispatched and counts as not executed even after another write`() {
         val sent = mutableListOf<TdApi.Function<*>>()
         every { client.send(any<TdApi.Function<TdApi.Object>>(), any<GenericResultHandler<TdApi.Object>>()) } answers {
             sent += firstArg<TdApi.Function<*>>()
@@ -99,10 +99,12 @@ class TdLibRequestExecutorTest {
         ToolCallDeadline.run {
             assertTrue(assertFailsWith<InvalidToolInputException> { reschedule(19) }.preWriteValidationFailed)
             assertEquals(0, sent.size)
+            requests.withResilience("createPrivateChat") { requests.send<TdApi.Ok>(TdApi.CreatePrivateChat(42, true)) }
+            assertTrue(ToolCallDeadline.writeDispatched())
+            assertTrue(assertFailsWith<InvalidToolInputException> { reschedule(19) }.preWriteValidationFailed)
+            assertEquals(1, sent.size)
             reschedule(600)
-            assertEquals(1, sent.size)
-            assertFalse(assertFailsWith<InvalidToolInputException> { reschedule(19) }.preWriteValidationFailed)
-            assertEquals(1, sent.size)
+            assertEquals(2, sent.size)
         }
     }
 

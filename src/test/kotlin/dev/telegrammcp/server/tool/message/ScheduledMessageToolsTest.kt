@@ -3,8 +3,10 @@ package dev.telegrammcp.server.tool.message
 import dev.telegrammcp.server.tool.executeChecked
 
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
+import dev.telegrammcp.server.client.ScheduleLeadTime
 import dev.telegrammcp.server.client.TdLibClientService
 import dev.telegrammcp.server.client.TelegramClientService
+import dev.telegrammcp.server.client.ToolCallDeadline
 import dev.telegrammcp.server.model.ParseMode
 import dev.telegrammcp.server.model.ScheduledMessage
 import dev.telegrammcp.server.model.TelegramMessage
@@ -112,7 +114,7 @@ class ScheduledMessageToolsTest {
         ).apply { clock = fixedClock }
         every { entityResolver.resolve(42 as Any) } returns 42L
 
-        val minLead = ScheduledMessageInputs.MIN_LEAD_TIME_SECONDS
+        val minLead = ScheduleLeadTime.MIN_LEAD_TIME_SECONDS
         for (leadSeconds in listOf(5L, minLead - 1)) {
             val tooSoon = now.plusSeconds(leadSeconds).epochSecond
             val unkeyed = scheduleTool.executeChecked(
@@ -179,7 +181,7 @@ class ScheduledMessageToolsTest {
             telegramClient, entityResolver, guardrails, operationGuard, audit, mapper, SimpleMeterRegistry(),
         ).apply { clock = fixedClock }
 
-        val minLead = ScheduledMessageInputs.MIN_LEAD_TIME_SECONDS
+        val minLead = ScheduleLeadTime.MIN_LEAD_TIME_SECONDS
         assertEquals(20L, minLead)
         for (tool in listOf(scheduleTool, rescheduleTool)) {
             val props = tool.definition().inputSchema()["properties"] as Map<*, *>
@@ -268,7 +270,7 @@ class ScheduledMessageToolsTest {
             exchange,
             mapOf(
                 "chat_id" to 42, "text" to "planned", "idempotency_key" to "limiter-wait",
-                "send_at" to now.epochSecond + ScheduledMessageInputs.MIN_LEAD_TIME_SECONDS + 1,
+                "send_at" to now.epochSecond + ScheduleLeadTime.MIN_LEAD_TIME_SECONDS + 1,
             ),
         )
 
@@ -276,6 +278,51 @@ class ScheduledMessageToolsTest {
         assertLeadTimeError(result)
         assertEquals(emptyList(), sent.map { it.javaClass.simpleName })
         assertEquals("REJECTED", sendOps.status("limiter-wait", 42L)["status"])
+    }
+
+    @Test
+    fun `opening the self chat first does not turn an undispatched schedule into an unknown outcome`(
+        @TempDir tempDir: Path,
+    ) {
+        val sent = CopyOnWriteArrayList<TdApi.Function<*>>()
+        val limiter = mockk<RateLimiter> {
+            // Only the schedule itself waits, after the self chat was opened.
+            every { reservePermission() } answers {
+                if (sent.any { it is TdApi.CreatePrivateChat }) Duration.ofMillis(1_100).toNanos() else 0L
+            }
+        }
+        val service = adapter(limiter) { request ->
+            sent += request
+            when (request) {
+                is TdApi.GetMe -> TdApi.User().apply { id = 42 }
+                is TdApi.CreatePrivateChat -> TdApi.Chat().apply { id = 42 }
+                else -> TdApi.Ok()
+            }
+        }
+        val sendOps = SendOperationService(
+            mockk { every { currentAccount() } returns "default" },
+            mockk { every { applicationDataDirectory } returns tempDir },
+            mapper,
+        )
+        val now = Instant.now()
+        val tool = ScheduleMessageTool(
+            service, EntityResolverService(service), guardrails, operationGuard, audit, mapper, SimpleMeterRegistry(), sendOps,
+        ).apply { clock = Clock.fixed(now, ZoneOffset.UTC) }
+
+        val result = ToolCallDeadline.run {
+            tool.executeChecked(
+                exchange,
+                mapOf(
+                    "chat_id" to "self", "text" to "planned", "idempotency_key" to "self-wait",
+                    "send_at" to now.epochSecond + ScheduleLeadTime.MIN_LEAD_TIME_SECONDS + 1,
+                ),
+            ).also { assertTrue(ToolCallDeadline.writeDispatched(), "opening the self chat counts as a write") }
+        }
+
+        assertTrue(result.isError)
+        assertLeadTimeError(result)
+        assertEquals(listOf("GetMe", "CreatePrivateChat"), sent.map { it.javaClass.simpleName })
+        assertEquals("REJECTED", sendOps.status("self-wait", 42L)["status"])
     }
 
     @Test
@@ -307,7 +354,7 @@ class ScheduledMessageToolsTest {
             exchange,
             mapOf<String, Any>(
                 "chat_id" to 42, "message_id" to 7,
-                "send_at" to now.epochSecond + ScheduledMessageInputs.MIN_LEAD_TIME_SECONDS + 1,
+                "send_at" to now.epochSecond + ScheduleLeadTime.MIN_LEAD_TIME_SECONDS + 1,
             ),
         )
 
@@ -319,7 +366,7 @@ class ScheduledMessageToolsTest {
 
     private fun assertLeadTimeError(result: McpSchema.CallToolResult) {
         val text = (result.content.first() as McpSchema.TextContent).text()
-        assertTrue(text.contains("send_at must be at least ${ScheduledMessageInputs.MIN_LEAD_TIME_SECONDS} seconds"), text)
+        assertTrue(text.contains("send_at must be at least ${ScheduleLeadTime.MIN_LEAD_TIME_SECONDS} seconds"), text)
     }
 
     /** The real TDLib adapter over a fake client that answers with [respond]; no Telegram session is involved. */

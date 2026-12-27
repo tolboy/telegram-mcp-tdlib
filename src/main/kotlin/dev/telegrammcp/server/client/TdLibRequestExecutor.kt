@@ -6,7 +6,6 @@ import dev.telegrammcp.server.exception.TelegramApiException
 import dev.telegrammcp.server.exception.TelegramBusyException
 import dev.telegrammcp.server.exception.TelegramTimeoutException
 import dev.telegrammcp.server.exception.TelegramUnavailableException
-import dev.telegrammcp.server.tool.message.ScheduledMessageInputs
 import dev.telegrammcp.server.util.StructuredLogger
 import io.github.resilience4j.bulkhead.Bulkhead
 import io.github.resilience4j.circuitbreaker.CircuitBreaker
@@ -127,6 +126,10 @@ internal class TdLibRequestExecutor(
      * Last lead-time check of a request that sets a schedule. It runs after every
      * local wait (earlier reads, rate limiter), because Telegram sends the message
      * immediately when its time is too close.
+     *
+     * The refused request was never dispatched, and a tool call sends at most one
+     * such request. So the refusal means "not executed" even after an earlier write
+     * that delivers no message, such as opening the self chat.
      */
     private fun ensureScheduleLeadTime(function: TdApi.Function<*>) {
         val state = when (function) {
@@ -135,9 +138,7 @@ internal class TdLibRequestExecutor(
             else -> null
         }
         if (state is TdApi.MessageSchedulingStateSendAtDate) {
-            ScheduledMessageInputs.requireLeadTime(
-                state.sendDate, "send_at", preWriteValidationFailed = !ToolCallDeadline.writeDispatched(),
-            )
+            ScheduleLeadTime.requireLeadTime(state.sendDate, "send_at", preWriteValidationFailed = true)
         }
     }
 

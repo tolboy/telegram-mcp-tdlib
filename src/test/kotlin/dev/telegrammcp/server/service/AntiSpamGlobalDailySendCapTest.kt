@@ -956,7 +956,7 @@ class AntiSpamGlobalDailySendCapTest {
         val reschedule = RescheduleMessageTool(client, resolver, rails, opGuard, audit, mapper, metrics).apply {
             this.clock = clock
         }
-        val minLead = dev.telegrammcp.server.tool.message.ScheduledMessageInputs.MIN_LEAD_TIME_SECONDS
+        val minLead = dev.telegrammcp.server.client.ScheduleLeadTime.MIN_LEAD_TIME_SECONDS
         mockkObject(DurableFiles)
         try {
             // Advance clock by 20s during admission so a send_at 25s ahead drops to 5s remaining

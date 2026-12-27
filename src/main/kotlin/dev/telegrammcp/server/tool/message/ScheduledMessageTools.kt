@@ -1,6 +1,7 @@
 package dev.telegrammcp.server.tool.message
 
 import com.fasterxml.jackson.databind.ObjectMapper
+import dev.telegrammcp.server.client.ScheduleLeadTime
 import dev.telegrammcp.server.client.TelegramClientService
 import dev.telegrammcp.server.exception.InvalidToolInputException
 import dev.telegrammcp.server.service.AuditService
@@ -64,7 +65,7 @@ class ScheduleMessageTool(
           "properties":{
             "chat_id":{"type":["string","integer"],"description":"Chat identifier"},
             "text":{"type":"string","description":"Message text"},
-            "send_at":{"type":["string","integer"],"description":"ISO-8601 instant or Unix epoch seconds at least ${ScheduledMessageInputs.MIN_LEAD_TIME_SECONDS} seconds in the future"},
+            "send_at":{"type":["string","integer"],"description":"ISO-8601 instant or Unix epoch seconds at least ${ScheduleLeadTime.MIN_LEAD_TIME_SECONDS} seconds in the future"},
             "repeat_period_seconds":{"type":"integer","description":"Optional repeat period in seconds; 0 disables repetition"},
             "disable_notification":{"type":"boolean","description":"Send without notification"},
             "parse_mode":{"type":"string","enum":["plain","html","markdown"]}
@@ -98,9 +99,9 @@ class ScheduleMessageTool(
                 // Replay remains possible after the originally requested time has passed.
                 // New sends validate the minimum lead time before charging, then again inside
                 // the send so a quota wait cannot turn the schedule into an immediate send.
-                validateBeforeCharge = { ScheduledMessageInputs.requireLeadTime(sendAt, "send_at", clock) },
+                validateBeforeCharge = { ScheduleLeadTime.requireLeadTime(sendAt, "send_at", clock) },
             ) {
-                val dispatchAt = ScheduledMessageInputs.requireLeadTime(
+                val dispatchAt = ScheduleLeadTime.requireLeadTime(
                     sendAt, "send_at", clock, preWriteValidationFailed = true,
                 )
                 telegramClient.scheduleMessage(
@@ -128,7 +129,7 @@ class RescheduleMessageTool(
     companion object {
         const val TOOL_NAME = "reschedule_message"
         private const val INPUT_SCHEMA = """
-        {"type":"object","properties":{"chat_id":{"type":["string","integer"]},"message_id":{"type":["string","integer"]},"send_at":{"type":["string","integer"],"description":"ISO-8601 instant or Unix epoch seconds at least ${ScheduledMessageInputs.MIN_LEAD_TIME_SECONDS} seconds in the future"},"repeat_period_seconds":{"type":"integer"}},"required":["chat_id","message_id","send_at"]}
+        {"type":"object","properties":{"chat_id":{"type":["string","integer"]},"message_id":{"type":["string","integer"]},"send_at":{"type":["string","integer"],"description":"ISO-8601 instant or Unix epoch seconds at least ${ScheduleLeadTime.MIN_LEAD_TIME_SECONDS} seconds in the future"},"repeat_period_seconds":{"type":"integer"}},"required":["chat_id","message_id","send_at"]}
         """
     }
     private val log = StructuredLogger.forClass<RescheduleMessageTool>()
@@ -148,7 +149,7 @@ class RescheduleMessageTool(
             operationGuardService.checkPermission(TOOL_NAME, arguments + ("chat_id" to chatId))
             // The check above can wait out the requested lead time. Refuse before TDLib,
             // which would otherwise send the message immediately. Quota stays consumed.
-            val dispatchAt = ScheduledMessageInputs.requireLeadTime(sendAt, "send_at", clock)
+            val dispatchAt = ScheduleLeadTime.requireLeadTime(sendAt, "send_at", clock)
             val scheduled = telegramClient.rescheduleMessage(chatId, messageId, dispatchAt, repeatPeriod)
             mapOf(
                 "chat_id" to chatId,
@@ -192,14 +193,6 @@ class CancelScheduledMessageTool(
 }
 
 internal object ScheduledMessageInputs {
-    /**
-     * Telegram sends a scheduled message immediately when send_at is less than
-     * 10 seconds in the future (https://core.telegram.org/api/scheduled-messages).
-     * Keep a margin above 10 seconds for dispatch latency and clock skew.
-     * TdLibRequestExecutor checks it once more directly before dispatch.
-     */
-    const val MIN_LEAD_TIME_SECONDS: Long = 20L
-
     fun resolveChat(arguments: Map<String, Any>, resolver: EntityResolverService, guardrails: GuardrailService): Long {
         val chatId = resolver.resolve(arguments["chat_id"] ?: throw InvalidToolInputException("chat_id is required"))
         guardrails.validateChatAccess(chatId)
@@ -219,22 +212,8 @@ internal object ScheduledMessageInputs {
             else -> ToolNumbers.long(raw, name)
         }
         if (seconds !in 1..Int.MAX_VALUE.toLong()) throw InvalidToolInputException("$name must be within TDLib's supported epoch range")
-        if (requireFuture) requireLeadTime(seconds.toInt(), name, clock)
+        if (requireFuture) ScheduleLeadTime.requireLeadTime(seconds.toInt(), name, clock)
         return seconds.toInt()
-    }
-
-    fun requireLeadTime(
-        epochSeconds: Int,
-        name: String,
-        clock: Clock = Clock.systemUTC(),
-        preWriteValidationFailed: Boolean = false,
-    ): Int {
-        if (Instant.ofEpochSecond(epochSeconds.toLong()).isBefore(clock.instant().plusSeconds(MIN_LEAD_TIME_SECONDS))) {
-            val error = InvalidToolInputException("$name must be at least $MIN_LEAD_TIME_SECONDS seconds in the future")
-            if (preWriteValidationFailed) error.preWriteValidationFailed = true
-            throw error
-        }
-        return epochSeconds
     }
 
     fun repeatPeriod(arguments: Map<String, Any>): Int = optionalNonNegativeInt(arguments, "repeat_period_seconds") ?: 0
