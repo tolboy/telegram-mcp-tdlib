@@ -13,6 +13,7 @@ import dev.telegrammcp.server.client.ToolCallDeadline
 import dev.telegrammcp.server.model.AuditCategory
 import dev.telegrammcp.server.model.AuditOutcome
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
+import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 import io.modelcontextprotocol.spec.McpSchema
@@ -39,9 +40,14 @@ import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.time.Duration
+import java.nio.file.attribute.AclEntry
+import java.nio.file.attribute.AclEntryPermission
+import java.nio.file.attribute.AclEntryType
 import java.nio.file.attribute.AclFileAttributeView
 import java.nio.file.attribute.PosixFileAttributeView
 import java.nio.file.attribute.PosixFilePermission
+import java.nio.file.attribute.UserPrincipal
+import java.nio.file.spi.FileSystemProvider
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -555,9 +561,9 @@ class AuditServiceTest {
         assertEquals("keep padded", Files.readString(padded))
         assertEquals("keep other", Files.readString(otherLog))
 
-        // Rotated files and lock file keep owner-only permissions.
+        // Rotated files and lock file keep owner-only permissions on POSIX.
         for (path in listOf(target, AuditService.rotatedFile(target, 1), AuditService.rotatedFile(target, 2), AuditService.auditLockFile(target))) {
-            assertOwnerOnlyPermissions(path)
+            assertPosixOwnerOnlyPermissions(path)
         }
     }
 
@@ -1097,24 +1103,14 @@ class AuditServiceTest {
             objectMapper.readTree(line)["arguments"]["seq"].asText()
         }
 
-    private fun assertOwnerOnlyPermissions(path: Path) {
+    private fun assertPosixOwnerOnlyPermissions(path: Path) {
         val posix = Files.getFileAttributeView(path, PosixFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
-        if (posix != null) {
-            assertEquals(
-                setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
-                posix.readAttributes().permissions(),
-                "Expected 0600 permissions on $path",
-            )
-            return
-        }
-        val acl = Files.getFileAttributeView(path, AclFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
-        if (acl != null) {
-            assertTrue(acl.acl.isNotEmpty(), "Expected owner ACL entry on $path")
-            assertTrue(
-                acl.acl.all { it.principal() == acl.owner },
-                "Expected owner-only ACL on $path, found ${acl.acl.map { it.principal().name }}",
-            )
-        }
+            ?: return
+        assertEquals(
+            setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+            posix.readAttributes().permissions(),
+            "Expected 0600 permissions on $path",
+        )
     }
 
     @Test
@@ -1452,6 +1448,80 @@ class AuditServiceTest {
         assertFalse(Files.exists(AuditService.auditLockFile(target)))
         assertEquals(1.0, meterRegistry.counter(AuditService.PERMISSION_FAILURE_METRIC).count())
         assertEquals(0.0, meterRegistry.counter("mcp.audit.durable_write_failures").count())
+    }
+
+    @Test
+    fun `an ACL is never rewritten when the file owner is not the server account`() {
+        // A file created from an elevated shell: BUILTIN\Administrators owns it and the
+        // server account has access only through its own entry.
+        val administrators = mockk<UserPrincipal>()
+        val serverAccount = mockk<UserPrincipal>()
+        val view = mockk<AclFileAttributeView>(relaxUnitFun = true)
+        every { view.owner } returns administrators
+        every { view.acl } returns listOf(administrators, serverAccount).map { principal ->
+            AclEntry.newBuilder()
+                .setType(AclEntryType.ALLOW)
+                .setPrincipal(principal)
+                .setPermissions(*AclEntryPermission.entries.toTypedArray())
+                .build()
+        }
+        val path = mockk<Path>()
+        val provider = mockk<FileSystemProvider>()
+        every { path.fileSystem.provider() } returns provider
+        every { provider.getFileAttributeView(path, PosixFileAttributeView::class.java, *anyVararg()) } returns null
+        every { provider.getFileAttributeView(path, AclFileAttributeView::class.java, *anyVararg()) } returns view
+
+        auditService().ownerOnlyRestriction(path)
+
+        verify(exactly = 0) { view.acl = any() }
+    }
+
+    @Test
+    fun `an existing Windows audit file keeps its ACL and stays writable after appends and rotation`() {
+        val target = tempDir.resolve("existing-acl.jsonl")
+        Files.writeString(target, "{\"arguments\":{\"seq\":\"old\"}}\n")
+        assumeTrue(
+            Files.getFileStore(target).supportsFileAttributeView(AclFileAttributeView::class.java),
+            "Needs a file store with ACL support",
+        )
+        val view = Files.getFileAttributeView(target, AclFileAttributeView::class.java)
+        // Reuse a principal from the ACL: account names depend on the Windows language.
+        val principal = view.acl.map { it.principal() }.firstOrNull { it != view.owner } ?: view.owner
+        val extraEntry = AclEntry.newBuilder()
+            .setType(AclEntryType.ALLOW)
+            .setPrincipal(principal)
+            .setPermissions(AclEntryPermission.READ_DATA)
+            .build()
+        view.acl = view.acl + extraEntry
+        val before = view.acl
+        assertTrue(extraEntry in before)
+
+        auditService(logArguments = true, auditFile = target.toString(), maxFileSizeBytes = 0L)
+            .record("get_history", arguments = mapOf("seq" to "appended"), durationMs = 1)
+        assertEquals(before, view.acl)
+        assertEquals(listOf("old", "appended"), readSeqs(target))
+
+        // Every non-empty file exceeds this limit, so each record rotates first.
+        val rotating = auditService(logArguments = true, auditFile = target.toString(), maxFileSizeBytes = 1L)
+        rotating.record("get_history", arguments = mapOf("seq" to "second"), durationMs = 1)
+        rotating.record("get_history", arguments = mapOf("seq" to "third"), durationMs = 1)
+
+        val archive = AuditService.rotatedFile(target, 2)
+        assertEquals(listOf("old", "appended"), readSeqs(archive))
+        assertEquals(before, Files.getFileAttributeView(archive, AclFileAttributeView::class.java).acl)
+        assertEquals(listOf("second"), readSeqs(AuditService.rotatedFile(target, 1)))
+        assertEquals(listOf("third"), readSeqs(target))
+        // Files the server created itself keep the access they inherit from the directory.
+        val inherited = Files.createFile(tempDir.resolve("plain")).let {
+            Files.getFileAttributeView(it, AclFileAttributeView::class.java).acl
+        }
+        for (created in listOf(target, AuditService.rotatedFile(target, 1), AuditService.auditLockFile(target))) {
+            assertEquals(inherited, Files.getFileAttributeView(created, AclFileAttributeView::class.java).acl)
+            Files.delete(created)
+        }
+        assertEquals(0.0, meterRegistry.counter(AuditService.PERMISSION_FAILURE_METRIC).count())
+        assertEquals(0.0, meterRegistry.counter(AuditService.ROTATION_FAILURE_METRIC).count())
+        assertEquals(0.0, meterRegistry.counter(AuditService.DURABLE_WRITE_FAILURE_METRIC).count())
     }
 
     @Test
