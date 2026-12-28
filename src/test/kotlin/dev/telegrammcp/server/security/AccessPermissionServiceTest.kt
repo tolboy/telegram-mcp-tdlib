@@ -33,8 +33,11 @@ class AccessPermissionServiceTest {
         return AccessPermissionService(McpSecurityProperties(permissionsFile = file.toString()), PlatformPaths(), mapper)
     }
 
-    private fun customize(permissions: AccessPermissionService, stdio: Boolean): McpServer.SyncSpecification<*> {
-        val builder = mockk<McpServer.SyncSpecification<*>>(relaxed = true)
+    private fun customize(
+        permissions: AccessPermissionService,
+        stdio: Boolean,
+        builder: McpServer.SyncSpecification<*> = mockk(relaxed = true),
+    ): McpServer.SyncSpecification<*> {
         val accounts = mockk<AccountAccessPolicy>()
         every { accounts.visibleAccounts() } returns listOf("work")
         val environment = MockEnvironment()
@@ -51,7 +54,7 @@ class AccessPermissionServiceTest {
     }
 
     @Test
-    fun `stdio with a permissions file only lists tools granted on visible accounts`() {
+    fun `a stdio-profile server without the single-session transport keeps the SDK filter`() {
         val permissions = policy(listOf(
             PermissionGrant("stdio", "work", setOf("read"), null),
             PermissionGrant("stdio", "personal", setOf("mutate"), null),
@@ -65,6 +68,14 @@ class AccessPermissionServiceTest {
         )
         assertTrue(visible("get_history"))
         assertFalse(visible("send_message"))
+    }
+
+    @Test
+    fun `a single-session stdio server with a permissions file installs no SDK filter because its transport filters`() {
+        val builder = mockk<McpServer.SingleSessionSyncSpecification>(relaxed = true)
+        customize(policy(emptyList()), stdio = true, builder)
+        verify(exactly = 0) { builder.addToolFilter(any()) }
+        verify(exactly = 0) { builder.immediateExecution(true) }
     }
 
     @Test

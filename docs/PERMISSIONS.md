@@ -23,7 +23,7 @@ STDIO processes need different grants.
 
 `tools/list` omits tools without a matching grant for an accessible account.
 A chat-scoped grant does not reveal an account-wide tool. The startup catalog
-stays global, and every call is still checked. The SDK filters each list before
+stays global, and every call is still checked. The server filters each list before
 serialization, including SSE responses; STDIO uses its `stdio` identity.
 HTTP authentication is captured by the transport and restored on SDK workers,
 so named-key/OAuth account scopes apply during listing and execution.

@@ -40,7 +40,7 @@ class StdioCancellationTransportTest {
         val entered = CountDownLatch(1)
         val calls = AtomicInteger()
         val mapper = JacksonMcpJsonMapper(JsonMapper.builder().build())
-        val transport = StdioCancellationTransport(StdioServerTransportProvider(mapper, serverIn, serverOut))
+        val transport = StdioCancellationTransport(StdioServerTransportProvider(mapper, serverIn, serverOut), visibleTools = null)
         val server = McpServer.sync(transport)
             .serverInfo("stdio-cancel-test", "1")
             .capabilities(McpSchema.ServerCapabilities.builder().tools(false).build())
