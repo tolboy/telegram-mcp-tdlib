@@ -5,6 +5,23 @@ Notable changes to Telegram MCP Server are documented here. The project follows
 
 ## Unreleased
 
+## 1.23.1 - 2026-12-28
+
+Fixes tools that could be missing in STDIO mode with a permissions file, and
+updates the Spring and QR code libraries. No configuration changes are needed.
+
+Changes:
+
+- Fix intermittent omissions of allowed tools from `tools/list` in STDIO mode
+  with `MCP_PERMISSIONS_FILE` set. 1.23.0 fixed this only without a
+  permissions file. The fault only hid tools. It did not affect permission
+  checks.
+- **Behaviour change:** on an existing HTTP session, a `POST /mcp` with a
+  `Content-Length` above 16 MiB now gets `413`. The 1 MiB limits are
+  unchanged.
+- Dependency upgrade: Spring Boot 4.2.1, Spring AI MCP 2.1.1 and ZXing 3.6.0,
+  which draws the login QR codes.
+
 ## 1.23.0 - 2026-12-27
 
 Adds per-account daily send limits and audit log rotation, both off by
