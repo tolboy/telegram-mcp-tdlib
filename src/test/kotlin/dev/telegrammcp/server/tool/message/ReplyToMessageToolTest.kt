@@ -89,7 +89,7 @@ class ReplyToMessageToolTest {
     @Test
     fun `blocks reply when operation guard rejects the call`() {
         every {
-            operationGuardService.checkPermission("reply_to_message", any())
+            operationGuardService.checkPolicy("reply_to_message", any())
         } throws ConfirmationRequiredException("reply_to_message", "This is a destructive operation")
 
         val result = tool.executeChecked(

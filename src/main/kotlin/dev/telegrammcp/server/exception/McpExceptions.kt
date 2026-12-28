@@ -148,24 +148,9 @@ class TelegramTimeoutException(
     val retryable: Boolean,
     val waitedMillis: Long,
     cause: Throwable? = null,
-) : McpException(
-    when (reason) {
-        Reason.REQUEST_TIMEOUT -> "Telegram did not answer $request within ${waitedMillis / 1000}s"
-        Reason.DOWNLOAD_TIMEOUT -> "Telegram file download ($request) did not finish within ${waitedMillis / 1000}s"
-        Reason.TOOL_DEADLINE -> if (requestSent) {
-            "The tool call's overall deadline ran out while waiting for $request"
-        } else {
-            "The tool call's overall deadline ran out before $request was sent (request not sent)"
-        }
-        Reason.LOCAL_CANCEL -> if (requestSent) {
-            "The local wait for $request ended before Telegram answered. " +
-                "This does not confirm that Telegram cancelled the request"
-        } else {
-            "The local wait for $request was cancelled before dispatch (request not sent)"
-        }
-    },
-    cause,
-) {
+    val nextAction: String? = null,
+    message: String = defaultMessage(request, reason, requestSent, waitedMillis),
+) : McpException(message, cause) {
     enum class Reason { REQUEST_TIMEOUT, DOWNLOAD_TIMEOUT, TOOL_DEADLINE, LOCAL_CANCEL }
 
     @Volatile
@@ -174,6 +159,15 @@ class TelegramTimeoutException(
 
     @Volatile
     var retryAfterSeconds: Long? = null
+        internal set
+
+    /**
+     * Set by the anti-spam guard: admission itself ran out of time, so the guarded
+     * operation never started. Unlike [retryable], an earlier write in the same tool
+     * call (resolving `self` opens a private chat) does not change that.
+     */
+    @Volatile
+    var admissionFailed: Boolean = false
         internal set
 
     val countsTowardBreaker: Boolean get() = reason == Reason.REQUEST_TIMEOUT && healthFailure
@@ -190,6 +184,29 @@ class TelegramTimeoutException(
             !requestSent -> 1L
             else -> retryAfterSeconds ?: 1L
         }
+
+    companion object {
+        private fun defaultMessage(
+            request: String,
+            reason: Reason,
+            requestSent: Boolean,
+            waitedMillis: Long,
+        ): String = when (reason) {
+            Reason.REQUEST_TIMEOUT -> "Telegram did not answer $request within ${waitedMillis / 1000}s"
+            Reason.DOWNLOAD_TIMEOUT -> "Telegram file download ($request) did not finish within ${waitedMillis / 1000}s"
+            Reason.TOOL_DEADLINE -> if (requestSent) {
+                "The tool call's overall deadline ran out while waiting for $request"
+            } else {
+                "The tool call's overall deadline ran out before $request was sent (request not sent)"
+            }
+            Reason.LOCAL_CANCEL -> if (requestSent) {
+                "The local wait for $request ended before Telegram answered. " +
+                    "This does not confirm that Telegram cancelled the request"
+            } else {
+                "The local wait for $request was cancelled before dispatch (request not sent)"
+            }
+        }
+    }
 }
 
 /**
@@ -200,15 +217,33 @@ class TelegramBusyException(
     val account: String,
     val maxConcurrentCalls: Int,
     val retryable: Boolean,
-) : McpException(
-    "Too many concurrent Telegram operations for account '$account' (limit $maxConcurrentCalls); " +
-        "request not sent",
-)
+    message: String,
+    val nextAction: String? = null,
+) : McpException(message) {
+    constructor(
+        account: String,
+        maxConcurrentCalls: Int,
+        retryable: Boolean,
+    ) : this(
+        account,
+        maxConcurrentCalls,
+        retryable,
+        "Too many concurrent Telegram operations for account '$account' (limit $maxConcurrentCalls); " +
+            "request not sent",
+    )
+}
 
 /** The caller supplied invalid or missing tool arguments. */
 class InvalidToolInputException(
     message: String,
-) : McpException(message)
+) : McpException(message) {
+    /**
+     * Explicitly marked when a local check inside a reserved send refuses the call
+     * before any Telegram send is dispatched (for example an expired schedule lead time).
+     */
+    var preWriteValidationFailed: Boolean = false
+        internal set
+}
 
 /** A guardrail check rejected the request (e.g. prompt injection detected). */
 class GuardrailViolationException(

@@ -60,11 +60,11 @@ class DeleteChatPhotoTool(
         val sample = Timer.start(meterRegistry)
 
         return try {
-            operationGuardService.checkPermission(TOOL_NAME, arguments)
-
+            operationGuardService.checkPolicy(TOOL_NAME, arguments)
             val chatId = entityResolver.resolve(
                 arguments["chat_id"] ?: throw InvalidToolInputException("chat_id is required"),
             )
+            operationGuardService.checkPermission(TOOL_NAME, arguments + ("chat_id" to chatId))
             guardrailService.validateChatAccess(chatId)
 
             log.withTool(TOOL_NAME).info("Deleting chat photo for chat {}", chatId)

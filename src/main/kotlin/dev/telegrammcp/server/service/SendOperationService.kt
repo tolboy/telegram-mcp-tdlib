@@ -28,7 +28,10 @@ class SendOperationService(
             val payload = SendObservationContext.observe({ messages ->
                 if (messages.size == expectedCount && messages.all { it.chatId == chatId && it.id > 0 }) {
                     val ids = messages.map { it.id }
-                    val completion = SendOperationJournal.Completion(ids.first(), if (expectedCount > 1) ids else null, scheduled)
+                    val observedScheduled = scheduled && messages.all { it.schedulingState != null }
+                    val completion = SendOperationJournal.Completion(
+                        ids.first(), if (expectedCount > 1) ids else null, observedScheduled,
+                    )
                     lateReceipts.submit { journal.recordLateCompletion(account, key, chatId, completion) }
                 }
             }, send)
@@ -40,7 +43,9 @@ class SendOperationService(
             }
             check(messages.size == expectedCount && messages.all { it.chatId == chatId }) { "Incomplete delivery result" }
             val ids = messages.map { it.messageId }
-            SendOperationJournal.Completion(ids.first(), if (expectedCount > 1) ids else null, scheduled)
+            val recordedScheduled = scheduled && payload is ScheduledMessage &&
+                (payload.sendAt != null || payload.sendWhenOnline)
+            SendOperationJournal.Completion(ids.first(), if (expectedCount > 1) ids else null, recordedScheduled)
         }
         return journal.recoverLate(account, key, chatId, result)
     }

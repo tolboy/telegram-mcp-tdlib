@@ -2,6 +2,7 @@ package dev.telegrammcp.server.tool.message
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import dev.telegrammcp.server.client.TelegramClientService
+import dev.telegrammcp.server.exception.EntityNotFoundException
 import dev.telegrammcp.server.exception.InvalidToolInputException
 import dev.telegrammcp.server.model.ReplyMarkupSpec
 import dev.telegrammcp.server.service.AuditService
@@ -131,19 +132,20 @@ class SendMessageTool(
         failureMessage = "Failed to send message",
         auditService = auditService,
     ) {
+            operationGuardService.checkPolicy(TOOL_NAME, arguments)
             val key = if (arguments.containsKey("idempotency_key")) {
-                arguments["idempotency_key"] as? String ?: throw InvalidToolInputException("idempotency_key must be a string")
+                (arguments["idempotency_key"] as? String
+                    ?: throw InvalidToolInputException("idempotency_key must be a string"))
+                    .also(SendOperationJournal::validateKey)
             } else null
-            if (key == null) operationGuardService.checkPermission(TOOL_NAME, arguments)
-            else {
-                operationGuardService.checkPolicy(TOOL_NAME, arguments)
-                SendOperationJournal.validateKey(key)
-            }
 
             val chatId = resolveChatId(arguments)
             val text = extractText(arguments)
             val parseMode = ToolInputParsers.parseMode(arguments)
-            val messageThreadId = ToolNumbers.specifiedLong(arguments, "message_thread_id")
+            val messageThreadId = ToolNumbers.specifiedInt(arguments, "message_thread_id")?.toLong()
+            if (messageThreadId != null && messageThreadId <= 0) {
+                throw InvalidToolInputException("message_thread_id must be positive")
+            }
             val replyMarkup = parseReplyMarkup(arguments["reply_markup"])
 
             log.withTool(TOOL_NAME).info(
@@ -154,12 +156,15 @@ class SendMessageTool(
             guardrailService.validateInput(text)
             guardrailService.validateChatAccess(chatId)
 
+            // Charge the chat resolved above; the alias must not be looked up again.
+            val admitted = arguments + ("chat_id" to chatId)
             if (key == null) {
+                operationGuardService.checkPermission(TOOL_NAME, admitted)
                 telegramClient.sendMessage(chatId, text, parseMode, replyMarkup, messageThreadId)
             } else {
                 sendOperations.send(
                     key, chatId, listOf(TOOL_NAME, chatId, text, parseMode.name, messageThreadId, replyMarkup),
-                    beforeSend = { operationGuardService.checkPermission(TOOL_NAME, arguments) },
+                    beforeSend = { operationGuardService.checkPermission(TOOL_NAME, admitted) },
                 ) { telegramClient.sendMessage(chatId, text, parseMode, replyMarkup, messageThreadId) }
             }
     }
@@ -206,7 +211,13 @@ class SendMessageTool(
 
     private fun resolveChatId(args: Map<String, Any>): Long {
         val raw = args["chat_id"] ?: throw InvalidToolInputException("chat_id is required")
-        return entityResolver.resolve(raw)
+        return try {
+            entityResolver.resolve(raw)
+        } catch (_: InvalidToolInputException) {
+            throw InvalidToolInputException("chat_id must be a numeric ID, @username, +phone, or 'self'")
+        } catch (_: EntityNotFoundException) {
+            throw EntityNotFoundException("the chat given in chat_id")
+        }
     }
 
     private fun extractText(args: Map<String, Any>): String {

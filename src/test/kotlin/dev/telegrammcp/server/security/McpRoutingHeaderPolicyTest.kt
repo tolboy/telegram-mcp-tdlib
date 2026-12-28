@@ -48,6 +48,29 @@ class McpRoutingHeaderPolicyTest {
     }
 
     @Test
+    fun `an oversized body with routing headers is 413 for a declared length and for chunked encoding`() {
+        val payload = ("{" + " ".repeat(1_048_576)).toByteArray()
+        for (chunked in listOf(false, true)) {
+            val request = object : MockHttpServletRequest("POST", "/mcp") {
+                override fun getContentLengthLong(): Long = if (chunked) -1 else super.getContentLengthLong()
+                override fun getContentLength(): Int = if (chunked) -1 else super.getContentLength()
+            }.apply {
+                setContent(payload)
+                contentType = "application/json"
+                addHeader("Mcp-Method", "initialize")
+            }
+            val response = MockHttpServletResponse()
+            var continued = false
+            McpRoutingHeaderFilter().doFilter(request, response, FilterChain { _, _ -> continued = true })
+            assertTrue(!continued, "chunked=$chunked")
+            assertEquals(413, response.status, "chunked=$chunked")
+            val error = mapper.readTree(response.contentAsByteArray)
+            assertEquals(-32600, error.path("error").path("code").asInt(), "chunked=$chunked")
+            assertEquals("Request body exceeds 1 MiB", error.path("error").path("message").asText())
+        }
+    }
+
+    @Test
     fun `the filter returns the header mismatch and does not call the chain`() {
         val request = MockHttpServletRequest("POST", "/mcp")
         request.addHeader("Mcp-Method", "tools/call")

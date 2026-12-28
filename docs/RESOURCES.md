@@ -94,13 +94,49 @@ changes are dropped with one warning until the backlog drains.
 ## Transports and limits
 
 - **HTTP (Streamable HTTP):** notifications go over the session's GET SSE
-  stream. Subscriptions are forgotten on a successful `DELETE`, when the
-  transport answers 404 for the session, and after 24 hours without requests.
-  At most 4,096 sessions hold subscriptions. Requests for an unknown session
-  are normally answered 404 (and a foreign session 403) by the session-principal
-  filter before they reach subscription tracking, so in practice a session that
-  disappears without a `DELETE` keeps its entries until the idle timeout; the
-  SDK drops notifications to unknown sessions silently.
+  stream. Authenticated session owners can end a session immediately with
+  `DELETE /mcp` (`spring.ai.mcp.server.streamable-http.disallow-delete` is
+  `false` by default). Subscriptions are forgotten on a successful `DELETE`,
+  when the transport itself answers 404 for that session, and when an idle
+  session expires. If an in-flight `resources/subscribe` races `DELETE`, the
+  server's subscription registry re-cleans on request exit, though the SDK's
+  own internal subscription map can retain one stale entry for that deleted
+  session ID. A 404 that comes from routing, such as `GET /mcp/`, does
+  not drop the owner or its subscriptions. A client without an open GET stream
+  gets `404` after 30 idle minutes (`mcp.sessions.idle-timeout`) and must
+  initialize again; expiry releases ownership, the SDK session, and any
+  subscriptions together. Sessions holding a live GET SSE stream stay alive.
+  The SDK sends a JSON-RPC `ping` on that stream every
+  `spring.ai.mcp.server.streamable-http.keep-alive-interval` (default 60s;
+  `MCP_KEEP_ALIVE_INTERVAL` overrides it and must be positive). An unanswered
+  ping does not close a client that is still connected, and a late reply to a
+  timed-out ping is answered with HTTP `202` rather than `500`. A failed write
+  ends that stream, and the idle timeout then applies from the last real
+  request. The first write after a TCP FIN can succeed, so a dead client is
+  usually detected on the second ping. A client that stops reading blocks that
+  write until Tomcat's connector write timeout
+  (`server.tomcat.connection-timeout`, 60s unless changed); other pings in that
+  tick—and, when many pings are in flight, another client's ping-reply `POST`—can
+  wait until that timeout. Idle eviction runs on its own thread and does not
+  wait. While a stream is open, the idle sweep refreshes resource
+  subscriptions, because an SDK ping does not. Because the SDK does not store
+  past events for replay, `Last-Event-ID` on `GET /mcp` is ignored so the
+  request attaches as the session's normal listening stream and still receives
+  pings. Session capacity is capped both globally (`mcp.sessions.max-sessions`,
+  default 4,096) and per authenticated principal
+  (`mcp.sessions.max-per-principal`; omit it or set `0` to use
+  `min(256, max-sessions)`, including in-flight initializations; non-initializing
+  routes such as `/mcp/daemon/...` do not reserve capacity). At most 4,096
+  sessions hold subscriptions. Requests for an unknown session are answered 404
+  (and a foreign session 403) by the session-principal filter before they reach
+  subscription tracking. A `/mcp` `POST` body over 1 MiB is refused with HTTP
+  413 and JSON-RPC `-32600` (for both `Content-Length` and chunked transfer
+  encoding) on sessionless requests (`initialize`), on requests carrying
+  `Mcp-Method` or `Mcp-Name`, and on authenticated requests while resource
+  subscriptions are active; when resource subscriptions are off (the default)
+  and routing headers are omitted, `POST` requests on an established session
+  have no 1 MiB limit. A routing-header mismatch is still HTTP 400 with code
+  `-32020`.
 - **stdio:** the SDK tracks subscriptions itself. The single local identity is
   re-checked before each notification. A coverage gap refreshes only the chats
   URI because the SDK's subscription list is not readable.

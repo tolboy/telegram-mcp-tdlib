@@ -250,6 +250,119 @@ class FileSecurityServiceTest {
     }
 
     @Test
+    fun `rotated audit files and audit lock file are blocked for upload and download while neighbours stay available`() {
+        val audit = Files.writeString(tempDir.resolve("mcp-audit.jsonl"), "active record")
+        val rotated1 = Files.writeString(tempDir.resolve("mcp-audit.jsonl.1"), "rotated 1")
+        val rotated10 = Files.writeString(tempDir.resolve("mcp-audit.jsonl.10"), "rotated 10")
+        val lock = Files.writeString(tempDir.resolve("mcp-audit.jsonl.lock"), "")
+        val neighbour = Files.writeString(tempDir.resolve("mcp-audit.jsonl.notes.txt"), "safe neighbour")
+        val service = FileSecurityService(ServerModeProperties(
+            fileSecurity = ServerModeProperties.FileSecurityProps(allowedRoots = listOf(tempDir.toString())),
+            audit = ServerModeProperties.AuditProps(file = audit.toString()),
+        ))
+        for (protected in listOf(audit, rotated1, rotated10, lock)) {
+            assertThrows<FileSecurityException>("upload should block ${protected.fileName}") {
+                service.validateForUpload(protected.toString())
+            }
+            assertThrows<FileSecurityException>("download should block ${protected.fileName}") {
+                service.validateForDownload(protected.toString())
+            }
+        }
+        assertThrows<FileSecurityException>("download should block future rotated file") {
+            service.validateForDownload(tempDir.resolve("mcp-audit.jsonl.2").toString())
+        }
+        assertThrows<FileSecurityException>("case-variant rotated file should be blocked on every system") {
+            service.validateForDownload(tempDir.resolve("MCP-AUDIT.JSONL.3").toString())
+        }
+        assertThrows<FileSecurityException>("case-variant lock file should be blocked on every system") {
+            service.validateForDownload(tempDir.resolve("MCP-AUDIT.JSONL.LOCK").toString())
+        }
+        service.validateForUpload(neighbour.toString())
+    }
+
+    @Test
+    fun `case-variant audit siblings are blocked for upload and on case-sensitive filesystems`() {
+        val uploadRoot = Files.createDirectory(tempDir.resolve("case-upload"))
+        val existingCaseArchive = Files.writeString(uploadRoot.resolve("Audit.jsonl.1"), "retained audit")
+        val existingCaseLock = Files.writeString(uploadRoot.resolve("Audit.jsonl.LOCK"), "lock")
+        val allowedNeighbour = Files.writeString(uploadRoot.resolve("Audit.jsonl.notes.txt"), "safe neighbour")
+        val configured = uploadRoot.resolve("audit.jsonl")
+        val diskService = FileSecurityService(ServerModeProperties(
+            fileSecurity = ServerModeProperties.FileSecurityProps(allowedRoots = listOf(uploadRoot.toString())),
+            audit = ServerModeProperties.AuditProps(file = configured.toString()),
+        ))
+        assertThrows<FileSecurityException>("upload should block case-variant rotated archive") {
+            diskService.validateForUpload(existingCaseArchive.toString())
+        }
+        assertThrows<FileSecurityException>("upload should block case-variant lock file") {
+            diskService.validateForUpload(existingCaseLock.toString())
+        }
+        assertEquals(allowedNeighbour.toRealPath(), diskService.validateForUpload(allowedNeighbour.toString()))
+
+        val archiveZip = tempDir.resolve("case-sensitive.zip")
+        java.nio.file.FileSystems.newFileSystem(
+            java.net.URI.create("jar:${archiveZip.toUri()}"),
+            mapOf("create" to "true"),
+        ).use { zipFs ->
+            val uploads = Files.createDirectories(zipFs.getPath("/uploads"))
+            val zipConfigured = uploads.resolve("audit.jsonl")
+            val caseSibling = Files.writeString(uploads.resolve("Audit.jsonl.1"), "retained audit")
+            val caseLock = Files.writeString(uploads.resolve("AUDIT.JSONL.LOCK"), "")
+            val caseActive = Files.writeString(uploads.resolve("Audit.jsonl"), "active alias")
+            val zipNeighbour = Files.writeString(uploads.resolve("Audit.jsonl.notes.txt"), "safe neighbour")
+            assertTrue(uploads.resolve("a") != uploads.resolve("A"))
+
+            val paths = mockk<PlatformPaths> {
+                every { applicationDataDirectory } returns tempDir.resolve("state")
+                every { resolveApplicationPath(any(), any()) } answers {
+                    val raw = firstArg<String>()
+                    if (raw == "audit.jsonl") zipConfigured else Path.of(raw).toAbsolutePath().normalize()
+                }
+            }
+            val zipService = FileSecurityService(
+                ServerModeProperties(
+                    fileSecurity = ServerModeProperties.FileSecurityProps(allowedRoots = listOf(tempDir.toString())),
+                    audit = ServerModeProperties.AuditProps(file = "audit.jsonl"),
+                ),
+                paths,
+            )
+            assertTrue(zipService.overlapsProtectedAuditArtifact(caseSibling), "Audit.jsonl.1 must be blocked")
+            assertTrue(zipService.overlapsProtectedAuditArtifact(caseLock), "AUDIT.JSONL.LOCK must be blocked")
+            assertTrue(zipService.overlapsProtectedAuditArtifact(caseActive), "Audit.jsonl must be blocked")
+            assertTrue(!zipService.overlapsProtectedAuditArtifact(zipNeighbour), "Unrelated neighbour must stay allowed")
+        }
+    }
+
+    @Test
+    fun `configured audit siblings stay protected when the active file is a symlink`() {
+        val root = Files.createDirectory(tempDir.resolve("uploads"))
+        val current = Files.writeString(root.resolve("current.log"), "live target")
+        val archive = Files.writeString(root.resolve("audit.jsonl.1"), "rotated archive")
+        val lock = Files.writeString(root.resolve("audit.jsonl.lock"), "lock")
+        val unrelatedSibling = Files.writeString(root.resolve("current.log.1"), "not a configured sibling")
+        val notes = Files.writeString(root.resolve("notes.txt"), "notes")
+        val link = root.resolve("audit.jsonl")
+        val created = runCatching { Files.createSymbolicLink(link, current.fileName) }.isSuccess
+        assumeTrue(created, "Symbolic links are unavailable for this test user")
+
+        val service = FileSecurityService(ServerModeProperties(
+            fileSecurity = ServerModeProperties.FileSecurityProps(allowedRoots = listOf(root.toString())),
+            audit = ServerModeProperties.AuditProps(file = link.toString()),
+        ))
+        assertThrows<FileSecurityException>("rotated sibling of the configured name") {
+            service.validateForUpload(archive.toString())
+        }
+        assertThrows<FileSecurityException>("lock sibling of the configured name") {
+            service.validateForUpload(lock.toString())
+        }
+        assertThrows<FileSecurityException>("future rotated sibling of the configured name") {
+            service.validateForDownload(root.resolve("audit.jsonl.2").toString())
+        }
+        service.validateForUpload(notes.toString())
+        service.validateForUpload(unrelatedSibling.toString())
+    }
+
+    @Test
     fun `internal MCP state is private when its parent is allowed for file operations`() {
         val state = Files.createDirectory(tempDir.resolve("state"))
         val paths = mockk<PlatformPaths> {
@@ -264,6 +377,7 @@ class FileSecurityServiceTest {
             "exports/account-scope/job-0.page",
             "send-operations/scope/receipts.jsonl",
             "account-artifact-owners/default.owner",
+            "anti-spam-daily-sends/scope/daily-send-count.json",
             "daemon/api-key",
         )
         for (relativePath in internalFiles) {

@@ -201,12 +201,15 @@ class SendOperationJournal(private val root: Path, private val mapper: ObjectMap
          * Telegram (or a local check) definitely rejected the send before
          * executing it. A local timeout or a full bulkhead qualifies only when
          * it is retryable, i.e. no write of the call was handed to TDLib; after
-         * an earlier write the outcome stays UNKNOWN.
+         * an earlier write the outcome stays UNKNOWN. An [InvalidToolInputException]
+         * qualifies only when explicitly marked as a pre-write refusal before
+         * dispatch.
          */
         fun wasNotExecuted(error: Throwable): Boolean =
             (error is TelegramFloodGateException && error.isRetryable) ||
                 (error is TelegramApiException && error.wasNotExecuted && error.isRetryable) ||
                 (error is TelegramApiException && error.preWriteValidationFailed && !error.priorWriteDispatched) ||
+                (error is InvalidToolInputException && error.preWriteValidationFailed) ||
                 (error is dev.telegrammcp.server.exception.TelegramTimeoutException && !error.requestSent && error.retryable) ||
                 (error is dev.telegrammcp.server.exception.TelegramBusyException && error.retryable)
 

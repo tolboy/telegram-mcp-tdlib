@@ -279,8 +279,9 @@ class SendChatActionTool(
 
     override fun execute(exchange: McpSyncServerExchange, arguments: Map<String, Any>): McpSchema.CallToolResult =
         ToolSupport.execute(TOOL_NAME, arguments, objectMapper, meterRegistry, log, "Failed to send chat action", auditService) {
-            operationGuardService.checkPermission(TOOL_NAME, arguments)
+            operationGuardService.checkPolicy(TOOL_NAME, arguments)
             val chatId = RichSendArguments.chatId(entityResolver, arguments)
+            operationGuardService.checkPermission(TOOL_NAME, arguments + ("chat_id" to chatId))
             val raw = arguments["action"]?.toString()?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: "typing"
             val action = ChatActionType.entries.firstOrNull { it.name.lowercase() == raw }
                 ?: throw InvalidToolInputException("action must be one of ${ACTIONS.joinToString()}")

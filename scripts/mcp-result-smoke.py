@@ -44,7 +44,10 @@ async def check(read, write, version):
         success = await client.call_tool("_manifest", {})
         require(success.isError is False, "Manifest failed")
         data = success.structuredContent["data"]
-        require({t["name"] for t in data["tools"]} == names, "Manifest and tools/list differ")
+        manifest_names = {t["name"] for t in data["tools"]}
+        require(manifest_names == names,
+                f"Manifest and tools/list differ: missing from tools/list: {sorted(manifest_names - names)}, "
+                f"missing from _manifest: {sorted(names - manifest_names)}")
         require(data["toolCount"] == len(tools), "Wrong manifest tool count")
         if version:
             require(data["serverVersion"] == version, "Unexpected server build version")

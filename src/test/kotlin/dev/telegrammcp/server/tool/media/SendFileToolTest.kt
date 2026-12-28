@@ -131,7 +131,7 @@ class SendFileToolTest {
 
     @Test
     fun `blocked by read-only mode`() {
-        every { operationGuardService.checkPermission("send_file", any()) } throws
+        every { operationGuardService.checkPolicy("send_file", any()) } throws
             ReadOnlyModeException("send_file")
 
         val result = tool.executeChecked(

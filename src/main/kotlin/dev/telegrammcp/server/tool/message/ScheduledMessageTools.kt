@@ -1,7 +1,10 @@
 package dev.telegrammcp.server.tool.message
 
 import com.fasterxml.jackson.databind.ObjectMapper
+import dev.telegrammcp.server.client.ScheduleLeadTime
+import dev.telegrammcp.server.client.TelegramAccountContext
 import dev.telegrammcp.server.client.TelegramClientService
+import dev.telegrammcp.server.client.TelegramTime
 import dev.telegrammcp.server.exception.InvalidToolInputException
 import dev.telegrammcp.server.service.AuditService
 import dev.telegrammcp.server.service.EntityResolverService
@@ -16,7 +19,9 @@ import io.micrometer.core.instrument.MeterRegistry
 import io.modelcontextprotocol.server.McpSyncServerExchange
 import io.modelcontextprotocol.spec.McpSchema
 import org.springframework.stereotype.Component
+import java.time.Clock
 import java.time.Instant
+import java.time.InstantSource
 
 @Component
 class ListScheduledMessagesTool(
@@ -54,6 +59,8 @@ class ScheduleMessageTool(
     private val objectMapper: ObjectMapper,
     private val meterRegistry: MeterRegistry,
     private val sendOperations: dev.telegrammcp.server.service.SendOperationService? = null,
+    telegramTime: TelegramTime? = null,
+    accountContext: TelegramAccountContext? = null,
 ) : McpToolHandler {
     companion object {
         const val TOOL_NAME = "schedule_message"
@@ -63,7 +70,7 @@ class ScheduleMessageTool(
           "properties":{
             "chat_id":{"type":["string","integer"],"description":"Chat identifier"},
             "text":{"type":"string","description":"Message text"},
-            "send_at":{"type":["string","integer"],"description":"Future ISO-8601 instant or Unix epoch seconds"},
+            "send_at":{"type":["string","integer"],"description":"ISO-8601 instant or Unix epoch seconds at least ${ScheduleLeadTime.MIN_LEAD_TIME_SECONDS} seconds in the future"},
             "repeat_period_seconds":{"type":"integer","description":"Optional repeat period in seconds; 0 disables repetition"},
             "disable_notification":{"type":"boolean","description":"Send without notification"},
             "parse_mode":{"type":"string","enum":["plain","html","markdown"]}
@@ -73,6 +80,9 @@ class ScheduleMessageTool(
         """
     }
     private val log = StructuredLogger.forClass<ScheduleMessageTool>()
+
+    @Volatile
+    internal var clock: InstantSource = ScheduledMessageInputs.telegramClock(telegramTime, accountContext)
 
     override fun definition(): McpSchema.Tool = ToolSupport.definition(TOOL_NAME, "Schedule a Telegram text message for a future time", INPUT_SCHEMA, objectMapper)
 
@@ -87,17 +97,25 @@ class ScheduleMessageTool(
             val repeatPeriod = ScheduledMessageInputs.repeatPeriod(arguments)
             val silent = ScheduledMessageInputs.optionalBoolean(arguments, "disable_notification")
             val parseMode = ToolInputParsers.parseMode(arguments)
-            dev.telegrammcp.server.tool.RecoverableSend.execute(sendOperations, operationGuardService, TOOL_NAME,
-                arguments, chatId, listOf(text, sendAt, repeatPeriod, silent, parseMode.name), scheduled = true) {
+            dev.telegrammcp.server.tool.RecoverableSend.execute(
+                sendOperations, operationGuardService, TOOL_NAME,
+                arguments, chatId, listOf(text, sendAt, repeatPeriod, silent, parseMode.name),
+                scheduled = true,
                 // Replay remains possible after the originally requested time has passed.
-                ScheduledMessageInputs.futureEpochSeconds(arguments, "send_at")
+                // New sends validate the minimum lead time before charging, then again inside
+                // the send so a quota wait cannot turn the schedule into an immediate send.
+                validateBeforeCharge = { ScheduleLeadTime.requireLeadTime(sendAt, "send_at", clock) },
+            ) {
+                val dispatchAt = ScheduleLeadTime.requireLeadTime(
+                    sendAt, "send_at", clock, preWriteValidationFailed = true,
+                )
                 telegramClient.scheduleMessage(
-                chatId = chatId,
-                text = text,
-                sendAtEpochSeconds = sendAt,
-                repeatPeriodSeconds = repeatPeriod,
-                disableNotification = silent,
-                parseMode = parseMode,
+                    chatId = chatId,
+                    text = text,
+                    sendAtEpochSeconds = dispatchAt,
+                    repeatPeriodSeconds = repeatPeriod,
+                    disableNotification = silent,
+                    parseMode = parseMode,
                 )
             }
         }
@@ -112,28 +130,34 @@ class RescheduleMessageTool(
     private val auditService: AuditService,
     private val objectMapper: ObjectMapper,
     private val meterRegistry: MeterRegistry,
+    telegramTime: TelegramTime? = null,
+    accountContext: TelegramAccountContext? = null,
 ) : McpToolHandler {
     companion object {
         const val TOOL_NAME = "reschedule_message"
         private const val INPUT_SCHEMA = """
-        {"type":"object","properties":{"chat_id":{"type":["string","integer"]},"message_id":{"type":["string","integer"]},"send_at":{"type":["string","integer"]},"repeat_period_seconds":{"type":"integer"}},"required":["chat_id","message_id","send_at"]}
+        {"type":"object","properties":{"chat_id":{"type":["string","integer"]},"message_id":{"type":["string","integer"]},"send_at":{"type":["string","integer"],"description":"ISO-8601 instant or Unix epoch seconds at least ${ScheduleLeadTime.MIN_LEAD_TIME_SECONDS} seconds in the future"},"repeat_period_seconds":{"type":"integer"}},"required":["chat_id","message_id","send_at"]}
         """
     }
     private val log = StructuredLogger.forClass<RescheduleMessageTool>()
+
+    @Volatile
+    internal var clock: InstantSource = ScheduledMessageInputs.telegramClock(telegramTime, accountContext)
 
     override fun definition(): McpSchema.Tool = ToolSupport.definition(TOOL_NAME, "Change the send time of a scheduled Telegram message", INPUT_SCHEMA, objectMapper)
 
     override fun execute(exchange: McpSyncServerExchange, arguments: Map<String, Any>): McpSchema.CallToolResult =
         ToolSupport.execute(TOOL_NAME, arguments, objectMapper, meterRegistry, log, "Failed to reschedule message", auditService) {
-            operationGuardService.checkPermission(TOOL_NAME, arguments)
+            operationGuardService.checkPolicy(TOOL_NAME, arguments)
             val chatId = ScheduledMessageInputs.resolveChat(arguments, entityResolver, guardrailService)
             val messageId = ScheduledMessageInputs.requiredPositiveLong(arguments, "message_id")
-            val scheduled = telegramClient.rescheduleMessage(
-                chatId,
-                messageId,
-                ScheduledMessageInputs.futureEpochSeconds(arguments, "send_at"),
-                ScheduledMessageInputs.repeatPeriod(arguments),
-            )
+            val sendAt = ScheduledMessageInputs.futureEpochSeconds(arguments, "send_at", clock = clock)
+            val repeatPeriod = ScheduledMessageInputs.repeatPeriod(arguments)
+            operationGuardService.checkPermission(TOOL_NAME, arguments + ("chat_id" to chatId))
+            // The check above can wait out the requested lead time. Refuse before TDLib,
+            // which would otherwise send the message immediately. Quota stays consumed.
+            val dispatchAt = ScheduleLeadTime.requireLeadTime(sendAt, "send_at", clock)
+            val scheduled = telegramClient.rescheduleMessage(chatId, messageId, dispatchAt, repeatPeriod)
             mapOf(
                 "chat_id" to chatId,
                 "message_id" to scheduled.message.messageId,
@@ -175,14 +199,23 @@ class CancelScheduledMessageTool(
         }
 }
 
-private object ScheduledMessageInputs {
+internal object ScheduledMessageInputs {
+    /** The clock for the lead time, see [TelegramTime], of the account selected for the current tool call. */
+    fun telegramClock(telegramTime: TelegramTime?, accountContext: TelegramAccountContext?): InstantSource =
+        if (telegramTime == null || accountContext == null) Clock.systemUTC() else telegramTime.source(accountContext::currentAccount)
+
     fun resolveChat(arguments: Map<String, Any>, resolver: EntityResolverService, guardrails: GuardrailService): Long {
         val chatId = resolver.resolve(arguments["chat_id"] ?: throw InvalidToolInputException("chat_id is required"))
         guardrails.validateChatAccess(chatId)
         return chatId
     }
 
-    fun futureEpochSeconds(arguments: Map<String, Any>, name: String, requireFuture: Boolean = true): Int {
+    fun futureEpochSeconds(
+        arguments: Map<String, Any>,
+        name: String,
+        requireFuture: Boolean = true,
+        clock: InstantSource = Clock.systemUTC(),
+    ): Int {
         val raw = arguments[name] ?: throw InvalidToolInputException("$name is required")
         val seconds = when (raw) {
             is String -> raw.trim().toLongOrNull() ?: runCatching { Instant.parse(raw.trim()).epochSecond }
@@ -190,7 +223,7 @@ private object ScheduledMessageInputs {
             else -> ToolNumbers.long(raw, name)
         }
         if (seconds !in 1..Int.MAX_VALUE.toLong()) throw InvalidToolInputException("$name must be within TDLib's supported epoch range")
-        if (requireFuture && seconds <= Instant.now().epochSecond) throw InvalidToolInputException("$name must be in the future")
+        if (requireFuture) ScheduleLeadTime.requireLeadTime(seconds.toInt(), name, clock)
         return seconds.toInt()
     }
 

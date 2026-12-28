@@ -22,6 +22,10 @@ internal object McpRoutingHeaderPolicy {
     const val NAME_HEADER = "Mcp-Name"
     const val MAX_BODY_BYTES = 1_048_576
     const val ERROR_CODE = -32020
+    const val TOO_LARGE_MESSAGE = "Request body exceeds 1 MiB"
+    val TOO_LARGE_BYTES: ByteArray =
+        """{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"$TOO_LARGE_MESSAGE"}}"""
+            .toByteArray(Charsets.UTF_8)
 
     fun evaluate(methodHeader: String?, nameHeader: String?, body: ByteArray, mapper: ObjectMapper): ByteArray? {
         val root = runCatching { mapper.readTree(body) }.getOrNull()
@@ -95,12 +99,12 @@ internal class McpRoutingHeaderFilter : OncePerRequestFilter() {
             return
         }
         if (request.contentLengthLong > McpRoutingHeaderPolicy.MAX_BODY_BYTES) {
-            reject(response, tooLarge(mapper))
+            reject(response, McpRoutingHeaderPolicy.TOO_LARGE_BYTES, HttpServletResponse.SC_REQUEST_ENTITY_TOO_LARGE)
             return
         }
         val body = request.inputStream.readNBytes(McpRoutingHeaderPolicy.MAX_BODY_BYTES + 1)
         if (body.size > McpRoutingHeaderPolicy.MAX_BODY_BYTES) {
-            reject(response, tooLarge(mapper))
+            reject(response, McpRoutingHeaderPolicy.TOO_LARGE_BYTES, HttpServletResponse.SC_REQUEST_ENTITY_TOO_LARGE)
             return
         }
         val failure = McpRoutingHeaderPolicy.evaluate(methodHeader, nameHeader, body, mapper)
@@ -111,22 +115,12 @@ internal class McpRoutingHeaderFilter : OncePerRequestFilter() {
         filterChain.doFilter(CachedBodyRequest(request, body), response)
     }
 
-    private fun reject(response: HttpServletResponse, body: ByteArray) {
-        response.status = HttpServletResponse.SC_BAD_REQUEST
+    private fun reject(response: HttpServletResponse, body: ByteArray, status: Int = HttpServletResponse.SC_BAD_REQUEST) {
+        response.status = status
         response.contentType = "application/json"
         response.characterEncoding = "UTF-8"
         response.setContentLength(body.size)
         response.outputStream.write(body)
-    }
-
-    private fun tooLarge(mapper: ObjectMapper): ByteArray {
-        val body = mapper.createObjectNode()
-        body.put("jsonrpc", "2.0")
-        body.putNull("id")
-        body.putObject("error")
-            .put("code", McpRoutingHeaderPolicy.ERROR_CODE)
-            .put("message", "Header mismatch: request body is too large to compare with MCP routing headers")
-        return mapper.writeValueAsBytes(body)
     }
 }
 

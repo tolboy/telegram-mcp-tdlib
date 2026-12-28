@@ -2,6 +2,7 @@ package dev.telegrammcp.server.client
 
 import dev.telegrammcp.server.config.ResilienceConfig
 import dev.telegrammcp.server.config.TdLibProperties
+import dev.telegrammcp.server.exception.InvalidToolInputException
 import dev.telegrammcp.server.exception.SendOutcomeUnknownException
 import dev.telegrammcp.server.exception.TelegramBusyException
 import io.github.resilience4j.circuitbreaker.CircuitBreaker
@@ -79,6 +80,32 @@ class TdLibRequestExecutorTest {
         callback.get().onResult(Result.of(TdApi.Message().apply { chatId = 42; id = 100 }))
         assertEquals(listOf(100L), observed.get())
         assertEquals(1, bulkhead.metrics.availableConcurrentCalls)
+    }
+
+    @Test
+    fun `an expired schedule is not dispatched and counts as not executed even after another write`() {
+        val sent = mutableListOf<TdApi.Function<*>>()
+        every { client.send(any<TdApi.Function<TdApi.Object>>(), any<GenericResultHandler<TdApi.Object>>()) } answers {
+            sent += firstArg<TdApi.Function<*>>()
+            secondArg<GenericResultHandler<TdApi.Object>>().onResult(Result.of(TdApi.Ok()))
+        }
+        fun reschedule(leadSeconds: Long) = requests.withResilience("editMessageSchedulingState") {
+            val sendDate = (System.currentTimeMillis() / 1_000 + leadSeconds).toInt()
+            requests.send<TdApi.Ok>(
+                TdApi.EditMessageSchedulingState(42, 7, TdApi.MessageSchedulingStateSendAtDate(sendDate, 0)),
+            )
+        }
+
+        ToolCallDeadline.run {
+            assertTrue(assertFailsWith<InvalidToolInputException> { reschedule(19) }.preWriteValidationFailed)
+            assertEquals(0, sent.size)
+            requests.withResilience("createPrivateChat") { requests.send<TdApi.Ok>(TdApi.CreatePrivateChat(42, true)) }
+            assertTrue(ToolCallDeadline.writeDispatched())
+            assertTrue(assertFailsWith<InvalidToolInputException> { reschedule(19) }.preWriteValidationFailed)
+            assertEquals(1, sent.size)
+            reschedule(600)
+            assertEquals(2, sent.size)
+        }
     }
 
     @Test

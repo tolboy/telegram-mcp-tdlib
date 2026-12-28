@@ -2,6 +2,7 @@ package dev.telegrammcp.server.service
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import dev.telegrammcp.server.client.TelegramAccountContext
+import dev.telegrammcp.server.client.ToolCallDeadline
 import dev.telegrammcp.server.config.ServerModeProperties
 import dev.telegrammcp.server.exception.AccountAccessDeniedException
 import dev.telegrammcp.server.exception.AntiSpamException
@@ -21,17 +22,30 @@ import io.micrometer.core.instrument.MeterRegistry
 import io.modelcontextprotocol.spec.McpSchema
 import org.slf4j.MDC
 import org.springframework.stereotype.Service
+import java.io.IOException
+import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.nio.channels.FileLock
+import java.nio.channels.OverlappingFileLockException
 import java.nio.charset.StandardCharsets
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.PosixFileAttributeView
 import java.nio.file.attribute.PosixFilePermission
 import java.nio.file.attribute.PosixFilePermissions
+import java.time.Clock
 import java.time.Instant
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedDeque
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 
 /**
  * Audit logging service for all MCP tool invocations.
@@ -65,14 +79,134 @@ class AuditService(
     private val auditFile: Path? = props.audit.file.trim()
         .takeIf { it.isNotEmpty() }
         ?.let { platformPaths.resolveApplicationPath(it, "server-mode.audit.file").toAbsolutePath().normalize() }
-    private val fileWriteLock = Any()
     private val invocationScope = ThreadLocal<InvocationScope?>()
+
+    /** Hook for symlink-refusal tests on platforms without unprivileged symlink creation. */
+    internal var isSymbolicLinkCheck: (Path) -> Boolean = Files::isSymbolicLink
+
+    /** Clock source for audit entry timestamps; overridable in deterministic boundary tests. */
+    internal var clock: Clock = Clock.systemUTC()
+
+    /** Bounded wait for `<file>.lock` before falling back; overridable in tests. */
+    internal var crossProcessLockTimeoutNanos: Long = CROSS_PROCESS_LOCK_TIMEOUT_NANOS
+
+    /**
+     * Best-effort owner-only restriction on POSIX; Windows ACLs are left alone. A failure
+     * is logged and counted; it does not drop the audit record. Tests replace this
+     * to simulate a chmod the process cannot do.
+     */
+    internal var ownerOnlyRestriction: (Path) -> Unit = { path -> restrictToOwner(path) }
+
+    /** Opens the active audit channel for append; overridable in tests to inject I/O races. */
+    internal var openAppendChannel: (Path) -> FileChannel = { path ->
+        FileChannel.open(
+            path,
+            StandardOpenOption.WRITE,
+            StandardOpenOption.APPEND,
+            LinkOption.NOFOLLOW_LINKS,
+        )
+    }
 
     companion object {
         private const val MAX_ENTRIES = 1000
         private const val MAX_ERROR_LENGTH = 2_048
         private const val REDACTED = "***REDACTED***"
+        private const val CROSS_PROCESS_LOCK_TIMEOUT_NANOS = 5_000_000_000L
+        internal const val ROTATION_FAILURE_METRIC = "mcp.audit.rotation_failures"
+        internal const val PERMISSION_FAILURE_METRIC = "mcp.audit.permission_failures"
+        internal const val DURABLE_WRITE_FAILURE_METRIC = "mcp.audit.durable_write_failures"
+        private val OWNER_READ_WRITE = setOf(
+            PosixFilePermission.OWNER_READ,
+            PosixFilePermission.OWNER_WRITE,
+        )
         private val SENSITIVE_KEY_TOKENS = listOf("password", "secret", "token", "api_key", "apikey", "phone")
+
+        private class LocalAuditLock(val lock: ReentrantLock = ReentrantLock(), var refs: Int = 0)
+        private val localAuditLocks = ConcurrentHashMap<Path, LocalAuditLock>()
+
+        internal fun activeLocalLockCount(): Int = localAuditLocks.size
+
+        internal fun auditLockFile(target: Path): Path =
+            target.resolveSibling("${target.fileName}.lock")
+
+        internal fun rotatedFile(target: Path, index: Int): Path {
+            require(index >= 1) { "Rotation index must be >= 1" }
+            return target.resolveSibling("${target.fileName}.$index")
+        }
+
+        internal fun parseRotationIndex(baseName: String, candidateName: String): Int? {
+            val prefix = "$baseName."
+            if (!candidateName.startsWith(prefix)) return null
+            val suffix = candidateName.substring(prefix.length)
+            if (suffix.isEmpty() || suffix[0] !in '1'..'9' || !suffix.all { it in '0'..'9' }) return null
+            return suffix.toIntOrNull()
+        }
+
+        private fun <T> withLocalAuditLock(target: Path, action: () -> T): T {
+            val key = target.toAbsolutePath().normalize()
+            val entry = checkNotNull(localAuditLocks.compute(key) { _, existing ->
+                (existing ?: LocalAuditLock()).apply { refs++ }
+            })
+            entry.lock.lock()
+            return try {
+                action()
+            } finally {
+                unlockLocalAudit(key, entry)
+            }
+        }
+
+        /**
+         * One deadline covers the in-process queue and the later file-lock wait.
+         * Returns false when the deadline expires before the in-process lock is acquired.
+         */
+        private fun withLocalAuditLockUntil(target: Path, deadlineNanos: Long, action: () -> Unit): Boolean {
+            val key = target.toAbsolutePath().normalize()
+            val entry = checkNotNull(localAuditLocks.compute(key) { _, existing ->
+                (existing ?: LocalAuditLock()).apply { refs++ }
+            })
+            if (!tryLockUntil(entry.lock, deadlineNanos)) {
+                releaseLocalAuditRef(key, entry)
+                return false
+            }
+            try {
+                action()
+                return true
+            } finally {
+                unlockLocalAudit(key, entry)
+            }
+        }
+
+        private fun tryLockUntil(lock: ReentrantLock, deadlineNanos: Long): Boolean {
+            while (true) {
+                if (lock.tryLock()) return true
+                val remaining = deadlineNanos - System.nanoTime()
+                if (remaining <= 0L) return false
+                try {
+                    if (lock.tryLock(minOf(remaining, 50_000_000L), TimeUnit.NANOSECONDS)) return true
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return false
+                }
+            }
+        }
+
+        private fun unlockLocalAudit(key: Path, entry: LocalAuditLock) {
+            try {
+                entry.lock.unlock()
+            } finally {
+                releaseLocalAuditRef(key, entry)
+            }
+        }
+
+        private fun releaseLocalAuditRef(key: Path, entry: LocalAuditLock) {
+            localAuditLocks.computeIfPresent(key) { _, current ->
+                if (current !== entry) current
+                else {
+                    current.refs--
+                    if (current.refs == 0) null else current
+                }
+            }
+        }
 
         /** Maps tool names to audit categories. */
         private val TOOL_CATEGORIES = mapOf(
@@ -307,7 +441,7 @@ class AuditService(
         val sanitizedError = sanitizeError(error, outcome, arguments, verbose = props.audit.logArguments && !privatePayload)
 
         val entry = AuditEntry(
-            timestamp = Instant.now(),
+            timestamp = clock.instant(),
             toolName = toolName,
             category = category,
             arguments = sanitizedArgs,
@@ -489,54 +623,344 @@ class AuditService(
     private fun appendDurableEntry(entry: AuditEntry) {
         val target = auditFile ?: return
         runCatching {
-            target.parent?.let { Files.createDirectories(it) }
-            prepareAuditFile(target)
-            val bytes = StandardCharsets.UTF_8.encode(
-                objectMapper.writeValueAsString(entry) + System.lineSeparator(),
-            )
-            synchronized(fileWriteLock) {
-                FileChannel.open(
-                    target,
-                    StandardOpenOption.WRITE,
-                    StandardOpenOption.APPEND,
-                    LinkOption.NOFOLLOW_LINKS,
-                ).use { channel ->
-                    while (bytes.hasRemaining()) channel.write(bytes)
-                    channel.force(false)
+            val payload = (objectMapper.writeValueAsString(entry) + System.lineSeparator())
+                .toByteArray(StandardCharsets.UTF_8)
+            if (props.audit.maxFileSizeBytes == 0L) {
+                // Rotation off: unbounded append, no lock file, no wait budget.
+                withLocalAuditLock(target) {
+                    target.parent?.let { Files.createDirectories(it) }
+                    prepareAuditFile(target)
+                    appendBytes(target, payload)
+                }
+            } else {
+                val deadline = lockWaitDeadline()
+                val acquired = withLocalAuditLockUntil(target, deadline) {
+                    target.parent?.let { Files.createDirectories(it) }
+                    appendWithRotation(target, payload, deadline)
+                }
+                if (!acquired) {
+                    val interrupted = Thread.interrupted()
+                    try {
+                        target.parent?.let { Files.createDirectories(it) }
+                        recordRotationFailure(
+                            target,
+                            IOException("Timed out waiting for the in-process durable audit log lock"),
+                        )
+                        appendWithoutLock(target, payload)
+                    } finally {
+                        if (interrupted) Thread.currentThread().interrupt()
+                    }
                 }
             }
         }.onFailure { error ->
-            meterRegistry.counter("mcp.audit.durable_write_failures").increment()
+            meterRegistry.counter(DURABLE_WRITE_FAILURE_METRIC).increment()
             log.error("Unable to append durable audit entry to '{}': {}", target, error.message)
         }
     }
 
-    private fun prepareAuditFile(target: Path) {
-        synchronized(fileWriteLock) {
-            if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+    /** Shared by the in-process queue and the file lock, and capped by the open tool deadline. */
+    private fun lockWaitDeadline(): Long {
+        val now = System.nanoTime()
+        val budget = crossProcessLockTimeoutNanos.coerceAtLeast(0L)
+        val budgetDeadline = saturatingAdd(now, budget)
+        val toolRemaining = ToolCallDeadline.remainingNanos() ?: return budgetDeadline
+        if (toolRemaining <= 0L) return now
+        return minOf(budgetDeadline, saturatingAdd(now, toolRemaining))
+    }
+
+    private fun saturatingAdd(start: Long, delta: Long): Long = try {
+        Math.addExact(start, delta)
+    } catch (_: ArithmeticException) {
+        if (delta < 0) Long.MIN_VALUE else Long.MAX_VALUE
+    }
+
+    /**
+     * Coordinates size-based rotation across threads and local processes using
+     * a sibling `<file>.lock` file. The active log channel is opened inside the
+     * lock and closed before releasing it, so Windows renames do not collide
+     * with another server process's open handle and POSIX writers always reopen
+     * the post-rotation inode.
+     *
+     * If rotation or lock acquisition fails (for example, a lock wait timeout
+     * or interruption, an unreadable or symlink lock/rotation target, or an
+     * external non-server Windows reader holding a handle without delete-sharing),
+     * the failure is logged and counted in [ROTATION_FAILURE_METRIC], and this
+     * method attempts an unlocked fallback append to the active log so a busy
+     * or broken lock does not stall or fail the tool call.
+     *
+     * Known limits of the unlocked fallback:
+     * - No append truncates. A partial line left by a failed write stays in place.
+     *   When the file tail is readable and does not end with a newline, the next
+     *   record starts on a new line without rewriting bytes already stored.
+     * - If the fallback append itself fails (for example, disk full or the
+     *   active log is unwritable), the durable JSONL copy is dropped and
+     *   counted in [DURABLE_WRITE_FAILURE_METRIC]. Structured logs, metrics, and
+     *   the in-memory ring still retain the entry, and the tool call never fails.
+     * - With rotation enabled and the lock unavailable, an unlocked append written
+     *   while another process rotates twice can land on an unlinked inode and be
+     *   lost. Structured logs, metrics, and the in-memory ring still retain the
+     *   entry, and the tool call never fails.
+     * - Normal single-record `APPEND` writes do not split mid-line on a local
+     *   filesystem unless a partial write occurs.
+     * - The in-process lock and the file lock share one wait budget, also capped
+     *   by the remaining tool deadline. Queued calls do not each start a fresh wait.
+     * - On POSIX, owner-only permissions are attempted. When they cannot be applied,
+     *   the failure is logged and counted in [PERMISSION_FAILURE_METRIC] and the
+     *   record is still written. Windows ACLs are never changed: new files inherit
+     *   from the directory and rotated files keep the ACL they had.
+     * - Rotation operates on the exact configured `<file>.<N>` paths, and pruning
+     *   beyond a lowered `maxFiles` deletes only exact case-sensitive names (so a
+     *   differently cased archive beyond a lowered `maxFiles` after a rename such
+     *   as `Audit.jsonl` to `audit.jsonl` on Windows is left untouched).
+     */
+    private fun appendWithRotation(target: Path, payload: ByteArray, deadlineNanos: Long) {
+        require(!isSymbolicLinkCheck(target)) {
+            "Audit file must not be a symbolic link"
+        }
+        val lockFile = auditLockFile(target)
+        val lockChannel = try {
+            prepareLockFile(lockFile)
+            FileChannel.open(lockFile, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)
+        } catch (error: Exception) {
+            recordRotationFailure(target, error)
+            appendWithoutLock(target, payload)
+            return
+        }
+        lockChannel.use { channel ->
+            val fileLock = try {
+                acquireCrossProcessLock(channel, deadlineNanos)
+            } catch (interrupted: InterruptedException) {
+                recordRotationFailure(target, IOException("Interrupted waiting for durable audit log lock", interrupted))
+                // Restore the interrupt flag after the fallback channel write so NIO does not
+                // abort the fallback with ClosedByInterruptException.
                 try {
-                    val ownerOnly = PosixFilePermissions.asFileAttribute(
-                        setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
-                    )
-                    runCatching { Files.createFile(target, ownerOnly) }
-                        .recoverCatching { Files.createFile(target) }
-                        .getOrThrow()
-                } catch (_: FileAlreadyExistsException) {
-                    // Another process created the configured append target.
+                    appendWithoutLock(target, payload)
+                } finally {
+                    Thread.currentThread().interrupt()
                 }
+                return
+            } catch (error: Exception) {
+                recordRotationFailure(target, error)
+                appendWithoutLock(target, payload)
+                return
             }
-            require(!Files.isSymbolicLink(target)) {
-                "Audit file must not be a symbolic link"
+            fileLock.use {
+                prepareAuditFile(target)
+                val currentSize = Files.size(target)
+                if (shouldRotate(currentSize, payload.size.toLong())) {
+                    runCatching { rotateAuditFiles(target) }
+                        .onFailure { error -> recordRotationFailure(target, error) }
+                    prepareAuditFile(target)
+                }
+                appendBytes(target, payload)
             }
-            require(Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
-                "Audit file must be a regular file"
+        }
+    }
+
+    private fun appendWithoutLock(target: Path, payload: ByteArray) {
+        try {
+            prepareAuditFile(target)
+            appendBytes(target, payload)
+        } catch (_: NoSuchFileException) {
+            // The active path disappeared during preparation or open, including a
+            // rename between the exists check and the regular-file check. Recreate
+            // once. A symlink or non-regular file still fails closed.
+            prepareAuditFile(target)
+            appendBytes(target, payload)
+        }
+    }
+
+    internal fun shouldRotate(currentSize: Long, recordBytes: Long): Boolean {
+        val limit = props.audit.maxFileSizeBytes
+        if (limit <= 0L || currentSize <= 0L) return false
+        return currentSize > limit || recordBytes > limit - currentSize
+    }
+
+    private fun rotateAuditFiles(target: Path) {
+        val maxFiles = props.audit.maxFiles
+        val parent = requireNotNull(target.parent) { "Audit file has no parent directory: $target" }
+        val baseName = target.fileName.toString()
+
+        require(!isSymbolicLinkCheck(target)) { "Audit file must not be a symbolic link" }
+        require(Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) { "Audit file must be a regular file" }
+
+        val exactRotated = findExactRotatedFiles(parent, baseName)
+        for ((_, path) in exactRotated) {
+            validateRotationTarget(path)
+        }
+        val firstFreeBeforePrune = (1..maxFiles).firstOrNull { !slotOccupied(target, it) }
+        for (index in 1..(firstFreeBeforePrune ?: maxFiles)) {
+            validateRotationTarget(rotatedFile(target, index))
+        }
+
+        // Drop the oldest in-window archive, and exact-named archives beyond it, only
+        // when every retained slot is occupied. A hole means a previous shift already
+        // moved keepers up, so archives above that hole stay where they are.
+        if (firstFreeBeforePrune == null) {
+            Files.deleteIfExists(rotatedFile(target, maxFiles))
+            for ((index, path) in exactRotated) {
+                if (index > maxFiles) Files.deleteIfExists(path)
             }
-            runCatching {
-                Files.setPosixFilePermissions(
-                    target,
-                    setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
-                )
+        }
+
+        val firstFree = (1..maxFiles).firstOrNull { !slotOccupied(target, it) }
+        if (firstFree != null) {
+            for (index in firstFree downTo 1) {
+                if (slotOccupied(target, index)) continue
+                val source = if (index == 1) target else rotatedFile(target, index - 1)
+                if (!Files.exists(source, LinkOption.NOFOLLOW_LINKS)) continue
+                val destination = rotatedFile(target, index)
+                moveWithoutReplace(source, destination)
+                applyOwnerOnlyPermissions(destination)
             }
+        }
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS) && slotOccupied(target, 1)) {
+            throw IOException("Audit rotation could not move the active file without replacing an archive")
+        }
+    }
+
+    private fun slotOccupied(target: Path, index: Int): Boolean =
+        Files.exists(rotatedFile(target, index), LinkOption.NOFOLLOW_LINKS)
+
+    private fun findExactRotatedFiles(parent: Path, baseName: String): List<Pair<Int, Path>> {
+        val matches = mutableListOf<Pair<Int, Path>>()
+        Files.list(parent).use { entries ->
+            entries.forEach { path ->
+                val name = path.fileName?.toString() ?: return@forEach
+                val index = parseRotationIndex(baseName, name) ?: return@forEach
+                matches += index to path
+            }
+        }
+        return matches.sortedByDescending { it.first }
+    }
+
+    private fun validateRotationTarget(candidate: Path) {
+        require(!isSymbolicLinkCheck(candidate)) {
+            "Audit rotation target must not be a symbolic link: $candidate"
+        }
+        if (Files.exists(candidate, LinkOption.NOFOLLOW_LINKS)) {
+            require(Files.isRegularFile(candidate, LinkOption.NOFOLLOW_LINKS)) {
+                "Audit rotation target must be a regular file: $candidate"
+            }
+        }
+    }
+
+    private fun moveWithoutReplace(source: Path, destination: Path) {
+        if (Files.exists(destination, LinkOption.NOFOLLOW_LINKS)) {
+            throw IOException("Refusing to replace existing audit archive $destination")
+        }
+        try {
+            Files.move(source, destination, StandardCopyOption.ATOMIC_MOVE)
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(source, destination)
+        }
+    }
+
+    private fun acquireCrossProcessLock(channel: FileChannel, deadlineNanos: Long): FileLock {
+        while (true) {
+            val acquired = try {
+                channel.tryLock()
+            } catch (_: OverlappingFileLockException) {
+                null
+            }
+            if (acquired != null) return acquired
+            val remainingNanos = deadlineNanos - System.nanoTime()
+            if (remainingNanos <= 0L) {
+                throw IOException("Timed out waiting for durable audit log lock")
+            }
+            Thread.sleep(minOf(5L, (remainingNanos + 999_999L) / 1_000_000L))
+        }
+    }
+
+    private fun recordRotationFailure(target: Path, error: Throwable) {
+        meterRegistry.counter(ROTATION_FAILURE_METRIC).increment()
+        log.error(
+            "Unable to rotate durable audit file '{}'; continuing to append to current file: {}",
+            target,
+            error.message,
+        )
+    }
+
+    private fun appendBytes(target: Path, payload: ByteArray) {
+        val bytes = if (endsWithNewline(target)) payload else byteArrayOf('\n'.code.toByte()) + payload
+        openAppendChannel(target).use { channel ->
+            val buffer = ByteBuffer.wrap(bytes)
+            while (buffer.hasRemaining()) {
+                val count = channel.write(buffer)
+                if (count <= 0) throw IOException("Audit file channel made no write progress")
+            }
+            channel.force(false)
+        }
+    }
+
+    private fun endsWithNewline(target: Path): Boolean = try {
+        val size = Files.size(target)
+        if (size <= 0L) true
+        else FileChannel.open(target, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS).use { channel ->
+            val buf = ByteBuffer.allocate(1)
+            channel.read(buf, size - 1) == 1 && buf.get(0) == '\n'.code.toByte()
+        }
+    } catch (_: IOException) {
+        true
+    }
+
+    private fun prepareAuditFile(target: Path) {
+        prepareRegularOwnerOnlyFile(target, "Audit file")
+    }
+
+    private fun prepareLockFile(lockFile: Path) {
+        prepareRegularOwnerOnlyFile(lockFile, "Audit lock file")
+    }
+
+    private fun prepareRegularOwnerOnlyFile(path: Path, label: String) {
+        require(!isSymbolicLinkCheck(path)) {
+            "$label must not be a symbolic link"
+        }
+        if (readNoFollow(path) == null) {
+            try {
+                val ownerOnly = PosixFilePermissions.asFileAttribute(OWNER_READ_WRITE)
+                runCatching { Files.createFile(path, ownerOnly) }
+                    .recoverCatching { Files.createFile(path) }
+                    .getOrThrow()
+            } catch (_: FileAlreadyExistsException) {
+                // Another process created the file concurrently.
+            }
+        }
+        require(!isSymbolicLinkCheck(path)) {
+            "$label must not be a symbolic link"
+        }
+        val attrs = readNoFollow(path) ?: throw NoSuchFileException(path.toString())
+        require(!attrs.isSymbolicLink) { "$label must not be a symbolic link" }
+        require(attrs.isRegularFile) { "$label must be a regular file" }
+        applyOwnerOnlyPermissions(path)
+    }
+
+    private fun readNoFollow(path: Path): BasicFileAttributes? = try {
+        Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+    } catch (_: NoSuchFileException) {
+        null
+    }
+
+    private fun applyOwnerOnlyPermissions(path: Path) {
+        val failure = runCatching { ownerOnlyRestriction(path) }.exceptionOrNull() ?: return
+        meterRegistry.counter(PERMISSION_FAILURE_METRIC).increment()
+        log.error(
+            "Unable to restrict audit file '{}' to its owner; continuing: {}",
+            path,
+            failure.message,
+        )
+    }
+
+    /**
+     * POSIX only. A Windows ACL is not rewritten: the file owner can be
+     * `BUILTIN\Administrators` rather than the server account, so an owner-only ACL
+     * can remove the server's own access along with that of SYSTEM and backup tools.
+     */
+    private fun restrictToOwner(path: Path) {
+        val posix = Files.getFileAttributeView(path, PosixFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+            ?: return
+        if (posix.readAttributes().permissions() != OWNER_READ_WRITE) {
+            posix.setPermissions(OWNER_READ_WRITE)
         }
     }
 

@@ -4,6 +4,7 @@ import dev.telegrammcp.server.client.TelegramAccountContext
 import dev.telegrammcp.server.client.TelegramAccountRegistry
 import dev.telegrammcp.server.client.TelegramClientService
 import dev.telegrammcp.server.exception.EntityNotFoundException
+import dev.telegrammcp.server.exception.InvalidToolInputException
 import dev.telegrammcp.server.exception.TelegramApiException
 import dev.telegrammcp.server.exception.TelegramFloodGateException
 import dev.telegrammcp.server.exception.TelegramTimeoutException
@@ -17,6 +18,7 @@ import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertSame
 
 class EntityResolverServiceTest {
@@ -125,6 +127,14 @@ class EntityResolverServiceTest {
         // Failures must not populate the cache.
         every { telegramClient.resolveUsername(any()) } returns 123L
         assertEquals(123L, service.resolve("@test_user"))
+    }
+
+    @Test
+    fun `a malformed identifier is rejected without repeating it`() {
+        val phone = assertThrows<InvalidToolInputException> { service.resolve("+1555bad9876543") }
+        assertFalse(phone.message.contains("9876543"))
+        val alias = assertThrows<InvalidToolInputException> { service.resolve("not-a-chat") }
+        assertFalse(alias.message.contains("not-a-chat"))
     }
 
     @Test

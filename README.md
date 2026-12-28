@@ -158,8 +158,10 @@ docker run --rm -p 127.0.0.1:8080:8080 \
   ghcr.io/tolboy/telegram-mcp-tdlib:latest
 ```
 
-The named volumes keep the Telegram session between runs. The login itself has to
-happen inside the container's network namespace; see
+The named volumes keep the Telegram session between runs. Because this command sets
+the API credentials, the server refuses interactive `/auth` login. Sign in before the
+first start: run the image with `auth --account default --no-browser` in a terminal
+(`docker run -it`) and the same volumes; see
 [interactive authentication](docs/INTERACTIVE_AUTH.md).
 
 All guides are listed in the [documentation index](docs/README.md). See [CLI and STDIO](docs/CLI_AND_STDIO.md), [interactive authentication](docs/INTERACTIVE_AUTH.md), and [client compatibility](docs/MCP_CLIENT_COMPATIBILITY.md) for exact platform/client variants.
@@ -529,11 +531,20 @@ Docker, mount the secret file into the container and set the container path.
 | `MCP_ALLOWED_ORIGINS` | No | (loopback only) | Extra browser `Origin` values for `/mcp`. A missing Origin is allowed. Any other present Origin gets HTTP 403 |
 | `MCP_ALLOWED_HOSTS` | No | (loopback only) | Extra `Host` values for `/mcp`. A missing Host is allowed. Any other present Host gets HTTP 403 |
 | `MCP_MAX_CONCURRENT_CALLS_PER_CLIENT` | No | `8` | In-flight tool calls per authenticated client |
+| `MCP_MAX_SESSIONS` | No | `4096` | Maximum concurrent HTTP MCP sessions across all clients (`1`–`65536`) |
+| `MCP_MAX_SESSIONS_PER_PRINCIPAL` | No | `min(256, MCP_MAX_SESSIONS)` | Per-client session cap, including in-flight initializations. Unset or `0` derives that value. An explicit number must be from 1 through `MCP_MAX_SESSIONS` |
+| `MCP_SESSION_IDLE_TIMEOUT` | No | `30m` | Idle timeout for HTTP MCP sessions without an open GET SSE stream (`<= 24h`) |
+| `MCP_KEEP_ALIVE_INTERVAL` | No | `60s` | How often the SDK pings an open GET stream. A failed write ends that stream. Idle eviction does not wait on the ping |
 | `MCP_DESTRUCTIVE_APPROVAL_TIMEOUT`| No | `120s`        | Local approval answer deadline; an SDK elicitation still in flight retains its slot until completion |
 | `MCP_FILE_ROOTS`           | No       | (deny all)      | Allowed root dirs for file operations    |
 | `MCP_AUDIT_ENABLED`        | No       | `true`          | Enable audit logging                     |
 | `MCP_AUDIT_LOG_ARGS`       | No       | `false`         | Include tool arguments in audit logs     |
+| `MCP_AUDIT_MAX_FILE_SIZE_BYTES` | No  | `0` (off)       | Maximum active audit file size in bytes before rotating to `<file>.1`; `0` disables rotation (unbounded, no lock file). Recommended when enabling rotation: `52428800` (50 MiB) |
+| `MCP_AUDIT_MAX_FILES`      | No       | `10`            | Number of rotated audit files (`<file>.1` .. `<file>.N`) retained alongside `MCP_AUDIT_FILE` when rotation is enabled (the oldest slot is deleted only once every retained slot is full; must be `>= 1` when rotation is enabled) |
 | `MCP_AUDIT_FILE`           | No       | —               | Optional append-only JSONL audit trail; a relative path resolves below the application data directory. Use a persistent encrypted volume |
+| `ANTI_SPAM_ENABLED`        | No       | `true`          | Enable per-tool/per-chat anti-spam rate limits and duplicate detection |
+| `ANTI_SPAM_INTERNAL_CHAT_IDS` | No    | —               | Comma-separated numeric chat IDs treated as internal admin context (looser per-chat limits and digest targets) |
+| `ANTI_SPAM_GLOBAL_DAILY_SEND_CAP` | No | `0`            | Account-wide daily cap (UTC) on outgoing messages across all chats, including internal chats (`0` = off; requires `ANTI_SPAM_ENABLED=true`, otherwise a startup warning is logged and the cap is inactive). Forwards and albums count every message; a scheduled message counts once on the UTC day it is scheduled (not on delivery, and later repeats of a repeating scheduled message are not counted); `reschedule_message` is not counted; calls rejected by local input validation are not counted, while an admitted send that later fails (for example because Telegram rejects its HTML or Markdown, or because a `schedule_message` or `reschedule_message` send time falls below the 20-second minimum lead time while the call waits and is therefore not sent) or ends `UNKNOWN` still counts. Persisted under `<application-data-directory>/anti-spam-daily-sends/` (one `daily-send-count.json` per account); on Windows a power loss right after a send can restore the previous count. If that file is unreadable, corrupt, or dated in the future, outgoing sends stay blocked until an operator repairs it (setting `{"date":"YYYY-MM-DD","count":N}` for today's UTC date) or removes it after verifying the day's sent volume. |
 | `MCP_BIND_HOST`            | No       | `127.0.0.1`     | Host interface used by docker-compose port publishing |
 | `MCP_AUTH_MODE`            | No       | `api-key`       | `api-key` or opt-in external `oauth` for HTTP deployments |
 | `SERVER_PORT`              | No       | `8080`          | HTTP port                                |
@@ -714,9 +725,61 @@ quotes already present in an allowed chat follow that chat's policy.
 Audit summaries and JSONL records contain no argument values unless
 `MCP_AUDIT_LOG_ARGS=true`; when enabled, recognized credential fields are
 redacted. Set `MCP_AUDIT_FILE` to append forced JSONL records for a durable
-local trail. The directory is created automatically; symlink targets are
-rejected and POSIX files are restricted to their owner. Place the trail on a
-persistent encrypted volume and apply normal log retention and access controls.
+local trail. Size-based rotation is off by default
+(`MCP_AUDIT_MAX_FILE_SIZE_BYTES=0`, preserving unbounded append-only behaviour
+with no lock file so upgrades never delete old audit records). To bound disk
+usage, set `MCP_AUDIT_MAX_FILE_SIZE_BYTES` (recommended: `52428800`, 50 MiB);
+the active file then rotates before an append would exceed the limit and retains
+up to `MCP_AUDIT_MAX_FILES` (default `10`) sibling files (`<file>.1` newest
+through `<file>.N`), coordinated across threads and local server processes via
+`<file>.lock`. The in-process queue and that file lock share one wait, also
+capped by the remaining tool deadline, so queued calls do not each wait the full
+lock timeout. Once every retained slot is occupied, the next rotation deletes
+the oldest slot and any older exact case-sensitive `<file>.N` beyond it. A hole
+left by an interrupted rotation is filled without replacing an archive, and an
+older file beyond the limit is kept until every in-window slot is occupied.
+Rotation operates on the exact configured `<file>.N` paths, so a differently
+cased stale archive beyond a lowered `MCP_AUDIT_MAX_FILES` after a rename (for
+example `Audit.jsonl` to `audit.jsonl` on Windows) is left untouched.
+If rotation or lock acquisition fails (for example, a lock wait timeout or
+interruption, an unreadable or symlink lock/rotation target, or an external
+non-server reader holding a Windows handle without delete-sharing), the failure
+is logged and counted in `mcp.audit.rotation_failures` and the server attempts
+an unlocked fallback append so a busy or broken lock does not stall or fail the
+tool call. No append truncates the file. A partial line left by a failed write
+stays in place, and when the file tail is readable the next record starts on a
+new line if the file does not already end with one. With rotation enabled and
+the lock unavailable, a record written while another process rotates twice can
+land on an unlinked file and be lost. If the append itself fails (for example,
+disk full), the failure is counted in `mcp.audit.durable_write_failures`.
+Structured logs, metrics, and the in-memory ring still retain the entry, and the
+tool call still succeeds. Unlocked appends rely on OS `APPEND` single-write
+atomicity on local filesystems; a partial write can still leave a partial line.
+A fallback racing a rename may land in `<file>.1` on POSIX or cause that rename
+to fail and then append on Windows. The directory is created automatically.
+Symlink targets are rejected for the log, lock, and rotated files. On Linux and
+macOS, owner-only permissions are attempted; when they cannot be applied the
+failure is logged and counted in `mcp.audit.permission_failures` and the record
+is still written. On Windows the server does not change ACLs: new log and lock
+files inherit access from their directory, and rotated files keep the ACL they
+had. To restrict access there, put the log in its own directory and set the ACL
+on that directory, because a new active file after rotation does not take over
+an ACL set on the old file. For example, from an elevated PowerShell prompt,
+with your own path and the account that runs the server:
+
+```powershell
+icacls "D:\telegram-audit" /inheritance:r /grant:r "DOMAIN\account:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+```
+
+The two SIDs are SYSTEM and Administrators. Add read access for backup or log
+tools that run under another account. Entries already set directly on the directory
+or on an existing file stay in place; review them with `icacls <path>`.
+
+`FileSecurityService` blocks the configured active log and its `.N` and `.lock`
+siblings (ignoring case on every platform) from upload and download, including
+when the active path is a symlink. Place the trail on a persistent encrypted
+volume on a local filesystem supporting file locks, and apply normal log
+retention and access controls.
 
 The server never writes API hashes, bot tokens, 2FA passwords, auth codes, or MCP API keys to disk. Supply them through the environment or `*_FILE` mounted secrets. Secret files must be regular files (not symlinks), are size-limited, and may not be writable by group or others. Encrypt TDLib session storage at the OS/volume layer: BitLocker on Windows, FileVault on macOS, and LUKS/fscrypt or an encrypted volume on Linux.
 
@@ -818,8 +881,8 @@ See [input examples and access requirements](docs/TELEGRAM_TEXT.md).
 | `message_from_link` | Resolve a t.me message link to the actual message |
 | `get_message_link` | Create a shareable t.me link for a message or media album |
 | `list_scheduled_messages` | List queued messages for a chat |
-| `schedule_message` | Queue a text message for a future ISO time or Unix timestamp |
-| `reschedule_message` | Change a queued message's send time |
+| `schedule_message` | Queue a text message for an ISO time or Unix timestamp at least 20 seconds in the future |
+| `reschedule_message` | Change a queued message's send time (at least 20 seconds in the future) |
 | `cancel_scheduled_message` | Cancel a queued message (destructive, requires confirmation) |
 | `send_chat_action` | Show a short-lived status such as typing; no message is sent |
 | `send_location` | Send a static location (map point) |
@@ -886,7 +949,11 @@ silently merging unknown state. `list_chat_folders` is populated from TDLib's
 account-folder update stream; call `get_chat_folder` for the complete rules of
 a known folder ID. Scheduled timestamps accept a future ISO-8601 instant or
 Unix epoch seconds; Telegram applies any product/account restrictions to
-repeating schedules.
+repeating schedules. The 20-second minimum lead time is measured by the later of
+the server's clock and Telegram's time as TDLib reports it for the sending account.
+This covers a server clock that is behind; one that is ahead makes the server refuse
+schedules that are too close by its own clock. When the two differ by 5 seconds or
+more, the server logs a warning: synchronise the clock (NTP).
 
 ### Account Privacy & Bot Commands (4 tools)
 

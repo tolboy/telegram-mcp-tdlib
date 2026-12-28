@@ -8,10 +8,15 @@ import dev.telegrammcp.server.service.GuardrailService
 import dev.telegrammcp.server.service.PlatformPaths
 import dev.telegrammcp.server.service.OperationGuardService
 import io.mockk.*
+import io.modelcontextprotocol.common.McpTransportContext
+import io.modelcontextprotocol.server.McpServer
+import io.modelcontextprotocol.server.McpSyncListFilter
+import io.modelcontextprotocol.spec.McpSchema
 import kotlinx.coroutines.*
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import org.springframework.mock.env.MockEnvironment
 import org.springframework.security.core.context.SecurityContextHolder
 import java.nio.file.Files
 import java.nio.file.Path
@@ -26,6 +31,50 @@ class AccessPermissionServiceTest {
         val file = directory.resolve("permissions.json")
         Files.writeString(file, mapper.writeValueAsString(PermissionDocument(1, grants)))
         return AccessPermissionService(McpSecurityProperties(permissionsFile = file.toString()), PlatformPaths(), mapper)
+    }
+
+    private fun customize(permissions: AccessPermissionService, stdio: Boolean): McpServer.SyncSpecification<*> {
+        val builder = mockk<McpServer.SyncSpecification<*>>(relaxed = true)
+        val accounts = mockk<AccountAccessPolicy>()
+        every { accounts.visibleAccounts() } returns listOf("work")
+        val environment = MockEnvironment()
+        if (stdio) environment.setActiveProfiles("stdio")
+        McpHttpSecurityConfiguration().permissionToolFilter(permissions, accounts, environment).customize(builder)
+        return builder
+    }
+
+    @Test
+    fun `stdio without a permissions file installs no tool filter`() {
+        val builder = customize(AccessPermissionService(McpSecurityProperties(), PlatformPaths(), mapper), stdio = true)
+        verify(exactly = 0) { builder.addToolFilter(any()) }
+        verify(exactly = 0) { builder.immediateExecution(true) }
+    }
+
+    @Test
+    fun `stdio with a permissions file only lists tools granted on visible accounts`() {
+        val permissions = policy(listOf(
+            PermissionGrant("stdio", "work", setOf("read"), null),
+            PermissionGrant("stdio", "personal", setOf("mutate"), null),
+        ))
+        val builder = customize(permissions, stdio = true)
+        verify(exactly = 0) { builder.immediateExecution(true) }
+        val filter = slot<McpSyncListFilter<McpSchema.Tool>>()
+        verify(exactly = 1) { builder.addToolFilter(capture(filter)) }
+        fun visible(name: String) = filter.captured.isVisible(
+            McpTransportContext.EMPTY, McpSchema.Tool.builder(name, mapOf("type" to "object")).build(),
+        )
+        assertTrue(visible("get_history"))
+        assertFalse(visible("send_message"))
+    }
+
+    @Test
+    fun `HTTP keeps immediate execution and the tool filter with or without a permissions file`() {
+        val noFile = AccessPermissionService(McpSecurityProperties(), PlatformPaths(), mapper)
+        for (permissions in listOf(noFile, policy(emptyList()))) {
+            val builder = customize(permissions, stdio = false)
+            verify(exactly = 1) { builder.immediateExecution(true) }
+            verify(exactly = 1) { builder.addToolFilter(any()) }
+        }
     }
 
     @Test

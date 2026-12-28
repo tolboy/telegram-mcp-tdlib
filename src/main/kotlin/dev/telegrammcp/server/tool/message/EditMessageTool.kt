@@ -3,6 +3,7 @@ package dev.telegrammcp.server.tool.message
 import dev.telegrammcp.server.tool.ToolNumbers
 import com.fasterxml.jackson.databind.ObjectMapper
 import dev.telegrammcp.server.client.TelegramClientService
+import dev.telegrammcp.server.exception.EntityNotFoundException
 import dev.telegrammcp.server.exception.InvalidToolInputException
 import dev.telegrammcp.server.service.AuditService
 import dev.telegrammcp.server.service.EntityResolverService
@@ -93,9 +94,9 @@ class EditMessageTool(
         failureMessage = "Failed to edit message",
         auditService = auditService,
     ) {
-        operationGuardService.checkPermission(TOOL_NAME, arguments)
-
+        operationGuardService.checkPolicy(TOOL_NAME, arguments)
         val chatId = resolveChatId(arguments)
+        operationGuardService.checkPermission(TOOL_NAME, arguments + ("chat_id" to chatId))
         val messageId = extractMessageId(arguments)
         val text = extractText(arguments)
         val parseMode = ToolInputParsers.parseMode(arguments)
@@ -113,7 +114,13 @@ class EditMessageTool(
 
     private fun resolveChatId(args: Map<String, Any>): Long {
         val raw = args["chat_id"] ?: throw InvalidToolInputException("chat_id is required")
-        return entityResolver.resolve(raw)
+        return try {
+            entityResolver.resolve(raw)
+        } catch (_: InvalidToolInputException) {
+            throw InvalidToolInputException("chat_id must be a numeric ID, @username, +phone, or 'self'")
+        } catch (_: EntityNotFoundException) {
+            throw EntityNotFoundException("the chat given in chat_id")
+        }
     }
 
     private fun extractMessageId(args: Map<String, Any>): Long {

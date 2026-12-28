@@ -76,8 +76,9 @@ class TranscribeVoiceNoteTool(
         val startMs = System.currentTimeMillis()
 
         return try {
-            operationGuardService.checkPermission(TOOL_NAME, arguments)
+            operationGuardService.checkPolicy(TOOL_NAME, arguments)
             val chatId = resolveChatId(arguments)
+            operationGuardService.checkPermission(TOOL_NAME, arguments + ("chat_id" to chatId))
             val messageId = extractMessageId(arguments)
             guardrailService.validateChatAccess(chatId)
 

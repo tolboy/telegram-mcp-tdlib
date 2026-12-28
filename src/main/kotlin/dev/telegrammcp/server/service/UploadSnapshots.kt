@@ -1,9 +1,11 @@
 package dev.telegrammcp.server.service
 
+import dev.telegrammcp.server.exception.AntiSpamException
 import dev.telegrammcp.server.exception.FileSecurityException
 import dev.telegrammcp.server.exception.InvalidToolInputException
 import dev.telegrammcp.server.exception.SendOperationBusyException
 import dev.telegrammcp.server.exception.SendOperationConflictException
+import dev.telegrammcp.server.exception.TelegramTimeoutException
 import dev.telegrammcp.server.security.LocalAccessChecks
 import org.slf4j.LoggerFactory
 import java.nio.channels.FileChannel
@@ -178,6 +180,7 @@ internal class UploadSnapshots(
 
     private fun definitelyBeforeDispatch(error: Throwable): Boolean =
         error is InvalidToolInputException || error is SendOperationConflictException || error is SendOperationBusyException ||
+            error is AntiSpamException || (error is TelegramTimeoutException && error.admissionFailed) ||
             SendOperationJournal.wasNotExecuted(error)
 
     private inner class Staged(val path: Path, private val directory: Path,

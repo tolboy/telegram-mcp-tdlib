@@ -1,5 +1,6 @@
 package dev.telegrammcp.server.tool
 
+import dev.telegrammcp.server.service.AntiSpamGuardService
 import dev.telegrammcp.server.service.OperationGuardService
 import dev.telegrammcp.server.service.SendOperationService
 import java.nio.file.Files
@@ -12,17 +13,30 @@ object RecoverableSend {
         "send_contact", "forward_message", "schedule_message")
 
     fun check(guard: OperationGuardService, tool: String, arguments: Map<String, Any>) {
-        if (SendOperationService.key(arguments) == null) guard.checkPermission(tool, arguments)
-        else guard.checkPolicy(tool, arguments)
+        // Enforce read-only and confirmation policy before any Telegram lookup;
+        // anti-spam quota is charged in execute() only after local input validation passes.
+        guard.checkPolicy(tool, arguments)
+        SendOperationService.key(arguments)
     }
 
     fun execute(service: SendOperationService?, guard: OperationGuardService, tool: String,
         arguments: Map<String, Any>, chatId: Long, parameters: List<Any?>,
-        expectedCount: Int = 1, scheduled: Boolean = false, send: () -> Any): Any {
-        if (SendOperationService.key(arguments) == null) return send()
+        expectedCount: Int = 1, scheduled: Boolean = false,
+        validateBeforeCharge: () -> Unit = {}, send: () -> Any): Any {
+        // Charge the chat this send goes to. Resolving the alias a second time could name
+        // another chat if it moved while the file was staged or the quota lock was awaited.
+        val admitted = AntiSpamGuardService.destinationField(tool)?.let { arguments + (it to chatId) } ?: arguments
+        if (SendOperationService.key(arguments) == null) {
+            validateBeforeCharge()
+            guard.checkPermission(tool, admitted)
+            return send()
+        }
         return requireNotNull(service) { "Send operation storage unavailable" }.execute(
             arguments, chatId, listOf(tool, chatId) + parameters,
-            { guard.checkPermission(tool, arguments) }, expectedCount, scheduled, send,
+            {
+                validateBeforeCharge()
+                guard.checkPermission(tool, admitted)
+            }, expectedCount, scheduled, send,
         )
     }
 

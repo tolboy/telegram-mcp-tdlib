@@ -90,7 +90,9 @@ class McpResourceSubscriptionFilter(
     }
 
     private fun forgetClosed(request: HttpServletRequest, response: HttpServletResponse, session: String) {
-        if ((request.method.equals("DELETE", true) && response.status in 200..299) || response.status == 404) {
+        // A routing 404 (GET /mcp/) is not proof the SDK dropped the session.
+        // Confirmed loss is handled by the session binder's onSessionClosed.
+        if (request.method.equals("DELETE", true) && response.status in 200..299) {
             registry.forget(session)
         }
     }

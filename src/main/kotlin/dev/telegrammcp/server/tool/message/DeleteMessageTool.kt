@@ -78,11 +78,11 @@ class DeleteMessageTool(
         val sample = Timer.start(meterRegistry)
 
         return try {
-            operationGuardService.checkPermission(TOOL_NAME, arguments)
-
+            operationGuardService.checkPolicy(TOOL_NAME, arguments)
             val chatId = entityResolver.resolve(
                 arguments["chat_id"] ?: throw InvalidToolInputException("chat_id is required"),
             )
+            operationGuardService.checkPermission(TOOL_NAME, arguments + ("chat_id" to chatId))
             val messageIds = (arguments["message_ids"] as? List<*>)
                 ?.map { ToolNumbers.long(it, "message_ids") }
                 ?: throw InvalidToolInputException("message_ids is required and must be a list of numbers")

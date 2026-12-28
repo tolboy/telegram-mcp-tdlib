@@ -14,6 +14,7 @@ import io.github.resilience4j.ratelimiter.RequestNotPermitted
 import io.micrometer.core.instrument.MeterRegistry
 import it.tdlight.client.SimpleTelegramClient
 import it.tdlight.jni.TdApi
+import java.time.InstantSource
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeoutException
@@ -35,6 +36,8 @@ internal class TdLibRequestExecutor(
     private val requestSettings: TdLibProperties.Requests,
     private val bulkhead: Bulkhead,
     private val timeoutHealth: TdLibTimeoutHealth,
+    /** The clock for the lead time of this account's schedules, see [TelegramTime]. */
+    private val telegramTime: InstantSource = InstantSource.system(),
 ) {
     private val log = StructuredLogger.forClass<TdLibRequestExecutor>()
 
@@ -95,6 +98,7 @@ internal class TdLibRequestExecutor(
         val observer = if (function is TdApi.SendMessage || function is TdApi.SendMessageAlbum || function is TdApi.ForwardMessages)
             SendObservationContext.capture() else null
         TdLibRequestAwaiter.ensureNotCancelled(function)
+        ensureScheduleLeadTime(function)
         if (!TdLibRequestAwaiter.isReadOnly(function)) ToolCallDeadline.markWriteDispatched()
         timeoutHealth.onDispatch()
         client.send(function) { result ->
@@ -118,6 +122,26 @@ internal class TdLibRequestExecutor(
                 error.healthFailure = timeoutHealth.countsTowardBreaker(scopeOf(function))
             }
             throw error
+        }
+    }
+
+    /**
+     * Last lead-time check of a request that sets a schedule. It runs after every
+     * local wait (earlier reads, rate limiter), because Telegram sends the message
+     * immediately when its time is too close.
+     *
+     * The refused request was never dispatched, and a tool call sends at most one
+     * such request. So the refusal means "not executed" even after an earlier write
+     * that delivers no message, such as opening the self chat.
+     */
+    private fun ensureScheduleLeadTime(function: TdApi.Function<*>) {
+        val state = when (function) {
+            is TdApi.SendMessage -> function.options?.schedulingState
+            is TdApi.EditMessageSchedulingState -> function.schedulingState
+            else -> null
+        }
+        if (state is TdApi.MessageSchedulingStateSendAtDate) {
+            ScheduleLeadTime.requireLeadTime(state.sendDate, "send_at", telegramTime, preWriteValidationFailed = true)
         }
     }
 

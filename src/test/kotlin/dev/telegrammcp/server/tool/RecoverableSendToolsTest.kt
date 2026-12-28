@@ -48,7 +48,8 @@ class RecoverableSendToolsTest {
         every { client.sendVoice(any(), any(), any(), any()) } returns message
         every { client.sendSticker(any(), any(), any()) } returns message
         every { client.forwardMessages(any(), any(), any()) } returns listOf(message, message.copy(messageId = 101))
-        every { client.scheduleMessage(any(), any(), any(), any(), any(), any()) } returns ScheduledMessage(message)
+        every { client.scheduleMessage(any(), any(), any(), any(), any(), any()) } returns
+            ScheduledMessage(message, sendAt = Instant.now().plusSeconds(3600))
         val cases = listOf(
             SendFileTool(client, resolver, guardrails, files, guard, audit, mapper, metrics, operations) to
                 mapOf("chat_id" to 42, "file_path" to file.toString()),
@@ -70,7 +71,9 @@ class RecoverableSendToolsTest {
             val receipt = (result.structuredContent() as Map<*, *>)["data"] as Map<*, *>
             assertEquals(true, receipt["replayed"])
             assertEquals(if (tool is ScheduleMessageTool) "SCHEDULED" else "SENT", receipt["status"])
-            verify(exactly = 1) { guard.checkPermission(tool.definition().name(), arguments) }
+            // Admission receives the resolved numeric destination.
+            val destination = if (tool is ForwardMessageTool) "to_chat_id" else "chat_id"
+            verify(exactly = 1) { guard.checkPermission(tool.definition().name(), arguments + (destination to 42L)) }
         }
         verify(exactly = 1) { client.sendFile(any(), any(), any()) }
         verify(exactly = 1) { client.sendVoice(any(), any(), any(), any()) }
@@ -90,6 +93,21 @@ class RecoverableSendToolsTest {
         assertTrue(sendFile.executeChecked(exchange, keyedFile + ("message_thread_id" to 123)).isError)
         assertTrue(sendFile.executeChecked(exchange, keyedFile + ("media_type" to "photo")).isError)
         verify(exactly = 1) { client.sendFile(any(), any(), any(), any(), any()) }
+
+        val schedule = cases.last().first
+        val sentNow = ScheduledMessage(message)
+        every { client.scheduleMessage(any(), any(), any(), any(), any(), any()) } returns sentNow
+        val immediateArgs = mapOf<String, Any>(
+            "chat_id" to 42, "text" to "now", "send_at" to Instant.now().plusSeconds(3600).epochSecond,
+            "idempotency_key" to "immediate",
+        )
+        val immediateReceipt = (schedule.executeChecked(exchange, immediateArgs).structuredContent() as Map<*, *>)["data"] as Map<*, *>
+        assertEquals("SENT", immediateReceipt["status"])
+        every { client.scheduleMessage(any(), any(), any(), any(), any(), any()) } returns
+            ScheduledMessage(message, sendAt = Instant.now().plusSeconds(3600))
+        val scheduledReceipt = (schedule.executeChecked(exchange, immediateArgs + ("idempotency_key" to "really-scheduled"))
+            .structuredContent() as Map<*, *>)["data"] as Map<*, *>
+        assertEquals("SCHEDULED", scheduledReceipt["status"])
 
         Files.writeString(file, "changed content")
         val changed = cases.first().first.executeChecked(exchange, cases.first().second + ("idempotency_key" to "send_file"))

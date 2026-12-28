@@ -142,6 +142,7 @@ class SendMessageToolTest {
 
     @Test
     fun `blocks send when anti-spam guard rejects the call`() {
+        every { entityResolver.resolve(42 as Any) } returns 42L
         every {
             operationGuardService.checkPermission("send_message", any())
         } throws AntiSpamException("send_message", "rate limit 6 ops per 60s (external)", 1000L)

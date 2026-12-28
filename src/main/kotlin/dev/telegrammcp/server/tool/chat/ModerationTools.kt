@@ -130,8 +130,9 @@ class ProcessJoinRequestTool(
 
     override fun execute(exchange: McpSyncServerExchange, arguments: Map<String, Any>): McpSchema.CallToolResult =
         ToolSupport.execute(TOOL_NAME, arguments, objectMapper, meterRegistry, log, "Failed to process join request", auditService) {
-            operationGuardService.checkPermission(TOOL_NAME, arguments)
+            operationGuardService.checkPolicy(TOOL_NAME, arguments)
             val chatId = ModerationArguments.chatId(entityResolver, arguments)
+            operationGuardService.checkPermission(TOOL_NAME, arguments + ("chat_id" to chatId))
             val userId = ModerationArguments.numericId(arguments, "user_id")
             if (userId < 0) throw InvalidToolInputException("user_id must be a positive Telegram user ID")
             val approve = when (arguments["action"]?.toString()?.trim()?.lowercase()) {
@@ -190,8 +191,9 @@ class DeleteMessagesBySenderTool(
 
     override fun execute(exchange: McpSyncServerExchange, arguments: Map<String, Any>): McpSchema.CallToolResult =
         ToolSupport.execute(TOOL_NAME, arguments, objectMapper, meterRegistry, log, "Failed to delete messages by sender", auditService) {
-            operationGuardService.checkPermission(TOOL_NAME, arguments)
+            operationGuardService.checkPolicy(TOOL_NAME, arguments)
             val chatId = ModerationArguments.chatId(entityResolver, arguments)
+            operationGuardService.checkPermission(TOOL_NAME, arguments + ("chat_id" to chatId))
             val senderId = ModerationArguments.numericId(arguments, "sender_id")
             guardrailService.validateChatAccess(chatId)
             log.withTool(TOOL_NAME).info("Deleting all messages from sender {} in chat {}", senderId, chatId)
