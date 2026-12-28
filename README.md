@@ -298,8 +298,8 @@ read-only subset of the full tool inventory.
 |------------------|------------------|
 | Java             | 25               |
 | Kotlin           | 2.4.21           |
-| Spring Boot      | 4.2.0            |
-| Spring AI MCP    | 2.1.0            |
+| Spring Boot      | 4.2.1            |
+| Spring AI MCP    | 2.1.1            |
 | MCP Java SDK     | 2.2.1            |
 | TDLib (tdlight)  | 3.5.9+td.1.8.68  |
 | Gradle           | 9.9.4            |

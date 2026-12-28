@@ -135,7 +135,8 @@ changes are dropped with one warning until the backlog drains.
   `Mcp-Method` or `Mcp-Name`, and on authenticated requests while resource
   subscriptions are active; when resource subscriptions are off (the default)
   and routing headers are omitted, `POST` requests on an established session
-  have no 1 MiB limit. A routing-header mismatch is still HTTP 400 with code
+  that declare a `Content-Length` have no 1 MiB limit, but the MCP transport
+  refuses more than 16 MiB with a plain HTTP 413. A routing-header mismatch is still HTTP 400 with code
   `-32020`.
 - **stdio:** the SDK tracks subscriptions itself. The single local identity is
   re-checked before each notification. A coverage gap refreshes only the chats
