@@ -189,7 +189,9 @@ class McpHttpSecurityConfiguration {
                     if (read.size > McpRoutingHeaderPolicy.MAX_BODY_BYTES) {
                         return@filter payloadTooLargeResponse()
                     }
-                    read to ServerRequest.from(request).body(read).build()
+                    // Since Spring AI 2.1.1 the transport reads the servlet stream, not the
+                    // ServerRequest body, so the consumed bytes must be replayed there.
+                    read to ServerRequest.create(CachedBodyRequest(request.servletRequest(), read), request.messageConverters())
                 }
                 // Spring AI 2.1.0 + MCP SDK 2.2.1 insert the session into transport.sessions
                 // before initResult.block(), where missing params or null protocolVersion throw
