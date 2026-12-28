@@ -126,7 +126,7 @@ dependencies {
     implementation("org.springframework.ai:spring-ai-starter-mcp-server-webmvc:$springAiMcpVersion")
 
     // Local QR rendering for the explicit loopback-only authentication wizard.
-    implementation("com.google.zxing:core:3.5.4")
+    implementation("com.google.zxing:core:3.6.0")
 
     // ── Telegram (TDLib via tdlight-java) ─────────────────────────────────────
     implementation(platform("it.tdlight:tdlight-java-bom:$tdlightVersion"))
