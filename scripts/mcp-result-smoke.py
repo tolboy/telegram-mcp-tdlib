@@ -82,10 +82,17 @@ async def run(args):
     report = {"method": "independent_python_sdk", "telegram_credentials_used": False,
               "evidence_directory": str(root), "cases": {}}
     if args.transport in {"all", "stdio"}:
-        with (root / "stdio.stderr.log").open("w", encoding="utf-8") as stderr:
-            params = StdioServerParameters(command=command[0], args=command[1:]+["serve", "--transport", "stdio"], env=env, cwd=str(root))
-            async with stdio_client(params, errlog=stderr) as (read, write):
-                report["cases"]["stdio"] = await check(read, write, args.expect_version)
+        # The second case leaves read-only mode off, so only the permissions file hides the write tools.
+        permissions = root / "permissions.json"
+        permissions.write_text(json.dumps({"version": 1, "grants": [
+            {"client": "stdio", "account": "*", "actions": ["read"], "chat_ids": None}]}), encoding="utf-8")
+        for case, overrides in [("stdio", {}), ("stdio_permissions", {
+                "MCP_PERMISSIONS_FILE": str(permissions), "MCP_READ_ONLY": "false",
+                "MCP_DESTRUCTIVE_APPROVAL": "auto"})]:
+            with (root / f"{case}.stderr.log").open("w", encoding="utf-8") as stderr:
+                params = StdioServerParameters(command=command[0], args=command[1:]+["serve", "--transport", "stdio"], env={**env, **overrides}, cwd=str(root))
+                async with stdio_client(params, errlog=stderr) as (read, write):
+                    report["cases"][case] = await check(read, write, args.expect_version)
     if args.transport in {"all", "http", "bridge"}:
         with socket.socket() as available:
             available.bind(("127.0.0.1", 0))

@@ -3,6 +3,7 @@ package dev.telegrammcp.server.security
 import dev.telegrammcp.server.resource.ResourceSubscriptionRegistry
 import io.modelcontextprotocol.common.McpTransportContext
 import io.modelcontextprotocol.json.jackson3.JacksonMcpJsonMapper
+import io.modelcontextprotocol.server.McpServer
 import io.modelcontextprotocol.spec.McpError
 import io.modelcontextprotocol.spec.McpSchema
 import io.modelcontextprotocol.spec.McpStreamableServerSession
@@ -337,8 +338,12 @@ class McpHttpSecurityConfiguration {
         environment: Environment,
     ): McpSyncServerCustomizer = McpSyncServerCustomizer { builder ->
         val stdio = environment.acceptsProfiles(Profiles.of("stdio"))
-        // Even a pass-through filter runs asynchronously on STDIO and can drop a tool in filterWhen.
-        if (stdio && !permissions.enabled) return@McpSyncServerCustomizer
+        // Off immediate execution the SDK joins filter answers across threads and can drop a tool in
+        // filterWhen, even for a pass-through filter. StdioToolListTransport filters STDIO lists instead;
+        // a server that does not use that single-session transport keeps the SDK filter.
+        if (stdio && (!permissions.enabled || builder is McpServer.SingleSessionSyncSpecification)) {
+            return@McpSyncServerCustomizer
+        }
 
         // Spring AI's servlet customizer also does this. It accepts only one
         // customizer, so retain that behavior in our primary customization.
