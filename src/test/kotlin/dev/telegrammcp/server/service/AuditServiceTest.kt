@@ -988,7 +988,8 @@ class AuditServiceTest {
                         service.record("get_history", arguments = mapOf("seq" to "while-interrupted"), durationMs = 1)
                         interruptPreserved.set(Thread.interrupted())
                     }
-                    future.get(2, TimeUnit.SECONDS)
+                    // Only a wait that ignores the interrupt runs into the 30 s lock timeout.
+                    future.get(15, TimeUnit.SECONDS)
                 } finally {
                     held.release()
                 }
@@ -1290,6 +1291,10 @@ class AuditServiceTest {
 
     @Test
     fun `queued audit writers share one lock wait budget`() {
+        // A wait is never shorter than its budget, so if every queued writer started its own, the last
+        // one would need at least 3 budgets on any machine. With one shared budget all finish after
+        // about 1, which leaves a whole budget of slack for a slow disk or scheduler below the limit.
+        val budgetMs = 2_000L
         val target = tempDir.resolve("shared-budget.jsonl")
         val lockFile = AuditService.auditLockFile(target)
         val service = auditService(
@@ -1297,7 +1302,7 @@ class AuditServiceTest {
             auditFile = target.toString(),
             maxFileSizeBytes = 100_000L,
             maxFiles = 3,
-        ).apply { crossProcessLockTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(200) }
+        ).apply { crossProcessLockTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(budgetMs) }
         service.record("get_history", arguments = mapOf("seq" to "seed"), durationMs = 1)
         val ready = CountDownLatch(3)
         val go = CountDownLatch(1)
@@ -1317,7 +1322,7 @@ class AuditServiceTest {
                     }
                     assertTrue(ready.await(5, TimeUnit.SECONDS))
                     go.countDown()
-                    futures.forEach { it.get(5, TimeUnit.SECONDS) }
+                    futures.forEach { it.get(30, TimeUnit.SECONDS) }
                 }
             }
         } finally {
@@ -1326,7 +1331,8 @@ class AuditServiceTest {
             executor.awaitTermination(5, TimeUnit.SECONDS)
         }
         val slowest = elapsedMs.max()
-        assertTrue(slowest < 450, "slowest queued append took ${slowest}ms; elapsed=${elapsedMs.toList()}")
+        assertTrue(slowest < 2 * budgetMs, "slowest queued append took ${slowest}ms; elapsed=${elapsedMs.toList()}")
+        assertTrue(elapsedMs.min() >= budgetMs, "the lock was not held for the whole budget; elapsed=${elapsedMs.toList()}")
         assertEquals(setOf("seed", "q0", "q1", "q2"), readSeqs(target).toSet())
     }
 
@@ -1339,7 +1345,7 @@ class AuditServiceTest {
             auditFile = target.toString(),
             maxFileSizeBytes = 100_000L,
             maxFiles = 3,
-        ).apply { crossProcessLockTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(1_200) }
+        ).apply { crossProcessLockTimeoutNanos = TimeUnit.SECONDS.toNanos(30) }
         service.record("get_history", arguments = mapOf("seq" to "seed"), durationMs = 1)
         FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { holder ->
             holder.lock().use {
@@ -1348,7 +1354,8 @@ class AuditServiceTest {
                     service.record("get_history", arguments = mapOf("seq" to "within-deadline"), durationMs = 1)
                 }
                 val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
-                assertTrue(elapsedMs < 400, "audit lock wait ignored the tool deadline and took ${elapsedMs}ms")
+                // Only a wait that ignores the 80 ms deadline runs into the 30 s budget.
+                assertTrue(elapsedMs < 15_000, "audit lock wait ignored the tool deadline and took ${elapsedMs}ms")
             }
         }
         assertEquals(listOf("seed", "within-deadline"), readSeqs(target))
