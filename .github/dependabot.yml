@@ -6,12 +6,16 @@ updates:
       interval: weekly
     open-pull-requests-limit: 5
     groups:
-      kotlin-and-spring:
+      # Separate from Spring: CodeQL supports new Kotlin versions late, and that
+      # must not hold up Spring and MCP SDK updates.
+      kotlin:
         patterns:
           # Kotlin DSL plugin IDs are reported without Maven coordinates.
           - "jvm"
           - "plugin.spring"
           - "org.jetbrains.kotlin*"
+      spring-and-mcp:
+        patterns:
           - "org.springframework*"
           - "io.modelcontextprotocol.sdk*"
 
