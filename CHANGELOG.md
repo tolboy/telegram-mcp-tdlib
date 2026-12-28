@@ -5,6 +5,65 @@ Notable changes to Telegram MCP Server are documented here. The project follows
 
 ## Unreleased
 
+## 1.23.0 - 2026-12-27
+
+Adds per-account daily send limits and audit log rotation, both off by
+default. Before upgrading:
+
+- Check how many HTTP sessions share one identity. The defaults are 256 per
+  identity and 4,096 overall. Sessions without an open GET stream expire
+  after 30 idle minutes. On `404`, discard the expired ID and initialize again.
+- Check proxy rules for `DELETE /mcp`. Session owners can now use it by default.
+- Allow for per-chat rate limits on `schedule_message` and `reschedule_message`.
+  Leave at least 20 seconds before `send_at`, plus time for any waits.
+- Check `logoutOutcome` on `POST /auth/logout`. A `200` can mean a local
+  cancellation. Handle `502` and `504` as unconfirmed logouts.
+- If the server starts with only a configured `default` account, expect
+  `409` with `configured_account_active` from `/auth/logout` and
+  `/auth/credentials`. The `409` from `/auth/request-qr` now gives the same
+  reason. To sign in, stop the server, run
+  `telegram-mcp auth --account default` and restart.
+
+Changes:
+
+- **Behaviour change:** HTTP sessions now have a per-identity limit.
+  At either limit, new sessions get `503`. Owners can free a slot and its
+  subscriptions with `DELETE /mcp`. Adjust `MCP_MAX_SESSIONS`,
+  `MCP_MAX_SESSIONS_PER_PRINCIPAL` and `MCP_SESSION_IDLE_TIMEOUT` as needed.
+- Open GET streams keep sessions alive and receive a ping every 60 seconds
+  by default (`MCP_KEEP_ALIVE_INTERVAL`). Late ping replies get `202`.
+- **Behaviour change:** `POST /mcp` requests without a session ID get
+  `413` above 1 MiB. An `initialize` without `protocolVersion` gets `400`.
+- **Behaviour change:** scheduling and rescheduling each allow six calls
+  per minute per external chat by default. For internal chats the limits are
+  30 and 20 respectively. The server measures the 20 seconds from the later
+  of its own clock and Telegram's time for the sending account, and checks
+  again just before dispatch. A fast server clock can still cause a refusal.
+  The server warns when the clocks differ by at least 5 seconds. If a wait
+  leaves too little time, a schedule with an `idempotency_key` gets a
+  `REJECTED` receipt. Saved receipts still replay.
+- **Behaviour change:** chat IDs, usernames and phone numbers for the same
+  chat share each tool's rate and duplicate checks. Concurrent calls can
+  no longer slip past the limits.
+- With anti-spam enabled, set `ANTI_SPAM_GLOBAL_DAILY_SEND_CAP` to limit
+  outgoing messages across all chats per account and UTC day. The count
+  survives restarts. Albums and forwards count each item.
+- **Behaviour change:** interactive logout returns `loggedOut` with
+  `completed` only after TDLib confirms logout and closes. Cancelling a
+  pending login returns `idle` with `cancelledLocally`. On `logoutFailed`,
+  revoke the session in Telegram under Settings > Devices.
+- **Behaviour change:** interactive login and logout can no longer
+  disconnect a startup-configured `default` account. The descriptor reports
+  `interactiveAuth.supported: false` for that account.
+- A slow Telegram history fetch no longer blocks `export_job` status, page
+  reads, cancellation or deletion. A second resume of the same job can
+  return `TELEGRAM_BUSY`. Check status before retrying.
+- Set `MCP_AUDIT_MAX_FILE_SIZE_BYTES` to rotate `MCP_AUDIT_FILE` by size.
+  `MCP_AUDIT_MAX_FILES` defaults to 10 archives. On Windows, set access
+  on the directory so new files inherit it.
+- Fix intermittent omissions from `tools/list` in STDIO mode without a
+  permissions file. They can still occur with `MCP_PERMISSIONS_FILE` set.
+
 ## 1.22.0 - 2026-12-22
 
 Adds Telegram text tools with previews and closes gaps found in a review of
